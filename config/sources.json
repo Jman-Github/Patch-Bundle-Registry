@@ -4754,5 +4754,10 @@
     "patches": "https://github.com/Jonas8274/lurk-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "zensetting-patches": {
+    "patches": "https://github.com/MrZen287/zensetting-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
