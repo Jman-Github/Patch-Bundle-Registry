@@ -4754,5 +4754,10 @@
     "patches": "https://github.com/MrZen287/zensetting-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphepatches": {
+    "patches": "https://github.com/XiONDiGiTaL/MorphePatches",
+    "integrations": false,
+    "disabled": false
   }
 }
