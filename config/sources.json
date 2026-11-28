@@ -2720,11 +2720,6 @@
     "integrations": false,
     "disabled": false
   },
-  "xiondigital-morphepatches": {
-    "patches": "https://github.com/XiONDiGiTaL/MorphePatches",
-    "integrations": false,
-    "disabled": false
-  },
   "applemusic-dilink": {
     "patches": "https://github.com/andersonlucasg3/AppleMusic-DiLink",
     "integrations": false,
