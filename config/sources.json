@@ -4719,5 +4719,40 @@
     "patches": "https://github.com/titaniumgui/yt-kids-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "tristan-patches": {
+    "patches": "https://github.com/tristan23612/tristan-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "stremio-skip-intro": {
+    "patches": "https://github.com/OsamuDazai666/stremio-skip-intro",
+    "integrations": false,
+    "disabled": false
+  },
+  "locket-patches": {
+    "patches": "https://github.com/RyuuseiAkira/locket-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chrome-addressbar-patches": {
+    "patches": "https://github.com/laylafights-create/chrome-addressbar-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "dutch-app-patches": {
+    "patches": "https://github.com/Jonas8274/Dutch-App-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bettercord-patches": {
+    "patches": "https://github.com/Kevz-ozz/Bettercord-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "lurk-morphe-patches": {
+    "patches": "https://github.com/Jonas8274/lurk-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
