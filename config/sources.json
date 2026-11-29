@@ -4819,5 +4819,10 @@
     "patches": "https://github.com/RoToR003/lyrics-blur-spotify",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-25": {
+    "patches": "https://github.com/HaiGH-Space/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
