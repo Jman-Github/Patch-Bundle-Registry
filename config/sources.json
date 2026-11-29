@@ -4809,5 +4809,15 @@
     "patches": "https://github.com/dballagi/load-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "qq-lite-patches-2": {
+    "patches": "https://github.com/Critok/qq-lite-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "lyrics-blur-spotify": {
+    "patches": "https://github.com/RoToR003/lyrics-blur-spotify",
+    "integrations": false,
+    "disabled": false
   }
 }
