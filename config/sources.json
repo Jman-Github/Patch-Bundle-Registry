@@ -3230,11 +3230,6 @@
     "integrations": false,
     "disabled": false
   },
-  "sey-morphe-patches": {
-    "patches": "https://github.com/seythegamer/sey-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "blelle-s-patches": {
     "patches": "https://github.com/Blelle/Blelle-s-Patches",
     "integrations": false,
