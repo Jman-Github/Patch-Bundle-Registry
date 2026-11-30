@@ -4824,5 +4824,60 @@
     "patches": "https://github.com/HaiGH-Space/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "jacksonjones-morphe-patches": {
+    "patches": "https://github.com/JacksonJones2003/jacksonjones-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "vbook-patche": {
+    "patches": "https://github.com/HaoDH/vbook-patche",
+    "integrations": false,
+    "disabled": false
+  },
+  "aura-vinland-mobile": {
+    "patches": "https://github.com/GiulioFreitaS/aura-vinland-mobile",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-frosted-glass": {
+    "patches": "https://github.com/abdulrahhmann/morphe-frosted-glass",
+    "integrations": false,
+    "disabled": false
+  },
+  "messages-patches": {
+    "patches": "https://github.com/BryceKrispy9/messages-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "music-without-pictures": {
+    "patches": "https://github.com/menipdf-svg/Music-without-pictures-",
+    "integrations": false,
+    "disabled": false
+  },
+  "last-extracted": {
+    "patches": "https://github.com/REP-Julian/Last-Extracted",
+    "integrations": false,
+    "disabled": false
+  },
+  "nightwave": {
+    "patches": "https://github.com/DesmondNdunda/Nightwave",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-26": {
+    "patches": "https://github.com/Nachtalb/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "spectyy-patches": {
+    "patches": "https://github.com/Spectyy/spectyy-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-27": {
+    "patches": "https://github.com/V1b3Harshal/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
