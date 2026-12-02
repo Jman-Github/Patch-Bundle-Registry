@@ -4869,5 +4869,10 @@
     "patches": "https://github.com/V1b3Harshal/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "aninet": {
+    "patches": "https://github.com/willyouallow/aninet-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
