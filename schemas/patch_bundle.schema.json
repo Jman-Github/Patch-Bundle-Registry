@@ -16,6 +16,7 @@
       "type": "object", "required": ["version"],
       "properties": {
         "version": {"type": "string", "minLength": 1},
+        "release_url": {"type": "string"},
         "download_url": {"type": "string", "minLength": 1},
         "provider_digest": {"type": ["string", "null"]},
         "signature_download_url": {"type": ["string", "null"]},
@@ -30,6 +31,7 @@
       "type": "object", "required": ["patches"],
       "properties": {
         "patches": {"$ref": "#/$defs/asset"},
+        "release_url": {"type": "string"},
         "integrations": {"anyOf": [{"$ref": "#/$defs/asset"}, {"type": "null"}]},
         "version": {"type": "string", "minLength": 1},
         "provider_digest": {"type": ["string", "null"]},

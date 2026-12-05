@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
+from functools import cache
+from operator import itemgetter
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
@@ -15,37 +17,72 @@ try:
     from scripts.extraction_policy import (
         history_patch_inventory,
         is_internal_patch,
+        parser_revision,
         patch_completeness_current,
+        valid_extraction_record,
+        valid_patch_list,
     )
     from scripts.git_hosts import hosts
     from scripts.git_hosts import normalize_source as normalize_repository
+    from scripts.historical_cache import normalize_snapshot_bundles
+    from scripts.history_files import atomic_write, read_index, snapshot_observations
     from scripts.release_assets import (
+        BUNDLE_TYPES,
         auxiliary_bundle,
+        cached_bundle_family,
+        cached_bundle_issue,
         canonical_bundle_type,
+        catalog_file_hash,
         digest_matches,
-        migrate_bundle_types,
+        extraction_matches_asset,
+        observed_file_hash,
+        provider_digest_key,
+        valid_file_hash,
     )
-    from scripts.release_history import reconcile_release, release_is_prerelease
+    from scripts.release_history import (
+        reconcile_release,
+        release_is_prerelease,
+        restore_observations,
+        timestamp_rank,
+    )
     from scripts.snapshot_retention import apply_retention, published_snapshots, retention_plan
 except ModuleNotFoundError:
     from extraction_policy import (
         history_patch_inventory,
         is_internal_patch,
+        parser_revision,
         patch_completeness_current,
+        valid_extraction_record,
+        valid_patch_list,
     )
     from git_hosts import hosts
     from git_hosts import normalize_source as normalize_repository
+    from historical_cache import normalize_snapshot_bundles
+    from history_files import atomic_write, read_index, snapshot_observations
     from release_assets import (
+        BUNDLE_TYPES,
         auxiliary_bundle,
+        cached_bundle_family,
+        cached_bundle_issue,
         canonical_bundle_type,
+        catalog_file_hash,
         digest_matches,
-        migrate_bundle_types,
+        extraction_matches_asset,
+        observed_file_hash,
+        provider_digest_key,
+        valid_file_hash,
     )
-    from release_history import reconcile_release, release_is_prerelease
+    from release_history import (
+        reconcile_release,
+        release_is_prerelease,
+        restore_observations,
+        timestamp_rank,
+    )
     from snapshot_retention import apply_retention, published_snapshots, retention_plan
 
 try:
     from scripts.source_policy import (
+        channel_input_path,
         disabled_sources,
         source_channels,
         unavailable_sources,
@@ -53,6 +90,7 @@ try:
     )
 except ModuleNotFoundError:
     from source_policy import (
+        channel_input_path,
         disabled_sources,
         source_channels,
         unavailable_sources,
@@ -63,15 +101,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCH_METADATA_SCHEMA_VERSION = 3
 
 
+def current_patch_schema(version):
+    return type(version) is int and version == PATCH_METADATA_SCHEMA_VERSION
+
+
 def read_json(path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
-def encoded(value):
-    return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+def encoded(value, *, sort_keys=True):
+    return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n").encode()
 
 
 def digest(value):
@@ -83,30 +125,7 @@ def runtime_config_hash(root):
     return digest(config.read_bytes() if config.is_file() else b"")
 
 
-_revision_cache = {}
-
-
-def parser_revision(root):
-    directory = root / "bundle-parser/src/main/kotlin/me/jman/parser"
-    paths = sorted(directory.glob("*.kt"))
-    script = root / "scripts/reseam_legacy.py"
-    signature = tuple(
-        (str(path), path.stat().st_mtime_ns, path.stat().st_size)
-        for path in [*paths, script]
-        if path.is_file()
-    )
-    key = str(root.resolve())
-    if key not in _revision_cache or _revision_cache[key][0] != signature:
-        content = b"".join(
-            path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") for path in paths
-        )
-        if script.is_file():
-            content += script.read_bytes().replace(b"\r\n", b"\n")
-        _revision_cache[key] = signature, digest(content)
-    return _revision_cache[key][1]
-
-
-def runtime_fingerprint(root):
+def runtime_fingerprint(root, *, revision=None):
     files = (
         root / "config/patcher-runtimes.json",
         root / "bundle-parser/build/runtime-classpaths.json",
@@ -119,36 +138,42 @@ def runtime_fingerprint(root):
     )
     return digest(
         b"".join(path.read_bytes() for path in files if path.is_file())
-        + parser_revision(root).encode()
+        + (revision or parser_revision(root)).encode()
         + java_home.encode()
     )
 
 
-def paused_failure(root, status, raw, family):
-    # Before runtime preparation on a fresh runner, compare the portable config
-    # hash. Once installed, also account for runtime availability/classpaths.
-    manifest = root / "bundle-parser/build/runtime-classpaths.json"
-    return bool(
+def _failure_environment(root):
+    revision = parser_revision(root)
+    installed = (root / "bundle-parser/build/runtime-classpaths.json").is_file()
+    fingerprint = runtime_fingerprint(root, revision=revision) if installed else None
+    return runtime_config_hash(root), revision, fingerprint
+
+
+def valid_recorded_runtime(value):
+    # Legacy verified records can omit attribution to a particular runtime.
+    return value is None or (isinstance(value, str) and bool(value.strip()))
+
+
+def paused_failure(root, status, raw, family, *, environment=_failure_environment):
+    if not (
         status.get("terminal") is True
         and status.get("status") != "verified"
-        and status.get("file_hash")
+        and valid_file_hash(status.get("file_hash"))
         and canonical_bundle_type(status.get("bundle_type")) == family
         and status.get("failure_fingerprint")
-        and status.get("runtime_config_hash") == runtime_config_hash(root)
-        and status.get("parser_revision") == parser_revision(root)
-        and (not manifest.is_file() or status["failure_fingerprint"] == runtime_fingerprint(root))
+    ):
+        return False
+    # Before runtime preparation on a fresh runner, compare only portable inputs.
+    config_hash, revision, fingerprint = environment(root)
+    return (
+        status.get("runtime_config_hash") == config_hash
+        and status.get("parser_revision") == revision
+        and (fingerprint is None or status["failure_fingerprint"] == fingerprint)
         and digest_matches(
             raw.get("provider_digest"), status["file_hash"], status.get("provider_digest")
         )
     )
-
-
-def timestamp_rank(value):
-    try:
-        stamp = datetime.fromisoformat(str(value))
-        return (stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp).timestamp()
-    except (TypeError, ValueError, OverflowError):
-        return float("-inf")
 
 
 def normalize_source(value, root=ROOT):
@@ -156,38 +181,47 @@ def normalize_source(value, root=ROOT):
 
 
 def packages_for(patch):
-    def versions_list(value):
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, list):
-            return [str(item) for item in value if isinstance(item, str | int | float)]
-        return []
+    def valid_name(name):
+        return isinstance(name, str) and bool(name.strip())
 
     value = patch.get("compatiblePackages")
     if isinstance(value, dict):
-        return [
-            {"name": name, "versions": versions_list(versions)}
-            for name, versions in value.items()
-            if isinstance(name, str) and name and not (isinstance(versions, list) and not versions)
-        ]
+        entries = ({"name": name, "versions": versions} for name, versions in value.items())
+    elif isinstance(value, list):
+        entries = value
+    else:
+        return []
+
     result = []
-    for item in value if isinstance(value, list) else []:
+    for item in entries:
         if isinstance(item, str):
-            result.append({"name": item, "versions": []})
+            name, versions = item, None
         elif isinstance(item, dict):
-            name = item.get("name") or item.get("packageName")
-            if isinstance(name, str) and name:
-                versions = item.get("versions")
-                targets = item.get("targets")
-                if versions is None and isinstance(targets, list):
-                    versions = [
-                        target["version"]
-                        for target in targets
-                        if isinstance(target, dict) and target.get("version")
-                    ]
-                if isinstance(versions, list) and not versions:
-                    continue
-                result.append({"name": name, "versions": versions_list(versions)})
+            alias = item.get("packageName")
+            name = alias if valid_name(alias) else item.get("name")
+            versions = item.get("versions")
+            if "versions" not in item and "targets" in item:
+                targets = item["targets"]
+                versions = [
+                    target["version"] for target in targets
+                    if isinstance(target, dict) and target.get("version") is not None
+                    and (not isinstance(target["version"], str) or target["version"].strip())
+                ] if isinstance(targets, list) else []
+        else:
+            continue
+        if not valid_name(name):
+            continue
+
+        normalized = []
+        if versions is not None:
+            values = versions if isinstance(versions, list) else [versions]
+            normalized = [
+                str(version) for version in values
+                if isinstance(version, str | int | float) and not isinstance(version, bool)
+            ]
+            if not normalized:
+                continue
+        result.append({"name": name, "versions": normalized})
     return result
 
 
@@ -229,12 +263,9 @@ def restore_catalog_cache(root=ROOT):
     snapshot = manifest.get("snapshot", "")
     if not re.fullmatch(r"snapshots/[a-f0-9]{24}", snapshot):
         return
-    history = migrate_bundle_types(read_json(root / "database" / snapshot / "history.json", {}))
-    observations_path = root / "internal/cache/history/releases.json"
-    if not observations_path.exists():
-        observations = read_json(root / "database" / snapshot / "releases.json", {})
-        observations_path.parent.mkdir(parents=True, exist_ok=True)
-        observations_path.write_bytes(encoded(observations))
+    history = normalize_snapshot_bundles(
+        read_json(root / "database" / snapshot / "history.json", {})
+    )
     availability = read_json(root / "database" / snapshot / "availability.json", {})
     missing_channels = {
         (row["source_id"], row["channel"])
@@ -245,20 +276,91 @@ def restore_catalog_cache(root=ROOT):
     if not isinstance(inventory, dict):
         return
     inventory = source_channels(inventory, root)
+    try:
+        from scripts.historical_cache import (
+            load_history_indexes,
+            newly_observed_channel,
+            reconcile_channel_artifact,
+            restore_bundle_files,
+            restore_history,
+        )
+    except ModuleNotFoundError:
+        from historical_cache import (
+            load_history_indexes,
+            newly_observed_channel,
+            reconcile_channel_artifact,
+            restore_bundle_files,
+            restore_history,
+        )
+    history_dir = root / "internal/cache/history"
+    if not (history_dir / "sources.json").exists():
+        load_history_indexes(root, inventory)
+    observations = restore_observations(history_dir / "releases.json", root / "database" / snapshot)
+    catalog_sources = read_json(root / "database" / snapshot / "sources.json", [])
+    active_urls = {
+        normalize_source(item["patches"], root).lower()
+        for item in inventory.values()
+        if isinstance(item, dict) and item.get("patches")
+    }
+    channel_selections = restore_history(
+        root,
+        history,
+        {item["id"]: item for item in catalog_sources if item["url"].lower() in active_urls},
+        observations=observations,
+    )
     cache = root / "internal/cache/bundles"
     discovery_path = cache / "discovery-status.json"
     discovery = read_json(discovery_path, {})
+    previous_discovery = discovery.copy()
+    previous_observations = None
     for key, settings in inventory.items():
         if not isinstance(settings, dict) or not isinstance(settings.get("patches"), str):
             continue
-        source_id = digest(normalize_source(settings["patches"], root).lower().encode())[:16]
+        source = normalize_source(settings["patches"], root).lower()
+        source_id = digest(source.encode())[:16]
         channel = (
             "latest"
             if settings.get("latest")
             else "dev" if settings.get("prerelease") else "stable"
         )
-        if (source_id, channel) in missing_channels:
-            discovery.setdefault(key, "no_matching_release")
+        base = re.sub(r"-(latest|stable|dev)$", "", key)
+        folder = cache / f"{base}-patch-bundles"
+        raw_path = channel_input_path(folder, key)
+        if (source_id, channel) in missing_channels and key not in discovery:
+            if observations.get(source) and raw_path.is_file():
+                if previous_observations is None:
+                    previous_observations = snapshot_observations(root / "database" / snapshot)
+                if newly_observed_channel(
+                    read_json(raw_path), channel, observations[source],
+                    previous_observations.get(source, {}),
+                ):
+                    continue
+            discovery[key] = "no_matching_release"
+        if discovery.get(key) == "no_matching_release":
+            continue
+        patch_path = folder / f"{key}-patches-list.json"
+        status_path = folder / f"{key}-extraction.json"
+        local = list_proof = None
+        if raw_path.exists():
+            proof = read_json(status_path)
+            if not (
+                isinstance(proof, dict) and proof.get("status") == "verified"
+                and proof.get("file_hash") and proof.get("patch_list_hash")
+            ):
+                continue
+            try:
+                raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError, RecursionError):
+                raw = None
+            if isinstance(raw, dict) and raw:
+                local, list_proof = raw, proof
+                try:
+                    with patch_path.open("rb") as stream:
+                        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if checksum == proof["patch_list_hash"]:
+                        continue
+                except FileNotFoundError:
+                    pass
         item = next(
             (
                 item
@@ -270,90 +372,26 @@ def restore_catalog_cache(root=ROOT):
         )
         if item is None:
             continue
-        base = re.sub(r"-(latest|stable|dev)$", "", key)
-        folder = cache / f"{base}-patch-bundles"
-        raw_path = folder / f"{key}-patches-bundle.json"
-        if raw_path.exists():
+        bundle = dict(item["bundle"])
+        if not reconcile_release(bundle, source, observations):
             continue
-        bundle = item["bundle"]
-        folder.mkdir(parents=True, exist_ok=True)
-        if bundle["bundle_type"] == "ReVanced:v21":
-            raw = {
-                "patches": {"version": bundle["version"], "url": bundle["download_url"]},
-                "integrations": bundle.get("integrations"),
-                "provider_digest": bundle.get("provider_digest"),
-                "created_at": bundle.get("created_at"),
-                "description": bundle.get("description"),
-                "signature_download_url": bundle.get("signature_download_url"),
-                "is_prerelease": bundle.get("is_prerelease"),
-                "bundle_type": bundle["bundle_type"],
-            }
-        else:
-            raw = {
-                field: bundle.get(field)
-                for field in (
-                    "version",
-                    "download_url",
-                    "provider_digest",
-                    "signature_download_url",
-                    "bundle_type",
-                    "is_prerelease",
-                    "created_at",
-                    "description",
-                )
-            }
-        raw_path.write_bytes(encoded(raw))
-        patch_path = folder / f"{key}-patches-list.json"
-        if isinstance(bundle["patch_metadata_version"], str):
-            patch_path.write_bytes(
-                encoded(
-                    {
-                        "version": bundle["patch_metadata_version"],
-                        "patches": history_patch_inventory(item),
-                        "metadata_schema_version": bundle.get("patch_metadata_schema_version", 0),
-                    }
-                )
-            )
-        status = {
-            "version": bundle["version"],
-            "download_url": bundle["download_url"],
-            "status": bundle["extraction_status"],
-            "runtime": bundle["patcher_runtime"],
-            "reseam_bundle": bundle.get("reseam_bundle"),
-            "provider_digest": bundle.get("extracted_provider_digest"),
-            "file_hash": bundle["file_hash"],
-            "attempted_at": bundle.get("patch_refresh_attempted_at"),
-            "failure_fingerprint": bundle.get("patcher_failure_fingerprint"),
-            "terminal": bundle.get("extraction_terminal", False),
-            "bundle_type": bundle.get("bundle_type"),
-            "runtime_config_hash": bundle.get("patcher_failure_config_hash"),
-            "parser_revision": bundle.get("patcher_parser_revision"),
-            "completeness_version": bundle.get("patch_completeness_version", 0),
-            "runtime_attempts": bundle.get("runtime_attempts", []),
-            "patch_list_hash": (
-                digest(patch_path.read_bytes()) if bundle["metadata_status"] == "verified" else None
-            ),
-        }
-        (folder / f"{key}-extraction.json").write_bytes(encoded(status))
-        discovery.setdefault(key, bundle.get("release_status", "unverified"))
-    if discovery:
-        cache.mkdir(parents=True, exist_ok=True)
-        discovery_path.write_bytes(encoded(discovery))
-    try:
-        from scripts.historical_cache import restore_history
-    except ModuleNotFoundError:
-        from historical_cache import restore_history
-    catalog_sources = read_json(root / "database" / snapshot / "sources.json", [])
-    active_urls = {
-        normalize_source(item["patches"], root).lower()
-        for item in inventory.values()
-        if isinstance(item, dict) and item.get("patches")
-    }
-    restore_history(
-        root,
-        history,
-        {item["id"]: item for item in catalog_sources if item["url"].lower() in active_urls},
-    )
+        if source in observations and channel != "latest" and (
+            bool(bundle["is_prerelease"]) != (channel == "dev")
+        ):
+            continue
+        asset = source_id, bundle["version"], bundle["download_url"]
+        if asset in channel_selections and not reconcile_channel_artifact(
+            channel_selections[asset], bundle
+        ):
+            continue
+        restored = restore_bundle_files(
+            item, bundle, local, raw_path, patch_path, status_path,
+            encode=encoded, list_proof=list_proof,
+        )
+        if restored and local is None:
+            discovery.setdefault(key, bundle.get("release_status", "unverified"))
+    if discovery != previous_discovery:
+        atomic_write(discovery_path, encoded(discovery))
     write_extraction_policy(root)
 
 
@@ -400,6 +438,9 @@ def stable_refresh_attempts(output, previous_path, bundles, summaries):
 
 
 def build_database(root=ROOT, *, restore=True):
+    # Parser sources and runtime configuration are shared by all bundles in this build.
+    failure_environment = cache(_failure_environment)
+    normalized_source = cache(normalize_source)
     try:
         from scripts.source_cleanup import clean_inputs, clean_snapshots
     except ModuleNotFoundError:
@@ -417,39 +458,58 @@ def build_database(root=ROOT, *, restore=True):
     previous_path = previous.get("snapshot", "")
     history = {}
     if re.fullmatch(r"snapshots/[a-f0-9]{24}", previous_path):
-        history = migrate_bundle_types(read_json(output / previous_path / "history.json", {}))
+        history = normalize_snapshot_bundles(read_json(output / previous_path / "history.json", {}))
+    snapshot_release_urls = {}
+    historical_release_urls = {}
+    for item in history.values():
+        prior = item["bundle"]
+        if prior.get("release_url"):
+            snapshot_release_urls.setdefault(
+                (prior["source_id"], prior["version"]), prior["release_url"]
+            )
     disabled = disabled_sources(inventory, root)
     unavailable = unavailable_sources(inventory, root)
     configured_urls = {
-        normalize_source(item["patches"], root).lower()
+        normalized_source(item["patches"], root).lower()
         for item in inventory.values()
         if isinstance(item, dict) and item.get("patches")
     }
-    observations = read_json(root / "internal/cache/history/releases.json", {})
+    observations = read_index(root / "internal/cache/history/releases.json")
     observations = {
         url: versions for url, versions in observations.items() if url in configured_urls
     }
-    historical_inventory = read_json(root / "internal/cache/history/sources.json", {})
-    inventory = {
-        **inventory,
-        **{
-            key: item
-            for key, item in historical_inventory.items()
-            if normalize_source(item["patches"], root).lower() in configured_urls
-        },
-    }
+    historical_inventory = read_index(root / "internal/cache/history/sources.json")
+    inputs = [(key, item, False) for key, item in inventory.items()]
+    inputs.extend(
+        (key, item, True) for key, item in historical_inventory.items()
+        if normalized_source(item["patches"], root).lower() in configured_urls
+    )
+    inputs.sort(key=itemgetter(0))
     sources, bundles, details = {}, {}, {}
     detail_ranks = {}
+    channel_observations = {}
+    publisher_fields = ("description", "signature_download_url", "release_url")
     input_bundles = set()
-    historical_inputs = set()
+    historical_metadata = {}
+    latest_history_rows = []
+    legacy_categories = {}
+
+    def asset(key):
+        row = bundles[key]
+        return (
+            row["source_id"], row["version"], row["download_url"], row["bundle_type"],
+            provider_digest_key(row.get("provider_digest")),
+        )
+
     missing, retired = [], []
-    run = read_json(root / "internal/cache/bundle-run-metadata.json", {}).get("bundles", {})
+    run_metadata = read_json(root / "internal/cache/bundle-run-metadata.json", {})
+    run = run_metadata.get("bundles") if isinstance(run_metadata, dict) else None
     discovery = read_json(root / "internal/cache/bundles/discovery-status.json", {})
     repository_metadata = read_json(root / "database/repository-metadata.json", {})
-    for key, settings in sorted(inventory.items()):
+    for key, settings, historical in inputs:
         if not isinstance(settings, dict) or not isinstance(settings.get("patches"), str):
             continue
-        url = normalize_source(settings["patches"], root)
+        url = normalized_source(settings["patches"], root)
         source_id = digest(url.lower().encode())[:16]
         base = settings.get("alias") or re.sub(r"-(latest|stable|dev)$", "", key)
         channel = (
@@ -492,68 +552,77 @@ def build_database(root=ROOT, *, restore=True):
             source["aliases"].append(base)
         if not source["enabled"]:
             continue
-        relative = f"internal/cache/bundles/{base}-patch-bundles/{key}-patches-bundle.json"
-        if settings.get("historical"):
-            relative = settings["cache_path"]
-            resolved = (root / relative).resolve()
+        if historical:
+            path = root / settings["cache_path"]
+            resolved = path.resolve()
             if not resolved.is_relative_to((root / "internal/cache/history").resolve()):
                 raise ValueError("Historical input escaped cache directory")
-        path = root / relative
+        else:
+            folder = root / "internal/cache/bundles" / f"{base}-patch-bundles"
+            path = channel_input_path(folder, key)
         raw = read_json(path)
-        patch_path = path.with_name(f"{key}-patches-list.json")
-        patches = read_json(patch_path, {})
-        if not isinstance(patches, dict):
-            patches = {}
-        status = read_json(path.with_name(f"{key}-extraction.json"), {})
-        if not isinstance(status, dict):
-            status = {}
-        if not settings.get("historical") and discovery.get(key) == "no_matching_release":
+        release_status = "unverified" if historical else discovery.get(key, "unverified")
+        if release_status == "no_matching_release":
             missing.append({"source_id": source_id, "channel": channel, "reason": "no_release"})
             continue
         if not isinstance(raw, dict):
-            missing.append({"source_id": source_id, "channel": channel, "reason": "missing_bundle"})
+            if not historical:
+                missing.append(
+                    {"source_id": source_id, "channel": channel, "reason": "missing_bundle"}
+                )
             continue
         modern = "download_url" in raw
         artifact = raw if modern else raw.get("patches", {})
         if not isinstance(artifact, dict):
-            missing.append({"source_id": source_id, "channel": channel, "reason": "invalid_bundle"})
+            if not historical:
+                missing.append(
+                    {"source_id": source_id, "channel": channel, "reason": "invalid_bundle"}
+                )
             continue
         version = artifact.get("version")
+        download = artifact.get("download_url" if modern else "url")
+        if any(value is not None and not isinstance(value, str) for value in (version, download)):
+            if not historical:
+                missing.append(
+                    {"source_id": source_id, "channel": channel, "reason": "invalid_bundle"}
+                )
+            continue
         if not reconcile_release(raw, url, observations):
             continue
         if (
             url.lower() in observations
-            and not settings.get("historical")
+            and not historical
             and channel != "latest"
             and raw["is_prerelease"] != (channel == "dev")
         ):
             missing.append({"source_id": source_id, "channel": channel, "reason": "no_release"})
             continue
-        download = artifact.get("download_url" if modern else "url")
-        if (
-            not version
-            or not download
-            or str(version).startswith("N/A")
-            or str(download).startswith("N/A")
+        issue = cached_bundle_issue(raw)
+        if issue:
+            if not historical:
+                missing.append({"source_id": source_id, "channel": channel, "reason": issue})
+            continue
+        family = cached_bundle_family(raw, download)
+        if family not in BUNDLE_TYPES.values():
+            if not historical:
+                missing.append(
+                    {"source_id": source_id, "channel": channel, "reason": "invalid_bundle"}
+                )
+            continue
+        status = read_json(path.with_name(f"{key}-extraction.json"), {})
+        if not valid_extraction_record(status) or not extraction_matches_asset(
+            status, version, download, family
         ):
-            missing.append({"source_id": source_id, "channel": channel, "reason": "no_release"})
-            continue
-        if auxiliary_bundle({"url": download}):
-            missing.append(
-                {"source_id": source_id, "channel": channel, "reason": "non_runtime_asset"}
-            )
-            continue
-        if status.get("version") != version or status.get("download_url") != download:
             status = {}
-        prior_release = next(
-            (
-                item["bundle"]
-                for item in history.values()
-                if item["bundle"]["source_id"] == source_id and item["bundle"]["version"] == version
-            ),
-            {},
+        runtime = status.get("runtime")
+        if not valid_recorded_runtime(runtime):
+            status = {**status, "runtime": None}
+            if status.get("status") == "verified":
+                status["status"] = "unverified"
+        file_hash = observed_file_hash(
+            status.get("file_hash"), raw.get("provider_digest"), status.get("status"),
+            status.get("provider_digest"),
         )
-        file_hash = status.get("file_hash")
         identity = digest(
             encoded(
                 [
@@ -562,37 +631,28 @@ def build_database(root=ROOT, *, restore=True):
                     download,
                     file_hash,
                     raw.get("provider_digest"),
-                    raw.get("bundle_type"),
+                    family,
                 ]
             )
         )[:24]
         input_bundles.add(identity)
-        if settings.get("historical"):
-            historical_inputs.add(identity)
-        patch_array = patches.get("patches") if isinstance(patches, dict) else None
-        valid = (
-            isinstance(patch_array, list)
-            and (bool(patch_array) or isinstance(patches.get("version"), str))
-            and all(
-                isinstance(p, dict) and (p.get("name") is None or isinstance(p["name"], str))
-                for p in patch_array
-            )
-        )
-        same_version = isinstance(patches, dict) and patches.get("version") == version
-        family = canonical_bundle_type(raw.get("bundle_type")) or (
-            "Reseam"
-            if urlparse(download).path.lower().endswith(".reseam")
-            else (
-                "Morphe:V1"
-                if urlparse(download).path.lower().endswith(".mpp")
-                else ("ReVanced:v22" if modern else "ReVanced:v21")
-            )
-        )
-        if family not in {"Morphe:V1", "ReVanced:v22", "ReVanced:v21", "Reseam"}:
-            raise ValueError("Unsupported bundle type: " + str(family))
+        if historical:
+            historical_metadata[identity] = raw
+        # Parse and verify one read, even if extraction replaces the file during this build.
+        patch_path = path.with_name(f"{key}-patches-list.json")
+        try:
+            patch_data = patch_path.read_bytes()
+            patches = json.loads(patch_data.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            patch_data, patches = b"", {}
+        valid = valid_patch_list(patches)
+        if not valid:
+            patches = {}
+        patch_array = patches.get("patches", [])
+        same_version = patches.get("version") == version
         # Older extraction could overwrite repeated compatibility entries.
         # Keep its list readable, but re-extract before trusting its compatibility.
-        schema_current = patches.get("metadata_schema_version") == PATCH_METADATA_SCHEMA_VERSION
+        schema_current = current_patch_schema(patches.get("metadata_schema_version"))
         proof = bool(
             valid
             and same_version
@@ -601,25 +661,40 @@ def build_database(root=ROOT, *, restore=True):
                 family, len(patch_array), status.get("completeness_version", 0), patch_array
             )
             and status.get("status") == "verified"
-            and status.get("download_url") == download
-            and status.get("version") == version
             and file_hash
             and digest_matches(raw.get("provider_digest"), file_hash, status.get("provider_digest"))
-            and status.get("patch_list_hash") == digest(patch_path.read_bytes())
+            and status.get("patch_list_hash") == digest(patch_data)
         )
+        del patch_data
         freshness = (
             "verified"
             if proof
             else ("stale" if valid and not same_version else "unverified" if valid else "missing")
         )
-        paused = not proof and paused_failure(root, status, raw, family)
+        paused = not proof and paused_failure(
+            root, status, raw, family, environment=failure_environment
+        )
+        if historical and isinstance(raw.get("release_url"), str) and raw["release_url"]:
+            historical_release_urls[source_id, version] = raw["release_url"]
+        run_entry = run.get(key) if isinstance(run, dict) and not historical else None
+        run_patches = run_entry.get("patches", {}) if isinstance(run_entry, dict) else None
+        if (
+            not isinstance(run_patches, dict)
+            or run_patches.get("version", version) != version
+            or run_patches.get("download_url", download) != download
+        ):
+            run_entry, run_patches = {}, {}
+        # Channel files are written before the run summary and can survive an interrupted refresh.
+        release_category = raw.get("is_prerelease")
+        if not isinstance(release_category, bool):
+            release_category = run_entry.get("is_prerelease")
         bundle = bundles.setdefault(
             identity,
             {
                 "id": identity,
                 "source_id": source_id,
                 "bundle_type": family,
-                "release_status": discovery.get(key, "unverified"),
+                "release_status": release_status,
                 "ecosystem": family.split(":")[0].lower(),
                 "version": version,
                 "created_at": raw.get("created_at"),
@@ -632,17 +707,12 @@ def build_database(root=ROOT, *, restore=True):
                 "extracted_provider_digest": status.get("provider_digest"),
                 "channels": [],
                 "import_urls": {},
-                "is_prerelease": run.get(key, {}).get(
-                    "is_prerelease",
-                    raw.get(
+                "is_prerelease": (
+                    release_category if isinstance(release_category, bool)
+                    else history.get(identity, {}).get("bundle", {}).get(
                         "is_prerelease",
-                        history.get(identity, {})
-                        .get("bundle", {})
-                        .get(
-                            "is_prerelease",
-                            channel == "dev" or release_is_prerelease({"tag_name": version}),
-                        ),
-                    ),
+                        channel == "dev" or release_is_prerelease({"tag_name": version}),
+                    )
                 ),
                 "is_latest": False,
                 "metadata_status": freshness,
@@ -662,40 +732,52 @@ def build_database(root=ROOT, *, restore=True):
                 "patcher_failure_fingerprint": status.get("failure_fingerprint"),
                 "patch_count": len(patch_array) if proof else 0,
                 "packages": [],
-                "release_url": run.get(key, {}).get("patches", {}).get("release_url")
-                or prior_release.get("release_url"),
+                "release_url": None,
             },
         )
         if url.lower() in observations:
             bundle["is_prerelease"] = raw["is_prerelease"]
-        if timestamp_rank(status.get("attempted_at")) > timestamp_rank(
-            bundle["patch_refresh_attempted_at"]
-        ):
-            bundle["patch_refresh_attempted_at"] = status["attempted_at"]
-            if bundle["metadata_status"] != "verified":
-                bundle.update(
-                    extraction_status=status.get("status", "unverified"),
-                    extracted_provider_digest=status.get("provider_digest"),
-                    patcher_runtime=status.get("runtime"),
-                    reseam_bundle=status.get("reseam_bundle"),
-                    extraction_terminal=paused,
-                    patcher_failure_fingerprint=status.get("failure_fingerprint"),
-                    patcher_failure_config_hash=status.get("runtime_config_hash"),
-                    patcher_parser_revision=status.get("parser_revision"),
-                    patch_completeness_version=status.get("completeness_version", 0),
-                    runtime_attempts=status.get("runtime_attempts", []),
-                    need_patches_update=not (proof or paused),
-                )
+        else:
+            # Older inputs can keep the only explicit category in a companion registry row.
+            flag = release_category
+            if flag is None:
+                if historical:
+                    flag = settings.get("prerelease")
+                elif channel != "latest":
+                    flag = channel == "dev"
+            if isinstance(flag, bool):
+                legacy_categories.setdefault(asset(identity), set()).add(flag)
+        if historical and settings.get("is_latest") is True:
+            latest_history_rows.append(bundle)
+        attempt_rank = timestamp_rank(status.get("attempted_at"))
         detail_rank = (
             proof,
             same_version,
-            timestamp_rank(status.get("attempted_at")),
-            not settings.get("historical"),
+            attempt_rank,
+            not historical,
         )
         preferred_metadata = valid and (
             identity not in detail_ranks or detail_rank >= detail_ranks[identity]
         )
         preferred_proof = proof and preferred_metadata
+        newer_attempt = attempt_rank > timestamp_rank(bundle["patch_refresh_attempted_at"])
+        if newer_attempt:
+            bundle["patch_refresh_attempted_at"] = status["attempted_at"]
+        # Track the latest attempt separately from the record that verified the selected patches.
+        if preferred_proof or (newer_attempt and bundle["metadata_status"] != "verified"):
+            bundle.update(
+                extraction_status=status.get("status", "unverified"),
+                extracted_provider_digest=status.get("provider_digest"),
+                patcher_runtime=status.get("runtime"),
+                reseam_bundle=status.get("reseam_bundle"),
+                extraction_terminal=paused,
+                patcher_failure_fingerprint=None if proof else status.get("failure_fingerprint"),
+                patcher_failure_config_hash=status.get("runtime_config_hash"),
+                patcher_parser_revision=status.get("parser_revision"),
+                patch_completeness_version=status.get("completeness_version", 0),
+                runtime_attempts=status.get("runtime_attempts", []),
+                need_patches_update=not (proof or paused),
+            )
         if preferred_metadata:
             bundle.update(
                 metadata_status=freshness,
@@ -704,25 +786,15 @@ def build_database(root=ROOT, *, restore=True):
                 patch_list_available=True,
                 patch_count=len(patch_array) if proof else 0,
             )
-        if preferred_proof:
-            bundle.update(
-                metadata_status="verified",
-                need_patches_update=False,
-                extraction_terminal=False,
-                patcher_failure_fingerprint=None,
-                patch_count=len(patch_array),
-                patcher_runtime=status.get("runtime"),
-                reseam_bundle=status.get("reseam_bundle"),
-                extracted_provider_digest=status.get("provider_digest"),
-                extraction_status=status.get("status"),
-                patch_metadata_version=patches.get("version"),
-                patch_metadata_schema_version=patches.get("metadata_schema_version", 0),
-                patch_list_available=True,
-            )
-        if not settings.get("historical"):
-            # History may be visited first and carry an old integration APK.
-            # Current channel metadata also takes precedence when it removes it.
-            bundle["integrations"] = raw.get("integrations")
+        if not historical:
+            if not bundle["created_at"]:
+                bundle["created_at"] = raw.get("created_at")
+            metadata = {field: raw[field] for field in publisher_fields if field in raw}
+            channel_url = metadata.get("release_url")
+            if not isinstance(channel_url, str) or not channel_url:
+                metadata["release_url"] = run_patches.get("release_url")
+            metadata["integrations"] = raw.get("integrations")
+            channel_observations.setdefault(identity, []).append((release_status, metadata))
             if channel not in bundle["channels"]:
                 bundle["channels"].append(channel)
             bundle["import_urls"][channel] = (
@@ -758,6 +830,7 @@ def build_database(root=ROOT, *, restore=True):
         if item["bundle"]["source_id"] not in sources:
             continue
         bundle = item["bundle"].copy()
+        bundle["file_hash"] = catalog_file_hash(bundle)
         if auxiliary_bundle({"url": bundle.get("download_url", "")}):
             retired.append(identity)
             continue
@@ -767,33 +840,66 @@ def build_database(root=ROOT, *, restore=True):
         if identity not in bundles:
             if sources[bundle["source_id"]]["enabled"]:
                 bundle.update(channels=[], is_latest=False, import_urls={})
-            bundles[identity], details[identity] = bundle, history_patch_inventory(item)
+            retained_patches = history_patch_inventory(item)
+            details[identity] = retained_patches or []
+            if retained_patches is None:
+                bundle.update(
+                    metadata_status="missing", patch_list_available=False, patch_count=0,
+                    patch_metadata_version=None, patch_metadata_schema_version=0,
+                    need_patches_update=not bundle.get("extraction_terminal"),
+                )
+            elif bundle["metadata_status"] == "verified" and not (
+                bundle["file_hash"]
+                and bundle.get("extraction_status") == "verified"
+                and bundle.get("patch_list_available", True) is True
+                and valid_recorded_runtime(bundle.get("patcher_runtime"))
+                and bundle.get("patch_metadata_version") == bundle["version"]
+                and current_patch_schema(bundle.get("patch_metadata_schema_version"))
+                and digest_matches(
+                    bundle.get("provider_digest"), bundle["file_hash"],
+                    bundle.get("extracted_provider_digest"),
+                )
+                and patch_completeness_current(
+                    bundle["bundle_type"], len(retained_patches),
+                    bundle.get("patch_completeness_version", 0), retained_patches,
+                )
+            ):
+                # Only a valid extraction may outrank another alias of the same artifact.
+                bundle.update(metadata_status="unverified", patch_count=0, need_patches_update=True)
+            bundles[identity] = bundle
             sources[bundle["source_id"]]["bundles"].append(identity)
 
     # Upstream upserts one record per source/version/release category. Keep the
     # previously published ID while replacing its artifact and extraction proof.
     groups = {}
     for key, bundle in bundles.items():
+        checksum = bundle.get("provider_digest")
+        if legacy_categories and (checksum is None or isinstance(checksum, str)):
+            flags = legacy_categories.get(asset(key))
+            if flags and len(flags) == 1:
+                bundle["is_prerelease"] = next(iter(flags))
         group = (bundle["source_id"], bundle["version"], bool(bundle["is_prerelease"]))
         groups.setdefault(group, []).append(key)
+    latest_history = {
+        (row["source_id"], row["version"], bool(row["is_prerelease"]))
+        for row in latest_history_rows
+    }
     canonical, canonical_details, canonical_inputs = {}, {}, set()
     for keys in groups.values():
         # The historical registry contains the asset currently selected by
         # discovery, even if a channel still has an older extraction input.
-        def asset(key):
-            row = bundles[key]
-            return (row["download_url"], row["bundle_type"], row.get("provider_digest"))
-
         selected_asset = max(
             keys,
             key=lambda key: (
-                key in historical_inputs,
+                key in historical_metadata,
                 key in input_bundles,
                 "latest" in bundles[key]["channels"],
                 bool(bundles[key]["channels"]),
             ),
         )
-        candidates = [key for key in keys if asset(key) == asset(selected_asset)]
+        selected_identity = asset(selected_asset)
+        matching_assets = [key for key in keys if asset(key) == selected_identity]
+        candidates = matching_assets
 
         def observed_rank(key):
             row = bundles[key]
@@ -804,16 +910,28 @@ def build_database(root=ROOT, *, restore=True):
             )
 
         observed = [key for key in candidates if key in input_bundles and bundles[key]["file_hash"]]
-        if observed:
-            # A successful download establishes which binary is at this URL,
-            # even when parsing it fails. Old proof applies only to that hash.
-            observed_hash = bundles[max(observed, key=observed_rank)]["file_hash"]
-            candidates = [key for key in candidates if bundles[key]["file_hash"] == observed_hash]
+        latest_observation = bundles[max(observed, key=observed_rank)] if observed else None
+        # A publisher checksum still identifies the expected binary when all local
+        # downloads failed. Reuse matching proof from an earlier snapshot if present.
+        checksum = provider_digest_key(bundles[selected_asset].get("provider_digest"))
+        if latest_observation is not None:
+            observed_hash = latest_observation["file_hash"].lower()
+        else:
+            observed_hash = checksum if valid_file_hash(checksum) else None
+        if observed_hash is not None:
+            candidates = [
+                key for key in candidates
+                if (bundles[key]["file_hash"] or "").lower() == observed_hash
+                and (
+                    latest_observation is not None or bundles[key]["metadata_status"] == "verified"
+                )
+            ] or candidates
         selected = max(
             candidates,
             key=lambda key: (
                 key in input_bundles,
                 bundles[key]["metadata_status"] == "verified",
+                detail_ranks.get(key, ()),
                 "latest" in bundles[key]["channels"],
                 bool(bundles[key]["channels"]),
             ),
@@ -832,23 +950,75 @@ def build_database(root=ROOT, *, restore=True):
             else selected
         )
         bundle = bundles[selected].copy()
+        if latest_observation is not None and timestamp_rank(
+            latest_observation["patch_refresh_attempted_at"]
+        ) > timestamp_rank(bundle["patch_refresh_attempted_at"]):
+            if bundle["metadata_status"] != "verified":
+                # The cached inventory can outlive the failure that supplied it.
+                # A newer attempt on these bytes determines whether to retry.
+                for field in (
+                    "extraction_status", "extracted_provider_digest", "patcher_runtime",
+                    "reseam_bundle", "extraction_terminal", "patcher_failure_fingerprint",
+                    "patcher_failure_config_hash", "patcher_parser_revision",
+                    "patch_completeness_version", "runtime_attempts", "need_patches_update",
+                ):
+                    bundle[field] = latest_observation[field]
+            bundle["patch_refresh_attempted_at"] = latest_observation["patch_refresh_attempted_at"]
+        release = bundle["source_id"], bundle["version"]
         # Integrations are channel metadata, independent of which cache supplied
         # the selected binary's extraction proof.
-        current = [
-            key
-            for key in keys
-            if key in input_bundles
-            and bundles[key]["channels"]
-            and asset(key) == asset(selected_asset)
-        ]
+        historical_raw = historical_metadata.get(selected_asset, {})
+        publisher_inputs = [historical_raw]
+        current = [key for key in matching_assets if key in channel_observations]
+        channel_date = None
         if current:
-            bundle["integrations"] = bundles[max(current, key=observed_rank)]["integrations"]
+            ranked_channels = sorted(current, key=observed_rank, reverse=True)
+            channel_date = bundles[ranked_channels[0]]["created_at"]
+            discovery_rows = sorted(
+                (row for key in current for row in channel_observations[key]),
+                key=lambda row: (row[0] == "available", row[0] != "unverified"),
+                reverse=True,
+            )
+            bundle["release_status"] = discovery_rows[0][0]
+            # Among equally fresh lookups, retain the existing channel and alias precedence.
+            bundle["integrations"] = next(
+                data["integrations"] for key in ranked_channels
+                for status, data in reversed(channel_observations[key])
+                if status == bundle["release_status"]
+            )
+            preferred_statuses = {"available"}
+            if sources[bundle["source_id"]]["url"].lower() not in observations:
+                # With no upstream inventory, history may just be a restored copy of the
+                # last publication. Standalone edits to current channel inputs take precedence.
+                preferred_statuses.add("unverified")
+            publisher_inputs = (
+                [data for status, data in discovery_rows if status in preferred_statuses]
+                + [historical_raw]
+                + [data for status, data in discovery_rows if status not in preferred_statuses]
+            )
+        # Rank by the provider date even when a previous snapshot supplied the verified patches.
+        bundle["created_at"] = (
+            historical_raw.get("created_at") or channel_date or bundle["created_at"]
+        )
+        # Publisher edits can change or clear these fields without changing the patch binary.
+        for field in ("description", "signature_download_url"):
+            values = (raw[field] for raw in (*publisher_inputs, bundle) if field in raw)
+            bundle[field] = next((value for value in values if isinstance(value, str | None)), None)
+        bundle["description"] = bundle["description"] or ""
+        release_urls = (data.get("release_url") for data in publisher_inputs)
+        bundle["release_url"] = (
+            next((url for url in release_urls if isinstance(url, str) and url), None)
+            or historical_release_urls.get(release)
+            or snapshot_release_urls.get(release)
+        )
         bundle["id"] = retained
         bundle["channels"] = sorted(
-            {channel for key in keys for channel in bundles[key]["channels"]}
+            {channel for key in matching_assets for channel in bundles[key]["channels"]}
         )
         bundle["import_urls"] = {
-            channel: url for key in keys for channel, url in bundles[key]["import_urls"].items()
+            channel: url
+            for key in matching_assets
+            for channel, url in bundles[key]["import_urls"].items()
         }
         canonical[retained] = bundle
         canonical_details[retained] = details.get(selected, [])
@@ -863,19 +1033,8 @@ def build_database(root=ROOT, *, restore=True):
     # History can survive without a restored extraction input. Runtime changes
     # must still make its paused failures eligible in the published catalog.
     for bundle in bundles.values():
-        if (
-            bundle["metadata_status"] == "verified"
-            and (
-                bundle.get("patch_metadata_schema_version") != PATCH_METADATA_SCHEMA_VERSION
-                or not patch_completeness_current(
-                    bundle["bundle_type"],
-                    bundle["patch_count"],
-                    bundle.get("patch_completeness_version", 0),
-                    details.get(bundle["id"], []),
-                )
-            )
-        ):
-            bundle.update(metadata_status="unverified", patch_count=0, need_patches_update=True)
+        if not valid_recorded_runtime(bundle.get("patcher_runtime")):
+            bundle["patcher_runtime"] = None
         if bundle.get("extraction_terminal"):
             status = {
                 "terminal": True,
@@ -889,7 +1048,9 @@ def build_database(root=ROOT, *, restore=True):
                 "completeness_version": bundle.get("patch_completeness_version", 0),
                 "runtime_attempts": bundle.get("runtime_attempts", []),
             }
-            if not paused_failure(root, status, bundle, bundle["bundle_type"]):
+            if not paused_failure(
+                root, status, bundle, bundle["bundle_type"], environment=failure_environment
+            ):
                 bundle.update(extraction_terminal=False, need_patches_update=True)
 
     # Upstream ranks releases separately for stable and prerelease, across
@@ -906,12 +1067,13 @@ def build_database(root=ROOT, *, restore=True):
             return float("-inf")
 
     def latest_rank(bundle):
-        # Fresh runners restore all retained assets. Keep the published choice
-        # on ties, unless discovery supplied a replacement input this run.
+        # Match the extraction queue on date ties, including before the first publication.
+        release = (bundle["source_id"], bundle["version"], bool(bundle["is_prerelease"]))
         return (
             release_time(bundle),
             bool(bundle["channels"]),
             bundle["id"] in input_bundles,
+            release in latest_history,
             bool(history.get(bundle["id"], {}).get("bundle", {}).get("is_latest")),
         )
 
@@ -942,8 +1104,12 @@ def build_database(root=ROOT, *, restore=True):
         bundle["packages"] = sorted(
             {package["name"] for patch in public for package in packages_for(patch)}
         )
+        bundle.pop("extracted_patch_count", None)
         if bundle["metadata_status"] == "verified":
             bundle["patch_count"] = len(public)
+            if internal_details[identity]:
+                # Retained D1 rows contain only the public patches.
+                bundle["extracted_patch_count"] = len(inventory)
 
     identifiers = read_json(output / "ids.json", {})
     next_ids = {table: max(mapping.values(), default=0) for table, mapping in identifiers.items()}
@@ -1302,12 +1468,16 @@ def build_database(root=ROOT, *, restore=True):
         }
         for name, versions in sorted(app_versions.items())
     ]
+    # Keep catalog metadata deterministic and preserve the extractor's field order in patches.
+    # Recovery uses that order to reproduce the bytes covered by a surviving checksum.
     files["history.json"] = {
-        key: {"bundle": value,
-              "patches": [details[key][position] for position in public_positions[key]],
-              "internal_patches": internal_details.get(key, []),
-              "patch_positions": public_positions[key]}
-        for key, value in bundles.items()
+        key: {
+            "bundle": json.loads(json.dumps(bundle, sort_keys=True)),
+            "internal_patches": internal_details.get(key, []),
+            "patch_positions": public_positions[key],
+            "patches": [details[key][position] for position in public_positions[key]],
+        }
+        for key, bundle in sorted(bundles.items())
     }
     files["availability.json"] = {"missing": missing, "retired_history": retired}
     payloads = {
@@ -1328,11 +1498,12 @@ def build_database(root=ROOT, *, restore=True):
                     "patch-name-ids.json",
                 )
             )
-            else encoded(value)
+            else encoded(value, sort_keys=name != "history.json")
         )
         for name, value in files.items()
     }
-    generation = digest(encoded({name: digest(value) for name, value in payloads.items()}))[:24]
+    payload_hashes = {name: digest(value) for name, value in payloads.items()}
+    generation = digest(encoded(payload_hashes))[:24]
     snapshot = f"snapshots/{generation}"
     target = output / snapshot
     target.mkdir(parents=True, exist_ok=True)
@@ -1346,7 +1517,7 @@ def build_database(root=ROOT, *, restore=True):
         "generation": generation,
         "snapshot": snapshot,
         "files": {
-            name: {"sha256": digest(value), "bytes": len(value)}
+            name: {"sha256": payload_hashes[name], "bytes": len(value)}
             for name, value in payloads.items()
             if name != "history.json"
         },

@@ -56,6 +56,241 @@ def remove_demo(root):
     return db.build_database(root)
 
 
+@pytest.mark.parametrize("removed_input_missing", [False, True])
+def test_cleanup_preserves_recovery_files_for_retained_channel(tmp_path, removed_input_missing):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    inventory_path = tmp_path / "config/sources.json"
+    inventory = db.read_json(inventory_path)
+    del inventory["demo-stable"]
+    write(inventory_path, inventory)
+    removed = folder / "demo-stable-patches-bundle.json"
+    for suffix in (".json", "-patches.json", "-bundle.json"):
+        shutil.copyfile(removed, folder / ("demo-stable" + suffix))
+    if removed_input_missing:
+        removed.unlink()
+    raw = folder / "demo-latest-patches-bundle.json"
+    raw.unlink()
+    proof = folder / "demo-latest-extraction.json"
+    patches = folder / "demo-latest-patches-list.json"
+    retained = {path: path.read_bytes() for path in (proof, patches)}
+
+    clean_inputs(tmp_path)
+
+    for path, data in retained.items():
+        assert path.read_bytes() == data
+    assert not list(folder.glob("demo-stable*.json"))
+    db.restore_catalog_cache(tmp_path)
+    assert db.read_json(raw)["version"] == "v1"
+
+
+@pytest.mark.parametrize("operation", ["cleanup", "discovery", "policy"])
+@pytest.mark.parametrize("kept_source", [
+    "https://api.github.com/repos/owner/demo",
+    "https://gitlab.com/api/v4/projects/team%2Fempty/releases",
+])
+def test_removed_custom_host_does_not_block_other_sources(tmp_path, operation, kept_source):
+    from scripts.release_history import save_history
+    from scripts.source_policy import write_extraction_policy
+
+    fixture(tmp_path)
+    cache = tmp_path / "internal/cache"
+    registry = {}
+    for alias, source in (
+        ("kept", kept_source),
+        ("removed", "https://retired.example/owner/old"),
+    ):
+        path = cache / "history" / f"{alias}-patch-bundles" / f"{alias}-stable-patches-bundle.json"
+        write(path, {"version": "v1", "download_url": f"https://assets.test/{alias}.rvp"})
+        registry[f"{alias}-stable"] = {
+            "patches": source, "cache_path": path.relative_to(tmp_path).as_posix(),
+        }
+    registry_path = cache / "history/sources.json"
+    write(registry_path, registry)
+    issues = cache / "refresh-issues.json"
+    write(issues, [{"source": row["patches"]} for row in registry.values()])
+    if operation == "policy":
+        assert write_extraction_policy(tmp_path) == {"removed-patch-bundles"}
+    elif operation == "discovery":
+        inventory = db.read_json(tmp_path / "config/sources.json")
+        assert set(save_history(tmp_path, inventory, {})) == {"kept-stable"}
+    else:
+        clean_inputs(tmp_path)
+        assert set(db.read_json(registry_path)) == {"kept-stable"}
+        assert db.read_json(issues) == [{"source": registry["kept-stable"]["patches"]}]
+        assert (tmp_path / registry["kept-stable"]["cache_path"]).exists()
+        assert not (tmp_path / registry["removed-stable"]["cache_path"]).exists()
+
+
+def test_interrupted_source_removal_recovers_both_history_indexes(tmp_path, monkeypatch):
+    from scripts import history_files
+
+    fixture(tmp_path)
+    history = tmp_path / "internal/cache/history"
+    removed = "https://github.com/owner/removed"
+    sources = {"demo": SOURCE, "removed": removed}
+    registry = {
+        alias: {
+            "patches": url,
+            "cache_path": (
+                f"internal/cache/history/{alias}-patch-bundles/{alias}-patches-bundle.json"
+            ),
+        }
+        for alias, url in sources.items()
+    }
+    write(history / "sources.json", registry)
+    write(history / "releases.json", {url: {"v1": False} for url in sources.values()})
+    atomic_write = history_files.atomic_write
+
+    def interrupt(path, data):
+        if path == history / "releases.json":
+            raise OSError("simulated interruption")
+        atomic_write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history_files, "atomic_write", interrupt)
+        with pytest.raises(OSError, match="simulated interruption"):
+            clean_inputs(tmp_path)
+
+    assert history_files.read_index(history / "sources.json") == {"demo": registry["demo"]}
+    assert history_files.read_index(history / "releases.json") == {SOURCE: {"v1": False}}
+
+
+def test_cleanup_uses_case_insensitive_source_identity_for_purge_markers(tmp_path):
+    fixture(tmp_path)
+    cache = tmp_path / "internal/cache"
+    marker = cache / "source-removals.json"
+    archive = cache / "history/archive.json"
+    configured = "https://github.com/Owner/Demo"
+    removed = "https://github.com/Owner/Removed"
+    write(archive, {"sources": {configured: {}, removed: {}}, "releases": {}})
+    write(marker, [configured.upper(), removed.upper()])
+
+    clean_inputs(tmp_path)
+    assert db.read_json(marker) == [removed.lower()]
+    assert set(db.read_json(archive)["sources"]) == {configured}
+
+    write(marker, [configured.upper()])
+    clean_inputs(tmp_path)
+    assert not marker.exists()
+
+
+def test_cleanup_retains_official_history_pages_only_for_configured_sources(tmp_path):
+    from scripts import reseam_api, revanced_api
+
+    write(tmp_path / "config/git-hosts.json", {"git.reseam.app": "gitea"})
+    sources = tmp_path / "config/sources.json"
+    write(sources, {
+        "revanced": {"patches": revanced_api.OFFICIAL_SOURCE.lower()},
+        "reseam": {"patches": reseam_api.OFFICIAL_SOURCE},
+    })
+    cache = tmp_path / "internal/cache"
+    urls = [revanced_api.HISTORY_URL, reseam_api.HISTORY_URL]
+    rows = {url: {"etag": "saved", "releases": []} for url in urls}
+    aggregate = cache / "release_cache.json"
+    write(aggregate, rows)
+    pages = [cache / "release-pages" / f"{i}.json" for i in range(len(urls))]
+    for path, url in zip(pages, urls, strict=True):
+        write(path, {url: rows[url]})
+
+    clean_inputs(tmp_path)
+    assert db.read_json(aggregate) == rows
+    assert all(path.is_file() for path in pages)
+
+    write(sources, {"revanced": {"patches": revanced_api.OFFICIAL_SOURCE.lower()}})
+    clean_inputs(tmp_path)
+    assert db.read_json(aggregate) == {urls[0]: rows[urls[0]]}
+    assert pages[0].exists()
+    assert not pages[1].exists()
+
+
+@pytest.mark.parametrize("removed_route", ["named", "numeric"])
+@pytest.mark.parametrize("page_suffix", ["", "/cursor/older"])
+def test_cleanup_follows_numeric_page_links_and_discards_unreadable_cache(
+    tmp_path, removed_route, page_suffix
+):
+    from scripts.git_hosts import endpoint
+
+    fixture(tmp_path)
+    first = endpoint("https://gitlab.com/team/empty", root=tmp_path)
+    second = "https://GITLAB.COM:443/api/v4/projects/123/releases?page=2"
+    third = "https://gitlab.com/api/v4/projects/123/releases?page=3"
+    removed_numeric = second.replace("/123/", "/456/")
+    removed_named = first.replace("team%2Fempty", "team%2Fremoved") + "?page=4"
+    removed_named = removed_named.replace("/releases?", f"/releases{page_suffix}?")
+    removed_numeric = removed_numeric.replace("/releases?", f"/releases{page_suffix}?")
+    pages = tmp_path / "internal/cache/release-pages"
+    for name, url, following in [
+        ("a", third, removed_named if removed_route == "named" else removed_numeric),
+        ("b", second, third),
+        ("c", first, second),
+        ("d", removed_numeric, None),
+        ("e", removed_named, None),
+    ]:
+        entry = {"etag": "saved", "releases": [], "next_url": following}
+        write(pages / (name + ".json"), {url: entry})
+    broken = pages / "broken.json"
+    broken.write_bytes(b"{")
+
+    clean_inputs(tmp_path)
+    assert {path.stem for path in pages.glob("*.json")} == {"a", "b", "c"}
+
+
+@pytest.mark.parametrize("damaged", ["invalid-release", "checksummed-continuation"])
+def test_damaged_page_override_preserves_the_usable_aggregate_chain(tmp_path, damaged):
+    from scripts.git_hosts import endpoint
+    from scripts.release_cache import encode_page_entries
+
+    fixture(tmp_path)
+    first = endpoint("https://gitlab.com/team/empty", root=tmp_path)
+    next_url = "https://gitlab.com/api/v4/projects/123/releases?page=2"
+    cache = tmp_path / "internal/cache"
+    pages = cache / "release-pages"
+    primary = {"etag": "old", "releases": [], "next_url": next_url}
+    write(cache / "release_cache.json", {first: primary})
+    if damaged == "checksummed-continuation":
+        override = encode_page_entries({first: dict(primary)})
+        del override[first]["page"]["next_url"]
+    else:
+        override = {first: {"etag": "broken", "releases": [None]}}
+    write(pages / "first.json", override)
+    second = {next_url: {"etag": "second", "releases": [{"tag_name": "v1"}]}}
+    write(pages / "second.json", second)
+
+    clean_inputs(tmp_path)
+    assert db.read_json(pages / "second.json") == second
+
+
+def test_cleanup_matches_components_to_their_registered_folder(tmp_path):
+    current = fixture(tmp_path)
+    cache = current.parent.parent
+    obsolete = current.parent / "retired-patch-bundles"
+    other = current.parent / "empty-patch-bundles"
+    history = cache / "history"
+    first = history / "legacy-one-patch-bundles"
+    second = history / "legacy-two-patch-bundles"
+    registry = {}
+    for folder, alias in ((first, "one-stable"), (second, "two-stable")):
+        raw = folder / f"{alias}-patches-bundle.json"
+        write(raw, {"version": "v1", "download_url": "https://example.test/old.rvp"})
+        registry[alias] = {"patches": SOURCE, "cache_path": raw.relative_to(tmp_path).as_posix()}
+    write(history / "sources.json", registry)
+    # A copied input in a retired folder and copies inside another retained folder.
+    misplaced = [
+        obsolete / "demo-stable-patches-bundle.json",
+        other / "demo-stable-extraction.json",
+        second / "one-stable-patches-bundle.json",
+        second / "one-stable-patches-list.json",
+    ]
+    for path in misplaced:
+        write(path, {})
+    clean_inputs(tmp_path)
+    assert not obsolete.exists()
+    assert not any(path.exists() for path in misplaced)
+    assert (current / "demo-stable-extraction.json").is_file()
+    assert all((tmp_path / row["cache_path"]).is_file() for row in registry.values())
+
+
 @pytest.mark.parametrize("removed", [True, False])
 def test_site_build_after_source_removal_or_disabling(tmp_path, monkeypatch, removed):
     monkeypatch.delenv("CATALOG_BACKEND", raising=False)
@@ -314,7 +549,11 @@ def test_extraction_issues_only_report_attempts_from_current_run(tmp_path):
     assert len(rows) == 1 and rows[0]["error"] == "v1: download_failure"
 
 
-@pytest.mark.parametrize("failure", [404, 502, "timeout", "malformed_asset", "missing_identity"])
+@pytest.mark.parametrize("failure", [
+    404, 502, "timeout", "malformed_asset", "malformed_links", "non_object_asset",
+    "missing_asset_url", "relative_asset_url", "invalid_port", "port_out_of_range",
+    "missing_identity", "unencodable_notes", "invalid_page_url", "decoder_depth",
+])
 def test_discovery_reports_provider_errors_and_continues(tmp_path, monkeypatch, failure):
     import asyncio
 
@@ -333,13 +572,35 @@ def test_discovery_reports_provider_errors_and_continues(tmp_path, monkeypatch, 
         if "/owner/bad/" in request.url.path:
             if failure == "timeout":
                 raise httpx.ReadTimeout("upstream timeout", request=request)
-            if failure == "malformed_asset":
-                return httpx.Response(
-                    200,
-                    json=[
-                        release(3, assets=[{"browser_download_url": "https://[invalid/patch.rvp"}])
-                    ],
-                )
+            malformed_urls = {
+                "malformed_asset": "https://[invalid/patch.rvp",
+                "invalid_port": "https://example.test:invalid/patch.rvp",
+                "port_out_of_range": "https://example.test:65536/patch.rvp",
+            }
+            if failure in malformed_urls:
+                asset = {"browser_download_url": malformed_urls[failure]}
+                return httpx.Response(200, json=[release(3, assets=[asset])])
+            if failure == "malformed_links":
+                return httpx.Response(200, json=[release(3, assets={"links": "invalid"})])
+            if failure in {"missing_asset_url", "relative_asset_url"}:
+                asset = {"url": "/patch.rvp"} if failure == "relative_asset_url" else {}
+                return httpx.Response(200, json=[release(3, assets=[asset])])
+            if failure == "decoder_depth":
+                def too_deep():
+                    raise RecursionError("JSON nesting exceeds the decoder limit")
+
+                response = httpx.Response(200)
+                monkeypatch.setattr(response, "json", too_deep)
+                return response
+            if failure == "non_object_asset":
+                return httpx.Response(200, json=[release(3, assets=[None])])
+            if failure == "unencodable_notes":
+                row = {**release(3), "body": "notes ending in an incomplete pair: \ud800"}
+                return httpx.Response(200, content=json.dumps([row]).encode("ascii"))
+            if failure == "invalid_page_url":
+                return httpx.Response(200, json=[release(3)], headers={
+                    "Link": '<?cursor=bad\x01cursor>; rel="next"',
+                })
             if failure == "missing_identity":
                 return httpx.Response(200, json=[{"body": "Invalid release"}])
             return httpx.Response(failure)

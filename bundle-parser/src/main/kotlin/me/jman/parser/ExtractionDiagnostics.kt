@@ -17,15 +17,16 @@ private val activeParserRevision by lazy { parserRevision(catalogProjectRoot()) 
 internal fun parserRevision(): String = activeParserRevision
 
 internal fun parserRevision(root: File): String {
-    val directory = File(root, "bundle-parser/src/main/kotlin/me/jman/parser")
-    val digest = MessageDigest.getInstance("SHA-256")
-    directory.listFiles()?.filter { it.isFile && it.extension == "kt" }?.sortedBy { it.name }?.forEach {
-        digest.update(it.name.toByteArray(Charsets.UTF_8))
-        digest.update(0.toByte())
-        digest.update(it.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8))
-    }
+    val directory = File(root, "bundle-parser/src/main")
+    val sources = directory.walkTopDown().filter { it.isFile && it.extension in setOf("kt", "java") }
+        .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
     val script = File(root, "scripts/reseam_legacy.py")
-    if (script.isFile) digest.update(script.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8))
+    val digest = MessageDigest.getInstance("SHA-256")
+    for (source in sources + sequenceOf(script).filter(File::isFile)) {
+        digest.update(source.relativeTo(root).invariantSeparatorsPath.toByteArray(Charsets.UTF_8))
+        digest.update(0.toByte())
+        digest.update(source.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8))
+    }
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 

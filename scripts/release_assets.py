@@ -9,6 +9,11 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+if __package__:
+    from .extraction_policy import publishable_json
+else:
+    from extraction_policy import publishable_json
+
 BUNDLE_TYPES = {
     ".rvp": "ReVanced:v22",
     ".mpp": "Morphe:V1",
@@ -19,11 +24,43 @@ BUNDLE_TYPES = {
 
 def canonical_bundle_type(value):
     # Read old snapshots/caches without rewriting their immutable bytes.
+    if not isinstance(value, str):
+        return None
     return {
         "ReVanced:V3": "ReVanced:v21",
         "ReVanced:V4": "ReVanced:v22",
         "ReSeam": "Reseam",
     }.get(value, value)
+
+
+def artifact_identity(record):
+    patches = record.get("patches")
+    if "download_url" not in record and isinstance(patches, dict):
+        return patches.get("version"), patches.get("url")
+    return record.get("version"), record.get("download_url")
+
+
+def cached_bundle_family(raw, download):
+    declared = raw.get("bundle_type")
+    if declared not in (None, ""):
+        return canonical_bundle_type(declared)
+    if "download_url" not in raw:
+        return "ReVanced:v21"
+    path = unquote(urlsplit(download).path).lower()
+    if path.endswith(".mpp"):
+        return "Morphe:V1"
+    if path.endswith(".reseam"):
+        return "Reseam"
+    return "ReVanced:v22"
+
+
+def extraction_matches_asset(record, version, download_url, family):
+    if record.get("version") != version or record.get("download_url") != download_url:
+        return False
+    recorded_family = record.get("bundle_type")
+    if recorded_family in (None, ""):
+        return True  # Early extraction records did not store a bundle family.
+    return isinstance(recorded_family, str) and canonical_bundle_type(recorded_family) == family
 
 
 def migrate_bundle_types(history):
@@ -33,50 +70,108 @@ def migrate_bundle_types(history):
     return history
 
 
-def release_assets(release):
+def release_assets(release, *, strict_urls=False):
     assets = release.get("assets", [])
     if isinstance(assets, Mapping):
-        assets = assets.get("links", [])
+        assets = assets.get("links")
+    if not isinstance(assets, list):
+        if strict_urls:
+            raise ValueError("Release asset links must be a list")
+        return []
     result = []
-    for asset in assets if isinstance(assets, list) else []:
+    for asset in assets:
         if not isinstance(asset, Mapping):
+            if strict_urls:
+                raise ValueError("Release asset must be an object")
             continue
         url = asset.get("browser_download_url") or asset.get("direct_asset_url") or asset.get("url")
         if not isinstance(url, str):
+            if strict_urls:
+                raise ValueError("Release asset has no download URL")
             continue
-        parsed = urlsplit(url)
-        if parsed.scheme in {"http", "https"} and parsed.netloc:
+        try:
+            parsed = urlsplit(url)
+            web_url = parsed.scheme in {"http", "https"}
+            if web_url:
+                # urllib validates a port's syntax and range only when it is accessed.
+                _ = parsed.port
+        except ValueError:
+            if strict_urls:
+                raise
+            continue
+        if strict_urls and (not parsed.scheme or (web_url and not parsed.hostname)):
+            raise ValueError("Release asset URL must be absolute")
+        if web_url and parsed.hostname:
+            checksum = asset.get("digest")
+            if strict_urls and checksum is not None and not isinstance(checksum, str):
+                raise ValueError("Release asset digest must be a string")
             result.append(
                 {
                     "url": url,
                     "name": str(asset.get("name") or ""),
-                    "provider_digest": asset.get("digest"),
+                    "provider_digest": checksum,
                 }
             )
     return result
 
 
+def _url_filename(asset):
+    return unquote(urlsplit(asset["url"]).path.rsplit("/", 1)[-1])
+
+
+def _declared_filename(asset):
+    return asset.get("name", "").split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
+
+
 def asset_extension(asset):
     """A concrete URL suffix wins over a host's human-readable asset title."""
-    filename = urlsplit(asset["url"]).path.rsplit("/", 1)[-1]
+    filename = _url_filename(asset)
     extension = PurePosixPath(filename).suffix.lower()
     if extension or ("." in filename[1:] and not filename.endswith(".")):
         return extension
-    return PurePosixPath(asset.get("name", "").split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+    return PurePosixPath(_declared_filename(asset)).suffix.lower()
 
 
 def auxiliary_bundle(asset):
     """Source, documentation and test archives are not runnable patch bundles."""
-    filename = unquote(urlsplit(asset["url"]).path.rsplit("/", 1)[-1])
-    if not PurePosixPath(filename).suffix:
-        filename = asset.get("name", "").split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
-    return bool(
+    filename = _url_filename(asset)
+    extension = PurePosixPath(filename).suffix.lower()
+    names = [filename] if extension else []
+    declared = _declared_filename(asset)
+    if not extension or PurePosixPath(declared).suffix.lower() == extension:
+        names.append(declared)
+    return any(
         re.search(
             r"(?:^|[-_.])(?:sources?|javadoc|docs?|tests?|test-fixtures)$",
-            PurePosixPath(filename).stem,
+            PurePosixPath(name).stem,
             re.IGNORECASE,
         )
+        for name in names
     )
+
+
+def cached_bundle_issue(raw):
+    """Classify cached artifact fields using the catalog's availability reasons."""
+    if not publishable_json(raw):
+        return "invalid_bundle"
+    provider_digest = raw.get("provider_digest")
+    if provider_digest is not None and not isinstance(provider_digest, str):
+        return "invalid_bundle"
+    version, download = artifact_identity(raw)
+    for field in (version, download):
+        if field is not None and not isinstance(field, str):
+            return "invalid_bundle"
+        value = (field or "").strip()
+        if not value or value.startswith("N/A") or value.casefold() == "n/a":
+            return "no_release"
+    try:
+        parsed = urlsplit(download)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return "invalid_bundle"
+        _ = parsed.port  # Access validates the port, just as in release discovery.
+        return "non_runtime_asset" if auxiliary_bundle({"url": download}) else None
+    except ValueError:
+        return "invalid_bundle"
 
 
 def choose_patch_bundle(assets):
@@ -88,34 +183,63 @@ def choose_patch_bundle(assets):
     return None
 
 
+def _normalize_path_escape(match):
+    char = chr(int(match[0][1:], 16))
+    if char.isascii() and (char.isalnum() or char in "-._~"):
+        return char
+    # Reserved bytes such as %2F must stay distinct from literal path delimiters.
+    return match[0].upper()
+
+
 def _resource(url):
     parsed = urlsplit(url)
-    return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path
+    path = re.sub(r"%[0-9a-fA-F]{2}", _normalize_path_escape, parsed.path)
+    authority = parsed.netloc.lower()
+    if (parsed.scheme, parsed.port) in (("https", 443), ("http", 80)):
+        authority = authority.rsplit(":", 1)[0]
+    return parsed.scheme, authority, path
 
 
-def _filename(asset, extension):
-    path = urlsplit(asset["url"]).path
-    if PurePosixPath(path).suffix.lower() == extension:
-        return path.rsplit("/", 1)[-1]
-    if asset_extension(asset) == extension:
-        return asset.get("name", "").split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
-    return None
+def _filename(asset):
+    filename = _url_filename(asset)
+    if PurePosixPath(filename).suffix:
+        return filename
+    return _declared_filename(asset) or filename
 
 
-def artifact_signature(download, assets):
-    """Match URL/query first, then an unambiguous name; never guess across bundles."""
+_VERSIONED_STEM = re.compile(r"(?:^v|[-_]v?)(\d+(?:\.\d+)*(?:[-+][a-z0-9][a-z0-9.+-]*)?)$")
+
+
+def _signed_filename(signature):
+    name = _filename(signature).lower().removesuffix(".asc")
+    declared = _declared_filename(signature).lower()
+    suffix = PurePosixPath(name).suffix
+    # A versioned URL identifies the release even when its display name disagrees.
+    if _VERSIONED_STEM.search(name):
+        return name
+    if declared.endswith(".asc") and (not suffix or suffix[1:].isdecimal()):
+        return declared.removesuffix(".asc")
+    return name
+
+
+def artifact_signature(download, assets, *, paired_by_provider=False):
+    """Match a detached signature to the selected patch bundle or integrations APK."""
     assets = [{"url": item, "name": ""} if isinstance(item, str) else item for item in assets]
     candidates = [
         item
         for item in assets
-        if asset_extension(item) in BUNDLE_TYPES and not auxiliary_bundle(item)
+        if (extension := asset_extension(item)) == ".apk"
+        or (extension in BUNDLE_TYPES and not auxiliary_bundle(item))
     ]
     signatures = [item for item in assets if asset_extension(item) == ".asc"]
-    bundle = next((item for item in candidates if item["url"] == download), None)
-    if bundle is None:
+    selected = next((item for item in candidates if item["url"] == download), None)
+    if selected is None:
         return None
+    if paired_by_provider and len(assets) == 2 and len(signatures) == 1:
+        # The provider supplied this pair in separate download and signature fields.
+        return signatures[0]["url"]
     parsed = urlsplit(download)
-    if PurePosixPath(parsed.path).suffix.lower() in BUNDLE_TYPES:
+    if PurePosixPath(unquote(parsed.path)).suffix.lower() == asset_extension(selected):
         exact = parsed._replace(path=parsed.path + ".asc").geturl()
         matches = [item for item in signatures if item["url"] == exact]
         if matches:
@@ -126,26 +250,61 @@ def artifact_signature(download, assets):
         same_query = [item for item in matches if urlsplit(item["url"]).query == parsed.query]
         if same_query:
             return same_query[0]["url"] if len(same_query) == 1 else None
-        unique_path = sum(_resource(item["url"]) == path for item in candidates) == 1
         if matches:
+            # A query can select a sibling attachment, including a non-runnable sources JAR.
+            unique_path = sum(_resource(item["url"]) == path for item in assets) == 1
             return matches[0]["url"] if len(matches) == 1 and unique_path else None
-    name = _filename(bundle, asset_extension(bundle))
-    if (
-        name
-        and sum(
-            (_filename(item, asset_extension(item)) or "").lower() == name.lower()
-            for item in candidates
-        )
-        == 1
-    ):
-        matches = [
-            item
-            for item in signatures
-            if (_filename(item, ".asc") or "").lower() == name.lower() + ".asc"
-        ]
-        if matches:
-            return matches[0]["url"] if len(matches) == 1 else None
-    return signatures[0]["url"] if len(candidates) == 1 and signatures else None
+    filename = _filename(selected).lower()
+    names = {filename}
+    declared = _declared_filename(selected).lower()
+    if declared != filename and PurePosixPath(declared).suffix == asset_extension(selected):
+        path_version = _VERSIONED_STEM.search(PurePosixPath(filename).stem)
+        label_version = _VERSIONED_STEM.search(PurePosixPath(declared).stem)
+        if not (path_version and label_version) or path_version[1] == label_version[1]:
+            names.add(declared)
+    matches = [item for item in signatures if _signed_filename(item) in names]
+    full_name_match = bool(matches)
+    if not matches:
+        stems = {PurePosixPath(name).stem for name in names}
+        # A signature naming a runnable file in full belongs to that file.
+        stems = {
+            stem for stem in stems if PurePosixPath(stem).suffix not in (*BUNDLE_TYPES, ".apk")
+        }
+        matches = [item for item in signatures if _signed_filename(item) in stems]
+    if len(matches) == 1:
+        signature = matches[0]
+    elif not matches and len(candidates) == 1 and len(signatures) == 1:
+        signature = signatures[0]
+        signed_name = _signed_filename(signature)
+        if PurePosixPath(signed_name).suffix or _VERSIONED_STEM.search(signed_name):
+            return None
+    else:
+        return None
+    signed_names = {_signed_filename(signature)}
+    storage_name = _url_filename(signature).lower()
+    if storage_name.endswith(".asc"):
+        signed_names.add(storage_name.removesuffix(".asc"))
+    for item in assets:
+        if item is selected or item is signature:
+            continue
+        other_names = {_url_filename(item).lower(), _declared_filename(item).lower()}
+        if not full_name_match and asset_extension(item) != ".asc":
+            other_names |= {PurePosixPath(name).stem for name in other_names}
+        if signed_names.intersection(other_names):
+            return None
+    return signature["url"]
+
+
+def release_page_url(release):
+    html_url = release.get("html_url")
+    if isinstance(html_url, str) and html_url:
+        return html_url
+    links = release.get("_links")
+    if isinstance(links, Mapping):
+        self_url = links.get("self")
+        if isinstance(self_url, str):
+            return self_url
+    return None
 
 
 def release_date(release):
@@ -155,13 +314,55 @@ def release_date(release):
     return release.get("created_at") or release.get("published_at")
 
 
+def valid_file_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def observed_file_hash(file_hash, provider_digest, extraction_status, recorded_digest):
+    """A rejected download can diagnose a failure but cannot identify the release artifact."""
+    if extraction_status == "artifact_digest_mismatch" or not valid_file_hash(file_hash):
+        return None
+    return file_hash if digest_matches(provider_digest, file_hash, recorded_digest) else None
+
+
+def catalog_file_hash(bundle):
+    provider_digest = bundle.get("provider_digest")
+    # Preserve observations from catalog rows that predate the separate extraction digest field.
+    recorded_digest = bundle.get("extracted_provider_digest", provider_digest)
+    return observed_file_hash(
+        bundle.get("file_hash"), provider_digest, bundle.get("extraction_status"), recorded_digest
+    )
+
+
+def sha256_value(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower().removeprefix("sha256:")
+    return value if re.fullmatch(r"[a-f0-9]{64}", value) else None
+
+
+def provider_confirms_hash(provider_digest, file_hash):
+    return isinstance(file_hash, str) and sha256_value(provider_digest) == file_hash.lower()
+
+
+def provider_digest_key(value):
+    """Compare recognized SHA-256 formats while preserving opaque provider identifiers."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return sha256_value(value) or value
+
+
+def same_provider_digest(left, right):
+    return left == right or provider_digest_key(left) == provider_digest_key(right)
+
+
 def digest_matches(expected, actual, recorded=None):
     """Only a provider SHA-256 can be compared with our binary SHA-256."""
-    if not isinstance(expected, str) or not expected.strip():
+    if not isinstance(expected, str):
+        return expected is None
+    if not expected.strip():
         return True
-    value = expected.strip().lower()
-    if value.startswith("sha256:"):
-        value = value[7:]
-    if not re.fullmatch(r"[a-f0-9]{64}", value):
+    value = sha256_value(expected)
+    if value is None:
         return expected == recorded
     return isinstance(actual, str) and value == actual.lower()

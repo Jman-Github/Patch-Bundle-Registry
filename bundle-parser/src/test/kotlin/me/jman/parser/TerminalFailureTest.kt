@@ -4,6 +4,7 @@ import java.io.File
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.io.path.createTempDirectory
 import kotlin.test.*
@@ -36,7 +37,8 @@ class TerminalFailureTest {
             val first = Json.decodeFromString<ExtractionRecord>(recordFile.readText())
             assertTrue(first.terminal)
             assertEquals("missing_compatible_runtime", first.status)
-            val original = recordFile.readText()
+            val original = Json.encodeToString(first.copy(file_hash = first.file_hash!!.uppercase()))
+            recordFile.writeText(original)
             refresh()
             assertEquals(1, fallbacks)
             assertEquals(original, recordFile.readText())

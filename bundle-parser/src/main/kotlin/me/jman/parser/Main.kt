@@ -11,16 +11,20 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import java.io.File
+import java.io.InputStreamReader
 import java.net.URI
 import java.net.HttpURLConnection
-import java.net.URISyntaxException
 import java.net.URLEncoder
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.Base64
@@ -32,7 +36,7 @@ private const val PATCH_LIST_SUFFIX = "patches-list.json"
 private val prioritizedReleaseTags = listOf("latest", "dev", "stable")
 
 private val prettyJson = Json { prettyPrint = true }
-private val parsingJson = Json { ignoreUnknownKeys = true }
+internal val parsingJson = Json { ignoreUnknownKeys = true }
 
 private val githubAuthToken = sequenceOf(
     System.getenv("GH_PAT"),
@@ -116,18 +120,21 @@ private data class BundleVariant(
     val releaseType: ReleaseType
 )
 
-private enum class BundleFormat {
-    MODERN,
-    LEGACY
-}
-
-private data class ParsedBundle(
+internal data class ParsedBundle(
     val version: String,
-    val downloadUrl: String,
-    val format: BundleFormat,
-    val family: String? = null,
+    val downloadUri: URI,
+    val legacy: Boolean,
+    private val declaredFamily: String? = null,
     val providerDigest: String? = null
-)
+) {
+    val downloadUrl: String get() = downloadUri.toString()
+    val family: String get() = declaredFamily?.takeIf { it.isNotEmpty() } ?: when {
+        legacy -> "ReVanced:v21"
+        downloadUri.path?.endsWith(".reseam", ignoreCase = true) == true -> "Reseam"
+        isMorphePatchBundle(downloadUri) -> "Morphe:V1"
+        else -> "ReVanced:v22"
+    }
+}
 
 private fun extractReleaseTag(bundleName: String, fileName: String): String {
     val withoutExtension = fileName.removeSuffix(".json")
@@ -171,31 +178,54 @@ private fun normalizeMetadataValue(value: String?): String? {
     return trimmed
 }
 
-private fun parseBundleMetadata(variant: BundleVariant): ParsedBundle? {
-    val content = variant.file.readText()
-    val parsedModern = try {
-        parsingJson.decodeFromString<BundleFile>(content)
+private fun parseDownloadUri(value: String?): URI? {
+    val text = normalizeMetadataValue(value) ?: return null
+    return runCatching {
+        val uri = URI(text)
+        val url = uri.toURL()
+        uri.takeUnless {
+            url.protocol in setOf("http", "https") && (url.host.isEmpty() || url.port !in -1..65535)
+        }
+    }.getOrNull()
+}
+
+internal fun parseBundleMetadata(file: File): ParsedBundle? {
+    val document = try {
+        val text = file.readBytes().decodeToString(throwOnInvalidSequence = true)
+        parsingJson.parseToJsonElement(text) as? JsonObject
+    } catch (_: CharacterCodingException) {
+        null
     } catch (_: SerializationException) {
         null
     }
-    // Historical legacy inputs also carry top-level release metadata. Their
-    // nested patches URL distinguishes them from the modern download_url format.
-    parsedModern?.takeIf { it.downloadUrl != null }?.let { modern ->
+    if (document == null || !isPublishableJson(document)) {
+        Logger.warning("Bundle is not supported.")
+        return null
+    }
+    // Match catalog selection even when the modern input is incomplete.
+    if ("download_url" in document) {
+        val modern = try {
+            parsingJson.decodeFromJsonElement<BundleFile>(document)
+        } catch (_: SerializationException) {
+            Logger.warning("Modern bundle metadata is invalid.")
+            return null
+        }
         val version = normalizeMetadataValue(modern.version)
         if (version == null) {
             Logger.warning("Version is invalid.")
             return null
         }
-        val downloadUrl = normalizeMetadataValue(modern.downloadUrl)
-        if (downloadUrl == null) {
+        val uri = parseDownloadUri(modern.downloadUrl)
+        if (uri == null) {
             Logger.warning("Download URL is invalid.")
             return null
         }
-        return ParsedBundle(version, downloadUrl, BundleFormat.MODERN, canonicalBundleFamily(modern.bundleType), modern.providerDigest)
+        return ParsedBundle(version, uri, legacy = false,
+            declaredFamily = canonicalBundleFamily(modern.bundleType), providerDigest = modern.providerDigest)
     }
 
     val parsedLegacy = try {
-        parsingJson.decodeFromString<LegacyBundleFile>(content)
+        parsingJson.decodeFromJsonElement<LegacyBundleFile>(document)
     } catch (_: SerializationException) {
         null
     }
@@ -208,28 +238,26 @@ private fun parseBundleMetadata(variant: BundleVariant): ParsedBundle? {
             Logger.warning("Version is invalid.")
             return null
         }
-        val downloadUrl = normalizeMetadataValue(patches?.url)
-        if (downloadUrl == null) {
+        val uri = parseDownloadUri(patches?.url)
+        if (uri == null) {
             Logger.warning("Download URL is invalid.")
             return null
         }
-        return ParsedBundle(version, downloadUrl, BundleFormat.LEGACY, providerDigest = legacy.providerDigest)
+        return ParsedBundle(version, uri, legacy = true,
+            declaredFamily = canonicalBundleFamily(legacy.bundleType), providerDigest = legacy.providerDigest)
     }
 
     Logger.warning("Bundle is not supported.")
     return null
 }
 
-private fun loadBundleVariants(bundleFolder: File, bundleName: String): List<BundleVariant> {
+private fun loadBundleVariants(files: Sequence<File>, bundleName: String): List<BundleVariant> {
     val grouped = linkedMapOf<String, MutableList<BundleVariant>>()
 
-    bundleFolder
-        .listFiles()
-        ?.asSequence()
-        ?.filter { it.isFile }
-        ?.filter { it.extension.equals("json", ignoreCase = true) }
-        ?.filterNot { it.name.endsWith(PATCH_LIST_SUFFIX, ignoreCase = true) || it.name.endsWith("-extraction.json") }
-        ?.forEach { file ->
+    files.filter { it.isFile }
+        .filter { it.extension.equals("json", ignoreCase = true) }
+        .filterNot { it.name.endsWith(PATCH_LIST_SUFFIX, ignoreCase = true) || it.name.endsWith("-extraction.json") }
+        .forEach { file ->
             val releaseTag = extractReleaseTag(bundleName, file.name)
             val releaseType = ReleaseType.fromTag(releaseTag)
             val key = releaseTag.lowercase(Locale.ROOT)
@@ -259,19 +287,13 @@ private fun loadBundleVariants(bundleFolder: File, bundleName: String): List<Bun
     return ordered
 }
 
-private fun readExistingPatches(file: File): LocalPatchesFile? {
-    if (!file.exists()) {
+private fun readExistingPatches(file: File, family: String, record: ExtractionRecord?): LocalPatchesFile? {
+    val bytes = try {
+        Files.readAllBytes(file.toPath())
+    } catch (_: NoSuchFileException) {
         return null
     }
-    return try {
-        parsingJson.decodeFromString<LocalPatchesFile>(file.readText())
-    } catch (_: SerializationException) {
-        Logger.warning("Existing patch list is invalid JSON.")
-        null
-    } catch (_: IllegalArgumentException) {
-        Logger.warning("Existing patch list is invalid JSON.")
-        null
-    }
+    return ExtractionCache.readAndSeed(family, record, bytes)
 }
 
 private fun canonicalizeElement(element: JsonElement): JsonElement {
@@ -296,6 +318,7 @@ private fun extractPatchName(element: JsonElement): String {
 }
 
 private fun canonicalizePatchArray(patches: JsonArray): JsonArray {
+    require(isUsablePatchArray(patches)) { "Cannot canonicalize invalid patch metadata." }
     val cleaned = sanitizeCompatiblePackages(sanitizeDependencies(patches))
     val canonicalized = cleaned.mapIndexed { index, element ->
         Triple(index, extractPatchName(element), canonicalizeElement(element))
@@ -345,36 +368,55 @@ private fun removeNullFields(element: JsonElement): JsonElement {
     }
 }
 
-private fun deriveTargetVersions(packageObject: JsonObject): JsonArray? {
-    if ("versions" in packageObject) {
-        return null
-    }
+private fun compatibilityVersion(value: JsonElement?): JsonPrimitive? =
+    (value as? JsonPrimitive)?.takeIf { it.isString || (it != JsonNull && it.booleanOrNull == null) }
 
-    val targets = packageObject["targets"] as? JsonArray ?: return null
+private fun versionValues(value: JsonElement): List<JsonPrimitive> =
+    if (value is JsonArray) value.mapNotNull(::compatibilityVersion) else listOfNotNull(compatibilityVersion(value))
+
+private fun validStoredVersions(value: JsonElement): Boolean =
+    isNullableString(value) || (value is JsonArray && value.all { compatibilityVersion(it) != null })
+
+private fun normalizedVersions(value: JsonElement): JsonElement =
+    if (validStoredVersions(value)) value else JsonArray(versionValues(value))
+
+private fun deriveTargetVersions(packageObject: JsonObject): JsonArray? {
+    if ("versions" in packageObject || "targets" !in packageObject) return null
+
+    val targets = packageObject["targets"] as? JsonArray ?: return JsonArray(emptyList())
     val versions = targets.mapNotNull { target ->
         val targetObject = target as? JsonObject ?: return@mapNotNull null
-        val version = (targetObject["version"] as? JsonPrimitive)?.contentOrNull
+        val version = compatibilityVersion(targetObject["version"])?.content
         version?.takeIf { it.isNotBlank() }
     }.distinct()
 
-    return versions.takeIf { it.isNotEmpty() }?.let { values ->
-        JsonArray(values.map(::JsonPrimitive))
-    }
+    return JsonArray(versions.map(::JsonPrimitive))
+}
+
+private fun compatibilityPackageName(entry: JsonElement): String? {
+    fun name(value: JsonElement?) = (value as? JsonPrimitive)
+        ?.takeIf { it.isString && it.content.isNotBlank() }?.content
+
+    return if (entry is JsonObject) name(entry["packageName"]) ?: name(entry["name"]) else name(entry)
 }
 
 internal fun sanitizeCompatiblePackages(patches: JsonArray): JsonArray {
     return JsonArray(
         patches.map { element ->
             val obj = element as? JsonObject ?: return@map element
-            val compatiblePackages = obj["compatiblePackages"] as? JsonArray ?: return@map element
+            val compatiblePackages = obj["compatiblePackages"]
+            if (compatiblePackages is JsonObject) {
+                if (compatiblePackages.values.all(::validStoredVersions)) return@map element
+                val packages = JsonObject(compatiblePackages.mapValues { normalizedVersions(it.value) })
+                return@map JsonObject(obj + ("compatiblePackages" to packages))
+            }
+            if (compatiblePackages !is JsonArray) return@map element
             val sanitizedPackages = JsonArray(
                 compatiblePackages.mapNotNull { packageElement ->
-                    val packageObject = packageElement as? JsonObject ?: return@mapNotNull null
-                    val fallbackName = (packageObject["packageName"] as? JsonPrimitive)
-                        ?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
-                    val packageName = fallbackName ?: packageObject["name"]?.jsonPrimitive?.contentOrNull
-                    if (packageName.isNullOrBlank()) {
-                        return@mapNotNull null
+                    val packageName = compatibilityPackageName(packageElement) ?: return@mapNotNull null
+                    val packageObject = packageElement as? JsonObject ?: return@mapNotNull buildJsonObject {
+                        put("name", JsonPrimitive(packageName))
+                        put("versions", JsonNull)
                     }
                     val derivedVersions = deriveTargetVersions(packageObject)
                     buildJsonObject {
@@ -383,8 +425,8 @@ internal fun sanitizeCompatiblePackages(patches: JsonArray): JsonArray {
                             if (key == "name") {
                                 continue
                             }
-                            if (key == "versions" && value == JsonNull) {
-                                put(key, value)
+                            if (key == "versions") {
+                                put(key, normalizedVersions(value))
                             } else if (value != JsonNull) {
                                 put(key, removeNullFields(value))
                             }
@@ -409,26 +451,72 @@ internal fun sanitizeCompatiblePackages(patches: JsonArray): JsonArray {
 }
 
 private fun isMorphePatchBundle(downloadUri: URI): Boolean {
-    return downloadUri.path.lowercase(Locale.ROOT).endsWith(".mpp")
+    return downloadUri.path?.endsWith(".mpp", ignoreCase = true) == true
 }
 
-internal fun isUsablePatchArray(patches: JsonArray): Boolean =
-    patches.all { element ->
-        val patch = element as? JsonObject ?: return@all false
-        val name = patch["name"]
-        name == null || name == JsonNull || (name is JsonPrimitive && name.isString)
+private fun isNullableString(value: JsonElement?): Boolean =
+    value == null || value == JsonNull || (value is JsonPrimitive && value.isString)
+
+private fun validStoredPackage(entry: JsonElement): Boolean {
+    if (entry !is JsonObject) return false
+    val name = entry["name"] as? JsonPrimitive ?: return false
+    return name.isString && name.content.isNotBlank() && entry["versions"]?.let(::validStoredVersions) != false
+}
+
+// The regex matches Unicode code points, so a valid surrogate pair remains usable.
+private val loneSurrogate = Regex("""[\uD800-\uDFFF]""")
+private val jsonNumber = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+
+private fun publishableLiteral(token: String): Boolean {
+    if (token == "null" || token == "true" || token == "false") return true
+    if (!jsonNumber.matches(token)) return false
+    if (token.any { it == '.' || it == 'e' || it == 'E' }) return token.toDoubleOrNull()?.isFinite() == true
+    // The catalog's Python JSON decoder accepts up to 4300 decimal digits in an integer.
+    return token.removePrefix("-").length <= 4300
+}
+
+internal fun isPublishableJson(value: JsonElement): Boolean {
+    val pending = ArrayDeque<JsonElement>()
+    pending.addLast(value)
+    while (pending.isNotEmpty()) {
+        when (val item = pending.removeLast()) {
+            is JsonObject -> {
+                if (item.keys.any(loneSurrogate::containsMatchIn)) return false
+                pending.addAll(item.values)
+            }
+            is JsonArray -> pending.addAll(item)
+            is JsonPrimitive -> {
+                if (item.isString) {
+                    if (loneSurrogate.containsMatchIn(item.content)) return false
+                } else if (!publishableLiteral(item.content)) return false
+            }
+        }
+    }
+    return true
+}
+
+internal fun isUsablePatchArray(patches: JsonArray, stored: Boolean = false): Boolean =
+    hasUsablePatchEntries(patches, stored) && isPublishableJson(patches)
+
+internal fun hasUsablePatchEntries(patches: JsonArray, stored: Boolean): Boolean =
+    patches.all { patch ->
+        if (patch !is JsonObject) return@all false
+        val packages = patch["compatiblePackages"]
+        isNullableString(patch["name"]) && isNullableString(patch["description"]) && when (packages) {
+            null, JsonNull -> true
+            is JsonObject -> !stored || packages.values.all(::validStoredVersions)
+            is JsonArray -> if (stored) packages.all(::validStoredPackage)
+                else packages.isEmpty() || packages.any { compatibilityPackageName(it) != null }
+            else -> false
+        }
     }
 
 private fun generatePatchListFromReleaseAsset(downloadUri: URI, expectedVersion: String): JsonArray? {
     val location = parseReleaseLocation(downloadUri) ?: return null
     val releaseJson = fetchReleaseMetadata(location) ?: return generatePatchListFromRepositoryFile(location, expectedVersion)
-    val assetUrl = findPatchMetadataAsset(releaseJson) ?: run {
-        Logger.warning("No patch metadata asset found in ${location.owner}/${location.repo} release ${location.tag}.")
-        return generatePatchListFromRepositoryFile(location, expectedVersion)
-    }
-    val payload = downloadPlainText(assetUrl) ?: return generatePatchListFromRepositoryFile(location, expectedVersion)
-    val parsed = convertPatchMetadataPayload(payload) ?: return generatePatchListFromRepositoryFile(location, expectedVersion)
-    return canonicalizePatchArray(parsed)
+    releaseAssetPatchList(releaseJson, expectedVersion, ::downloadPlainText)?.let { return canonicalizePatchArray(it) }
+    Logger.warning("No usable patch metadata asset in ${location.owner}/${location.repo} release ${location.tag}.")
+    return generatePatchListFromRepositoryFile(location, expectedVersion)
 }
 
 private fun generateMorphePatchListFromSource(downloadUri: URI, expectedVersion: String): JsonArray? {
@@ -443,12 +531,14 @@ private fun generateMorphePatchListFromSource(downloadUri: URI, expectedVersion:
     return null
 }
 
-private fun writePatchList(outputFile: File, version: String, patches: JsonArray) {
-    require(isUsablePatchArray(patches)) {
+private fun writePatchList(outputFile: File, version: String, patches: JsonArray): ByteArray {
+    require(isUsablePatchArray(patches, stored = true)) {
         "Refusing to overwrite ${outputFile.name} with invalid patch entries."
     }
     val payload = LocalPatchesFile(version, patches, PATCH_METADATA_SCHEMA_VERSION)
-    atomicWriteText(outputFile, prettyJson.encodeToString(payload))
+    val bytes = prettyJson.encodeToString(payload).encodeToByteArray(throwOnInvalidSequence = true)
+    atomicWriteBytes(outputFile, bytes)
+    return bytes
 }
 
 private fun generateFallbackPatchList(downloadUri: URI, version: String, family: String? = null): JsonArray? =
@@ -465,17 +555,36 @@ internal fun processBundle(
     bundleFolder: File,
     extract: ((URI, Boolean) -> RuntimeResult)? = null,
     fallback: ((URI, String) -> JsonArray?)? = null,
+    selectedInputs: List<File>? = null,
+    disabledInputs: Set<String> = emptySet(),
 ) {
     val bundleName = bundleFolder.name.removeSuffix("-patch-bundles")
-    val variants = loadBundleVariants(bundleFolder, bundleName)
+    val folderKey = "${bundleFolder.absoluteFile.parentFile.name}/${bundleFolder.name}"
+    val files = selectedInputs?.asSequence() ?: bundleFolder.listFiles().orEmpty().asSequence()
+    val variants = loadBundleVariants(files, bundleName)
 
     variants.forEachGroupLogged({ "Processing file ${it.file.name}" }) processVariant@{ variant ->
         try {
+            val stem = if (variant.file.name.endsWith("$BUNDLE_FILE_STEM.json"))
+                variant.file.name.removeSuffix("$BUNDLE_FILE_STEM.json") else "$bundleName-${variant.releaseTag}"
+            val canonicalName = "$stem$BUNDLE_FILE_STEM.json"
+            if ("$folderKey/$canonicalName" in disabledInputs) return@processVariant
+            if (variant.file.name != canonicalName) {
+                val preferred = sequenceOf(canonicalName, "$stem.json", "$stem-patches.json", "$stem-bundle.json")
+                    .map { File(bundleFolder, it) }.firstOrNull { it.isFile }
+                if (preferred != null && variant.file != preferred) return@processVariant
+            }
             Logger.info("Processing ${variant.releaseTag} release...")
-            val parsedBundle = parseBundleMetadata(variant) ?: return@processVariant
+            val parsedBundle = parseBundleMetadata(variant.file) ?: return@processVariant
+            val outputPatchesFile = File(bundleFolder, "$stem-$PATCH_LIST_SUFFIX")
+            val downloadUri = parsedBundle.downloadUri
 
-            val outputPatchesFile = File(bundleFolder, "$bundleName-${variant.releaseTag}-$PATCH_LIST_SUFFIX")
-            val existingContent = readExistingPatches(outputPatchesFile)
+            Logger.info("Resolving patch list for ${parsedBundle.downloadUrl}...")
+            val legacy = parsedBundle.legacy
+            val family = parsedBundle.family
+            val recordFile = File(bundleFolder, "$stem-extraction.json")
+            val previous = readExtractionRecord(recordFile)
+            val existingContent = readExistingPatches(outputPatchesFile, family, previous)
             if (existingContent == null) {
                 Logger.info("No previous version found. Processing for the first time...")
             } else if (existingContent.version != parsedBundle.version) {
@@ -483,72 +592,42 @@ internal fun processBundle(
             } else {
                 Logger.info("Version ${parsedBundle.version} exists; verifying content")
             }
-
-            val downloadUri = try {
-                URI(parsedBundle.downloadUrl)
-            } catch (_: URISyntaxException) {
-                Logger.warning("Download URL is invalid.")
-                return@processVariant
-            } catch (_: IllegalArgumentException) {
-                Logger.warning("Download URL is invalid.")
-                return@processVariant
+            val force = previous?.force_pending == true || System.getenv("CATALOG_FORCE") == "true"
+            val paused = previous?.takeIf {
+                !force && pausedFailure(it, parsedBundle.version, parsedBundle.downloadUrl, family,
+                              parsedBundle.providerDigest, runtimeFingerprint())
             }
-
-            val generated = run {
-                Logger.info("Resolving patch list for ${parsedBundle.downloadUrl}...")
-                val legacy = parsedBundle.format == BundleFormat.LEGACY
-                val family = parsedBundle.family ?: if (legacy) "ReVanced:v21"
-                    else if (downloadUri.path.lowercase().endsWith(".reseam")) "Reseam"
-                    else if (isMorphePatchBundle(downloadUri)) "Morphe:V1" else "ReVanced:v22"
-                val recordFile = File(bundleFolder, "$bundleName-${variant.releaseTag}-extraction.json")
-                val previous = runCatching {
-                    parsingJson.decodeFromString<ExtractionRecord>(recordFile.readText())
-                }.getOrNull()
-                ExtractionCache.seed(family, previous, outputPatchesFile, existingContent)
-                val paused = previous?.takeIf {
-                    pausedFailure(it, parsedBundle.version, parsedBundle.downloadUrl, family,
-                                  parsedBundle.providerDigest, runtimeFingerprint())
-                }
-                val extracted = extract?.invoke(downloadUri, legacy)
-                    ?: extractWithRuntimes(downloadUri, legacy, family, paused)
-                val digestMatches = extracted.hash == null || matchesProviderDigest(
-                    parsedBundle.providerDigest, extracted.hash, parsedBundle.providerDigest)
-                val extraction = if (digestMatches) extracted else
-                    extracted.copy(patches = null, embeddedMetadata = null,
-                        status = "artifact_digest_mismatch", terminal = false, paused = false)
-                if (extraction.paused) return@processVariant
-                // Revoke old proof before cleanup or writing, including failures
-                // after binary extraction returned a patch array.
-                val pending = if (extraction.patches == null) extraction else
-                    extraction.copy(patches = null, status = "metadata_processing_failure")
-                recordExtraction(recordFile, outputPatchesFile, parsedBundle.version,
-                    downloadUri, pending, parsedBundle.providerDigest, family)
-                // Keep existing metadata fallback behavior; only binary extraction receives artifact proof.
-                val created = extraction.patches?.let(::canonicalizePatchArray)
-                    ?: embeddedFallbackPatches(extraction.embeddedMetadata, parsedBundle.version)?.let(::canonicalizePatchArray)
-                    ?: if (fallback != null) fallback(downloadUri, parsedBundle.version)
-                    else generateFallbackPatchList(downloadUri, parsedBundle.version, family)
-                if (created == null) {
-                    recordExtraction(recordFile, outputPatchesFile, parsedBundle.version,
+            val extracted = extract?.invoke(downloadUri, legacy)
+                ?: extractWithRuntimes(downloadUri, legacy, family, paused, force, parsedBundle.providerDigest)
+            val digestMatches = extracted.hash == null || matchesProviderDigest(
+                parsedBundle.providerDigest, extracted.hash, parsedBundle.providerDigest)
+            val extraction = if (digestMatches) extracted else
+                extracted.copy(patches = null, embeddedMetadata = emptyList(),
+                    status = "artifact_digest_mismatch", terminal = false, paused = false)
+            if (extraction.paused) return@processVariant
+            // Revoke old proof before writing. A terminal binary rejection can be
+            // committed once the fallback lookup and any patch-list write finish.
+            val pending = if (extraction.patches == null) extraction.copy(terminal = false) else
+                extraction.copy(patches = null, status = "metadata_processing_failure")
+            recordExtraction(recordFile, parsedBundle.version,
+                downloadUri, pending, parsedBundle.providerDigest, family)
+            // Keep existing metadata fallback behavior; only binary extraction receives artifact proof.
+            val created = extraction.patches?.let(::canonicalizePatchArray)
+                ?: embeddedFallbackPatches(extraction.embeddedMetadata, parsedBundle.version)?.let(::canonicalizePatchArray)
+                ?: if (fallback != null) fallback(downloadUri, parsedBundle.version)
+                else generateFallbackPatchList(downloadUri, parsedBundle.version, family)
+            if (created == null) {
+                recordExtraction(recordFile, parsedBundle.version,
                     downloadUri, extraction, parsedBundle.providerDigest, family)
-                    return@processVariant
-                }
-                val result = if (extraction.patches == null) extraction.copy(fallbackPatchCount = created.size)
-                    else extraction.copy(patches = created)
-                writePatchList(outputPatchesFile, parsedBundle.version, created)
-                FreshAppPackages.add(bundleFolder.name, parsedBundle.version, parsedBundle.downloadUrl, created)
-                recordExtraction(recordFile, outputPatchesFile, parsedBundle.version,
-                    downloadUri, result, parsedBundle.providerDigest, family)
-                created
-            }
-
-            if (existingContent != null && existingContent.version == parsedBundle.version && existingContent.patches == generated) {
-                Logger.info("Patches are up to date.")
                 return@processVariant
             }
-
-            Logger.info("Writing to ${outputPatchesFile.name}...")
-            writePatchList(outputPatchesFile, parsedBundle.version, generated)
+            val result = if (extraction.patches == null) extraction.copy(fallbackPatchCount = created.size)
+                else extraction.copy(patches = created)
+            val publishedList = writePatchList(outputPatchesFile, parsedBundle.version, created)
+            FreshAppPackages.add(folderKey, parsedBundle.version, parsedBundle.downloadUrl, created)
+            recordExtraction(recordFile, parsedBundle.version,
+                downloadUri, result, parsedBundle.providerDigest, family, publishedList)
+            Logger.info("Wrote ${outputPatchesFile.name}.")
         } catch (e: Exception) {
             Logger.error("Failed processing ${variant.file.name}. ${e.formatForLog()}")
         }
@@ -564,6 +643,9 @@ fun main(args: Array<String>) {
             put("runtime", result.runtime?.let(::JsonPrimitive) ?: JsonNull)
             put("file_hash", result.hash?.let(::JsonPrimitive) ?: JsonNull)
             put("patch_count", JsonPrimitive(result.patches?.size ?: 0))
+            if (args.getOrNull(4) == "--patch-names") {
+                put("patch_names", JsonArray(result.patches.orEmpty().map { it.jsonObject["name"] ?: JsonNull }))
+            }
             put("parser_revision", JsonPrimitive(parserRevision()))
             put("attempts", parsingJson.parseToJsonElement(parsingJson.encodeToString(result.attempts)))
         }.toString())
@@ -592,27 +674,33 @@ fun main(args: Array<String>) {
     require(workers in 1..4) { "CATALOG_EXTRACTION_WORKERS must be between 1 and 4" }
     val bundleRoot = File("..", "internal/cache/bundles")
     val current = bundleRoot.listFiles()?.filter {
-        it.isDirectory && it.name !in disabledFolders
+        it.isDirectory && it.name !in disabledFolders && "bundles/${it.name}" !in disabledFolders
     }?.sortedBy { it.name } ?: emptyList()
     FreshAppPackages.reset()
     try {
         Logger.info("Extraction workers: $workers")
-        processDirectories(current, workers)
+        processDirectories(current, workers) { folder -> processBundle(folder, disabledInputs = disabledFolders) }
         val work = historicalWork(File("..", "internal/cache/history"), batchSize, runtimeFingerprint(), disabledFolders)
         Logger.info("History extraction queue: ${work.latest.size} latest, ${work.historical.size} older selected, ${work.deferred} deferred")
-        processDirectories(work.latest, workers)
-        val attempted = processDirectories(work.historical, workers, historySeconds)
+        fun processHistory(folders: Map<File, List<File>>, maxSeconds: Long? = null): Int =
+            processDirectories(folders.keys.toList(), workers, maxSeconds) { folder ->
+                processBundle(folder, selectedInputs = folders.getValue(folder))
+            }
+        processHistory(work.latest)
+        val attempted = processHistory(work.historical, historySeconds)
         Logger.info("Historical extraction attempted $attempted bundles; ${work.deferred + work.historical.size - attempted} deferred to the next refresh")
     } finally { FreshAppPackages.flush() }
 }
 
-private data class ReleaseLocation(
+internal data class ReleaseLocation(
     val owner: String,
     val repo: String,
     val tag: String
-)
+) {
+    val metadataUrl: String get() = "$GITHUB_API_BASE/repos/$owner/$repo/releases/tags/${encodeComponent(tag)}"
+}
 
-private data class GitLabReleaseLocation(
+internal data class GitLabReleaseLocation(
     val projectPath: String,
     val tag: String
 )
@@ -620,48 +708,66 @@ private data class GitLabReleaseLocation(
 private val releaseDownloadRegex = Regex("^/([^/]+)/([^/]+)/releases/download/([^/]+)/.+$")
 private val gitLabReleaseDownloadRegex = Regex("^/(.+)/-/releases/([^/]+)/downloads/.+$")
 
-private fun parseReleaseLocation(uri: URI): ReleaseLocation? {
+private fun encodeComponent(value: String): String =
+    URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
+
+// Decode only after matching path boundaries. A slash may be part of a release tag.
+private fun decodeRawPath(rawPath: String): String = URI("/$rawPath").path.substring(1)
+
+internal fun parseReleaseLocation(uri: URI): ReleaseLocation? {
     if (!uri.host.equals("github.com", ignoreCase = true)) {
         return null
     }
-    val match = releaseDownloadRegex.matchEntire(uri.path) ?: return null
-    val (owner, repo, tag) = match.destructured
+    val match = releaseDownloadRegex.matchEntire(uri.rawPath) ?: return null
+    val (owner, repo, rawTag) = match.destructured
+    val tag = decodeRawPath(rawTag)
     if (owner.isBlank() || repo.isBlank() || tag.isBlank()) {
         return null
     }
     return ReleaseLocation(owner, repo, tag)
 }
 
-private fun parseGitLabReleaseLocation(uri: URI): GitLabReleaseLocation? {
+internal fun parseGitLabReleaseLocation(uri: URI): GitLabReleaseLocation? {
     if (!uri.host.equals("gitlab.com", ignoreCase = true)) {
         return null
     }
-    val match = gitLabReleaseDownloadRegex.matchEntire(uri.path) ?: return null
-    val (projectPath, tag) = match.destructured
+    val match = gitLabReleaseDownloadRegex.matchEntire(uri.rawPath) ?: return null
+    val (rawProjectPath, rawTag) = match.destructured
+    val projectPath = decodeRawPath(rawProjectPath)
+    val tag = decodeRawPath(rawTag)
     if (projectPath.isBlank() || tag.isBlank()) {
         return null
     }
     return GitLabReleaseLocation(projectPath, tag)
 }
 
+private fun openMetadataConnection(url: String): HttpURLConnection =
+    (URL(url).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 10_000
+        readTimeout = 30_000
+        setRequestProperty("User-Agent", USER_AGENT)
+    }
+
+private fun HttpURLConnection.readMetadataText(): String =
+    InputStreamReader(inputStream, StandardCharsets.UTF_8.newDecoder()).buffered().use { it.readText() }
+
 private fun fetchReleaseMetadata(location: ReleaseLocation): JsonObject? {
-    val apiUrl = "$GITHUB_API_BASE/repos/${location.owner}/${location.repo}/releases/tags/${location.tag}"
+    val apiUrl = location.metadataUrl
     val attemptAuthFirst = !githubAuthToken.isNullOrBlank()
     val attempts = if (attemptAuthFirst) listOf(true, false) else listOf(false)
 
     for (useAuth in attempts) {
-        val connection = (URL(apiUrl).openConnection() as HttpURLConnection)
+        val connection = openMetadataConnection(apiUrl)
         try {
             connection.requestMethod = "GET"
             connection.setRequestProperty("Accept", "application/vnd.github+json")
-            connection.setRequestProperty("User-Agent", USER_AGENT)
             if (useAuth) {
                 connection.setRequestProperty("Authorization", "Bearer $githubAuthToken")
             }
             val code = connection.responseCode
             val rateLimitInfo = connection.rateLimitInfo()
             if (code == HttpURLConnection.HTTP_OK) {
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val body = connection.readMetadataText()
                 if (useAuth) {
                     Logger.info(
                         "GitHub API rate limit for ${location.owner}/${location.repo}: ${rateLimitInfo.formatForLog()}"
@@ -696,20 +802,30 @@ private fun fetchReleaseMetadata(location: ReleaseLocation): JsonObject? {
     return null
 }
 
-internal fun findPatchMetadataAsset(releaseJson: JsonObject): String? {
-    val assets = releaseJson["assets"]?.jsonArray ?: return null
-    val candidates = assets.mapNotNull { it as? JsonObject }
-    fun JsonObject.downloadUrl(): String? = this["browser_download_url"]?.jsonPrimitive?.contentOrNull
-    fun JsonObject.assetName(): String = this["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+internal fun releaseAssetPatchList(
+    releaseJson: JsonObject,
+    expectedVersion: String,
+    download: (String) -> String?,
+): JsonArray? = patchMetadataAssetUrls(releaseJson).firstNotNullOfOrNull { url ->
+    download(url)?.let { convertPatchMetadataPayload(it, expectedVersion) }
+}
 
-    val prioritized = candidates.firstOrNull { it.assetName().equals("patches.json", ignoreCase = true) }
-        ?: candidates.firstOrNull { it.assetName().equals("patches-list.json", ignoreCase = true) }
-        ?: candidates.firstOrNull {
-            val lower = it.assetName().lowercase(Locale.ROOT)
-            lower != "patches-bundle.json" &&
-                (lower.endsWith("patches.json") || (lower.contains("patch") && lower.endsWith(".json")))
+internal fun patchMetadataAssetUrls(releaseJson: JsonObject): List<String> {
+    val assets = releaseJson["assets"] as? JsonArray ?: return emptyList()
+    fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    return assets.mapNotNull { entry ->
+        val asset = entry as? JsonObject ?: return@mapNotNull null
+        val name = asset.text("name")?.lowercase(Locale.ROOT) ?: return@mapNotNull null
+        val priority = when {
+            name == "patches.json" -> 0
+            name == "patches-list.json" -> 1
+            name != "patches-bundle.json" && "patch" in name && name.endsWith(".json") -> 2
+            else -> return@mapNotNull null
         }
-    return prioritized?.downloadUrl()
+        val uri = parseDownloadUri(asset.text("browser_download_url")) ?: return@mapNotNull null
+        if (uri.scheme.lowercase(Locale.ROOT) in setOf("http", "https")) priority to uri.toString() else null
+    }.sortedBy { it.first }.map { it.second }.distinct()
 }
 
 private fun generatePatchListFromRepositoryFile(
@@ -743,15 +859,17 @@ private fun generatePatchListFromRepositoryFile(
     return null
 }
 
-private fun generatePatchListFromGitLabRepositoryFile(
+internal fun generatePatchListFromGitLabRepositoryFile(
     location: GitLabReleaseLocation,
     expectedVersion: String,
+    download: (String) -> String? = ::downloadPlainText,
 ): JsonArray? {
-    val attempts = listOf(location.tag, "main", "master")
-
-    for (ref in attempts) {
-        val payload = downloadGitLabRepositoryFile(location, "patches-list.json", ref) ?: continue
-        val parsed = parseRepositoryPatchListPayload(payload, expectedVersion)
+    val fileUrl = "https://gitlab.com/api/v4/projects/${encodeComponent(location.projectPath)}" +
+        "/repository/files/patches-list.json/raw"
+    val tagRef = "refs/tags/${location.tag}"
+    for (ref in listOf(tagRef, "HEAD", "refs/heads/main", "refs/heads/master")) {
+        val payload = download("$fileUrl?ref=${encodeComponent(ref)}") ?: continue
+        val parsed = parseRepositoryPatchListPayload(payload, expectedVersion, location.tag.takeIf { ref == tagRef })
         if (parsed == null) {
             Logger.warning(
                 "Repository patches-list.json from ${location.projectPath} (ref $ref) " +
@@ -772,7 +890,7 @@ internal fun parseRepositoryPatchListPayload(
     payload: String, expectedVersion: String, releaseTag: String? = null
 ): JsonArray? {
     val element = runCatching { Json.parseToJsonElement(payload) }.getOrNull() ?: return null
-    if (element is JsonArray) {
+    if (element is JsonArray || (element is JsonObject && "version" !in element)) {
         // A default branch's unversioned list cannot describe a historical release.
         if (releaseTag == null || !versionsMatch(releaseTag, expectedVersion)) return null
         return convertPatchMetadataPayload(payload)
@@ -794,7 +912,7 @@ internal fun parseRepositoryPatchListPayload(
         return null
     }
 
-    return parsed.patches
+    return parsed.patches.takeIf(::isUsablePatchArray)
 }
 
 internal fun versionsMatch(left: String, right: String): Boolean =
@@ -808,18 +926,17 @@ private fun downloadRepositoryFile(location: ReleaseLocation, path: String, ref:
         URLEncoder.encode(it, StandardCharsets.UTF_8).replace("+", "%20")
     }
     val refQuery = ref?.let {
-        "?ref=" + URLEncoder.encode(it, StandardCharsets.UTF_8).replace("+", "%20")
+        "?ref=" + encodeComponent(it)
     }.orEmpty()
     val apiUrl = "$GITHUB_API_BASE/repos/${location.owner}/${location.repo}/contents/$encodedPath$refQuery"
     val attemptAuthFirst = !githubAuthToken.isNullOrBlank()
     val attempts = if (attemptAuthFirst) listOf(true, false) else listOf(false)
 
     for (useAuth in attempts) {
-        val connection = (URL(apiUrl).openConnection() as HttpURLConnection)
+        val connection = openMetadataConnection(apiUrl)
         try {
             connection.requestMethod = "GET"
             connection.setRequestProperty("Accept", "application/vnd.github+json")
-            connection.setRequestProperty("User-Agent", USER_AGENT)
             if (useAuth) {
                 connection.setRequestProperty("Authorization", "Bearer $githubAuthToken")
             }
@@ -828,13 +945,13 @@ private fun downloadRepositoryFile(location: ReleaseLocation, path: String, ref:
             val rateLimitInfo = connection.rateLimitInfo()
             when (code) {
                 HttpURLConnection.HTTP_OK -> {
-                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    val body = connection.readMetadataText()
                     val response = Json.parseToJsonElement(body).jsonObject
                     val content = response["content"]?.jsonPrimitive?.contentOrNull
                     val encoding = response["encoding"]?.jsonPrimitive?.contentOrNull
                     if (!content.isNullOrBlank() && encoding.equals("base64", ignoreCase = true)) {
                         val normalized = content.replace("\n", "").replace("\r", "")
-                        return String(Base64.getDecoder().decode(normalized), StandardCharsets.UTF_8)
+                        return Base64.getDecoder().decode(normalized).decodeToString(throwOnInvalidSequence = true)
                     }
 
                     // Prefer the body bound to this exact ref; it also saves a second request.
@@ -885,27 +1002,13 @@ private fun downloadRepositoryFile(location: ReleaseLocation, path: String, ref:
     return null
 }
 
-private fun downloadGitLabRepositoryFile(
-    location: GitLabReleaseLocation,
-    path: String,
-    ref: String,
-): String? {
-    val encodedPath = path.split('/').joinToString("/") {
-        URLEncoder.encode(it, StandardCharsets.UTF_8).replace("+", "%20")
-    }
-    val encodedRef = URLEncoder.encode(ref, StandardCharsets.UTF_8).replace("+", "%20")
-    val url = "https://gitlab.com/${location.projectPath}/-/raw/$encodedRef/$encodedPath"
-    return downloadPlainText(url)
-}
-
-private fun downloadPlainText(url: String): String? {
-    val connection = (URL(url).openConnection() as HttpURLConnection)
+internal fun downloadPlainText(url: String): String? {
+    val connection = openMetadataConnection(url)
     return try {
         connection.requestMethod = "GET"
-        connection.setRequestProperty("User-Agent", USER_AGENT)
         val code = connection.responseCode
         if (code in 200..299) {
-            connection.inputStream.bufferedReader().use { it.readText() }
+            connection.readMetadataText()
         } else {
             Logger.warning("Failed to download $url ($code). ${connection.rateLimitInfo().formatForLog()}")
             null
@@ -918,7 +1021,7 @@ private fun downloadPlainText(url: String): String? {
     }
 }
 
-internal fun convertPatchMetadataPayload(payload: String): JsonArray? {
+internal fun convertPatchMetadataPayload(payload: String, expectedVersion: String? = null): JsonArray? {
     val element = try {
         Json.parseToJsonElement(payload)
     } catch (e: SerializationException) {
@@ -930,7 +1033,14 @@ internal fun convertPatchMetadataPayload(payload: String): JsonArray? {
     }
     val patches = when (element) {
         is JsonArray -> element
-        is JsonObject -> element["patches"] as? JsonArray
+        is JsonObject -> {
+            val version = element["version"]
+            if (expectedVersion != null && version != null && version != JsonNull) {
+                if (version !is JsonPrimitive || !version.isString) return null
+                if (!versionsMatch(version.content, expectedVersion)) return null
+            }
+            element["patches"] as? JsonArray
+        }
         else -> null
     } ?: return null
     // Preserve legitimate empty results, but never manufacture one by silently
@@ -968,7 +1078,7 @@ private fun convertExternalPatchObject(element: JsonElement): JsonObject? {
             put("options", options)
         }
         if (!hasUseField) {
-            val excluded = obj["excluded"]?.jsonPrimitive?.booleanOrNull ?: false
+            val excluded = (obj["excluded"] as? JsonPrimitive)?.booleanOrNull ?: false
             put("use", JsonPrimitive(!excluded))
         }
     }
@@ -979,22 +1089,14 @@ internal fun convertCompatibilityArray(array: JsonArray?): JsonElement {
         return JsonObject(emptyMap())
     }
     val mapped = array.mapNotNull { entry ->
-        val compatObj = entry as? JsonObject ?: return@mapNotNull null
-        val packageName = (compatObj["packageName"] as? JsonPrimitive)
-            ?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
-            ?: compatObj["name"]?.jsonPrimitive?.contentOrNull
-            ?: return@mapNotNull null
-        val versionsElement = compatObj["versions"]
-        val versions = when (versionsElement) {
-            is JsonArray -> versionsElement.mapNotNull { it.jsonPrimitive.contentOrNull }
-            is JsonPrimitive -> versionsElement.contentOrNull?.let { listOf(it) } ?: emptyList()
-            else -> deriveTargetVersions(compatObj)
-                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                ?: emptyList()
+        val packageName = compatibilityPackageName(entry) ?: return@mapNotNull null
+        val compatObj = entry as? JsonObject ?: return@mapNotNull packageName to JsonNull
+        val versions = when (val value = compatObj["versions"]) {
+            null -> deriveTargetVersions(compatObj) ?: JsonNull
+            JsonNull -> JsonNull
+            else -> JsonArray(versionValues(value).map { JsonPrimitive(it.content) })
         }
-        val unrestricted = versionsElement == JsonNull ||
-            (versionsElement == null && "targets" !in compatObj)
-        packageName to if (unrestricted) JsonNull else JsonArray(versions.map(::JsonPrimitive))
+        packageName to versions
     }
     return compatibilityJson(mapped)
 }

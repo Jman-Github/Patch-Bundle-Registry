@@ -33,8 +33,8 @@ class EmbeddedPatchMetadataTest {
             val result = extractWithRuntimes(artifact.toURI(), false, "Morphe:V1")
             assertEquals("incomplete_patch_inventory", result.status)
             assertNull(result.patches)
-            val metadata = assertNotNull(result.embeddedMetadata)
-            assertEquals("1.0.1", metadata.version)
+            val metadata = result.embeddedMetadata
+            assertEquals("1.0.1", metadata.single().version)
             val patches = assertNotNull(embeddedFallbackPatches(metadata, "v1.0.1"))
             val compatibility = patches.single().jsonObject.getValue("compatiblePackages").jsonObject
             assertEquals(JsonArray(listOf(JsonPrimitive("11.0"))), compatibility["com.google.android.GoogleCamera"])
@@ -77,13 +77,65 @@ class EmbeddedPatchMetadataTest {
         } finally { root.deleteRecursively() }
     }
 
+    @Test fun embeddedFallbackUsesTheFirstUsableListForTheRequestedVersion() {
+        val root = createTempDirectory("embedded-siblings-").toFile()
+        try {
+            val artifact = File(root, "bundle.mpp")
+            val invalidUtf8 = """[{"name":"X"}]""".encodeToByteArray()
+            invalidUtf8[invalidUtf8.indexOf('X'.code.toByte())] = 0xff.toByte()
+            val current = """{"version":"v2","patches":[{"name":"Current patch"}]}"""
+            for ((preferred, names) in listOf(
+                payload.encodeToByteArray() to listOf("Current patch"),
+                invalidUtf8 to listOf("Current patch"),
+                """{"version":"v2","patches":[]}""".encodeToByteArray() to emptyList(),
+            )) {
+                JarOutputStream(artifact.outputStream()).use { jar ->
+                    for ((name, bytes) in listOf("patches-list.json" to preferred,
+                            "patches.json" to current.encodeToByteArray())) {
+                        jar.putNextEntry(JarEntry(name))
+                        jar.write(bytes)
+                        jar.closeEntry()
+                    }
+                }
+                val patches = assertNotNull(embeddedFallbackPatches(embeddedPatchMetadata(artifact), "v2"))
+                assertEquals(names, patches.map { it.jsonObject.getValue("name").jsonPrimitive.content })
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun embeddedListSurvivesAnAbsentCompatibleRuntime() {
+        val root = createTempDirectory("embedded-no-runtime-").toFile()
+        val property = "catalog.runtime.config"
+        val previous = System.getProperty(property)
+        try {
+            val config = File(root, "config.json").apply { writeText("""{"worker":{},"runtimes":[]}""") }
+            System.setProperty(property, config.absolutePath)
+            val artifact = File(root, "bundle.mpp")
+            JarOutputStream(artifact.outputStream()).use { jar ->
+                jar.putNextEntry(JarEntry("fixture/BundleMarker.class"))
+                jar.write(fixtureJvmClass())
+                jar.closeEntry()
+                jar.putNextEntry(JarEntry("patches-list.json"))
+                jar.write(payload.encodeToByteArray())
+                jar.closeEntry()
+            }
+            val result = extractWithRuntimes(artifact.toURI(), false, "Morphe:V1")
+            assertEquals("missing_compatible_runtime", result.status)
+            assertNull(result.patches)
+            assertEquals(1, embeddedFallbackPatches(result.embeddedMetadata, "v1.0.1")?.size)
+        } finally {
+            if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun malformedAndOversizedEmbeddedListsDoNotStopExtraction() {
         val root = createTempDirectory("embedded-invalid-").toFile()
         try {
             for (content in listOf("{", "[\"invalid\"]", " ".repeat(1024 * 1024 + 1),
                     """{"version":{},"patches":[]}""")) {
                 val artifact = File(root, "pixel.mpp").also { archive(it, content) }
-                assertNull(embeddedPatchMetadata(artifact))
+                assertTrue(embeddedPatchMetadata(artifact).isEmpty())
             }
             val artifact = File(root, "array.mpp").also { archive(it, """[{"name":"Patch"}]""") }
             assertEquals(1, embeddedFallbackPatches(embeddedPatchMetadata(artifact), "v1")?.size)
@@ -92,7 +144,7 @@ class EmbeddedPatchMetadataTest {
 
     @Test fun productionPixelCameraArchiveRecoversNamesAndPackageIds() {
         val directory = System.getenv("CATALOG_EMBEDDED_METADATA_AUDIT") ?: return
-        val metadata = assertNotNull(embeddedPatchMetadata(File(directory, "pixel101.mpp")))
+        val metadata = embeddedPatchMetadata(File(directory, "pixel101.mpp"))
         val patches = assertNotNull(embeddedFallbackPatches(metadata, "1.0.1"))
         assertTrue(patches.isNotEmpty())
         assertTrue(patches.all {

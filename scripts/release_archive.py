@@ -6,28 +6,85 @@ from datetime import UTC, datetime
 
 try:
     from scripts.git_hosts import normalize_source
-    from scripts.release_assets import release_assets
-    from scripts.release_history import release_is_prerelease
+    from scripts.release_assets import release_assets, release_page_url
+    from scripts.release_history import release_is_prerelease, timestamp_rank
     from scripts.reseam_changelog import (
         publisher_release_notes,
         reseam_asset_revision,
         reseam_metadata_asset,
+        reseam_notes_for_tag,
     )
     from scripts.source_policy import source_availability
 except ModuleNotFoundError:
     from git_hosts import normalize_source
-    from release_assets import release_assets
-    from release_history import release_is_prerelease
+    from release_assets import release_assets, release_page_url
+    from release_history import release_is_prerelease, timestamp_rank
     from reseam_changelog import (
         publisher_release_notes,
         reseam_asset_revision,
         reseam_metadata_asset,
+        reseam_notes_for_tag,
     )
     from source_policy import source_availability
 
 
 def stable_id(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+class ArchiveReleaseIds:
+    def __init__(self, records):
+        self.records = records
+        self.by_upstream_id = {}
+        self.by_tag = {}
+
+        def rank(row):
+            return (
+                row.get("availability") == "available",
+                timestamp_rank(row.get("last_verified_at")),
+                timestamp_rank(row.get("first_seen_at")),
+            )
+
+        for identity, row in records.items():
+            source = row["source_url"].lower()
+            if row.get("upstream_id") is not None:
+                self.by_upstream_id[source, str(row["upstream_id"])] = identity
+            if tag := row.get("tag"):
+                previous = self.by_tag.get((source, tag))
+                if previous is None or rank(row) > rank(records[previous]):
+                    self.by_tag[source, tag] = identity
+
+    def identify(self, source, releases):
+        """Assign each published release its archive ID, preserving provider order."""
+        source = source.lower()
+        published = [r for r in releases if not r.get("draft") and not r.get("upcoming_release")]
+        assigned = [None] * len(published)
+        claimed = set()
+        # A stable upstream ID takes precedence if its old tag now belongs to another release.
+        id_first = sorted(enumerate(published), key=lambda item: item[1].get("id") is None)
+        for index, release in id_first:
+            tag = release.get("tag_name")
+            tagged = self.by_tag.get((source, tag))
+            upstream_id = release.get("id")
+            if upstream_id is None:
+                if not tag:
+                    raise ValueError("Release has neither an upstream ID nor a tag")
+                kind, value = "tag", tag
+                identity = tagged
+            else:
+                kind, value = "id", str(upstream_id)
+                identity = self.by_upstream_id.get((source, value))
+                if identity is None and tagged and self.records[tagged].get("upstream_id") is None:
+                    identity = tagged
+            if identity is None or identity in claimed:
+                identity = stable_id(source, value)
+                disambiguator = 0
+                while identity in self.records or identity in claimed:
+                    identity = stable_id(source, kind, value, disambiguator)
+                    disambiguator += 1
+            assigned[index] = identity
+            claimed.add(identity)
+        return zip(published, assigned, strict=True)
 
 
 def reconcile_archive(root, inventory, release_sets):
@@ -43,23 +100,24 @@ def reconcile_archive(root, inventory, release_sets):
     now = datetime.now(UTC).isoformat()
     availability = source_availability(root)
     configured = {}
+    disabled = set()
     for settings in inventory.values():
         if isinstance(settings, dict) and settings.get("patches"):
             url = normalize_source(settings["patches"], root)
-            configured[url.lower()] = url
-    previous_releases = {k: dict(v) for k, v in archive["releases"].items()}
+            canonical = url.lower()
+            configured[canonical] = url
+            if settings.get("disabled", False):
+                disabled.add(canonical)
+    release_ids = ArchiveReleaseIds(archive["releases"])
+    releases_by_source = {}
+    for identity, record in archive["releases"].items():
+        releases_by_source.setdefault(record["source_id"], {})[identity] = record
     for canonical, url in configured.items():
         previous_state = dict(archive["sources"].get(canonical, {}))
         source_id = hashlib.sha256(canonical.encode()).hexdigest()[:16]
         state = archive["sources"].setdefault(canonical, {})
         state.update(source_id=source_id, source_url=url, configured=True)
-        required = not any(
-            settings.get("disabled", False)
-            for settings in inventory.values()
-            if isinstance(settings, dict)
-            and settings.get("patches")
-            and normalize_source(settings["patches"], root).lower() == canonical
-        )
+        required = canonical not in disabled
         state["required"] = required
         if not required:
             state.update(status="disabled", error="Explicitly disabled in sources.json")
@@ -88,28 +146,10 @@ def reconcile_archive(root, inventory, release_sets):
                 state["checked_at"] = now
             continue
         seen = set()
-        # API providers can replace Git release IDs with version-only records.
-        # Keep existing archive links and first-seen dates when tags still match.
-        known_tags = {}
-        for identity, record in archive["releases"].items():
-            if record.get("source_id") != source_id:
-                continue
-            tag = record.get("tag")
-            # A recreated Git release leaves an unavailable row with the same
-            # tag. Prefer the current row regardless of archive key ordering.
-            if tag not in known_tags or record.get("availability") == "available":
-                known_tags[tag] = identity
-        for release in releases:
-            # Authenticated API tokens can see drafts: never publish draft/private records.
-            if release.get("draft") or release.get("upcoming_release"):
-                continue
+        previous_releases = releases_by_source.get(source_id, {})
+        for release, identity in release_ids.identify(canonical, releases):
             upstream_id = release.get("id")
             tag = release.get("tag_name")
-            if upstream_id is None and not tag:
-                raise ValueError("Release has neither an upstream ID nor a tag")
-            identity = stable_id(canonical, str(upstream_id) if upstream_id is not None else tag)
-            if upstream_id is None:
-                identity = known_tags.get(tag, identity)
             seen.add(identity)
             keys = (
                 "id",
@@ -137,17 +177,17 @@ def reconcile_archive(root, inventory, release_sets):
             reseam_revision = (
                 reseam_asset_revision(release, reseam_asset) if reseam_asset else None
             )
-            reseam_info = release.get("_reseam_notes")
+            reseam_info = reseam_notes_for_tag(release)
             if (
                 reseam_asset
-                and isinstance(reseam_info, dict)
                 and reseam_info.get("url") == reseam_asset
                 and reseam_info.get("revision") == reseam_revision
             ):
                 checked = reseam_info.get("verified", True)
                 reseam_description = reseam_info.get("description") if checked else None
                 attempted_at = None if checked else now
-            elif (reseam_asset and previous.get("reseam_metadata_url") == reseam_asset
+            elif (reseam_asset and previous.get("tag") == tag
+                  and previous.get("reseam_metadata_url") == reseam_asset
                   and previous.get("reseam_metadata_revision") == reseam_revision):
                 checked = previous.get("reseam_metadata_checked", False)
                 reseam_description = previous.get("reseam_metadata_description")
@@ -179,7 +219,7 @@ def reconcile_archive(root, inventory, release_sets):
                 "updated_at": release.get("updated_at"),
                 "changelog": text,
                 "release_notes": text,
-                "release_url": release.get("html_url") or release.get("_links", {}).get("self"),
+                "release_url": release_page_url(release),
                 "target_commitish": release.get("target_commitish"),
                 "assets": raw.get("assets", []),
                 "bundle_assets": release_assets(release),
@@ -203,22 +243,19 @@ def reconcile_archive(root, inventory, release_sets):
                 }:
                     record["last_verified_at"] = previous.get("last_verified_at", now)
             archive["releases"][identity] = record
-        releases_changed = False
-        for identity, record in archive["releases"].items():
-            if record["source_id"] == source_id:
-                if identity not in seen and record.get("availability") != "unavailable":
-                    record.update(availability="unavailable", last_verified_at=now)
+        releases_changed = any(identity not in previous_releases for identity in seen)
+        for identity, previous in previous_releases.items():
+            if identity not in seen:
+                if previous.get("availability") != "unavailable":
+                    previous.update(availability="unavailable", last_verified_at=now)
                     releases_changed = True
-                elif identity in seen:
-                    prev_rec = previous_releases.get(identity)
-                    if prev_rec is None:
-                        releases_changed = True
-                    else:
-                        ignored = {"first_seen_at", "last_verified_at"}
-                        if {k: v for k, v in record.items() if k not in ignored} != {
-                            k: v for k, v in prev_rec.items() if k not in ignored
-                        }:
-                            releases_changed = True
+            elif not releases_changed:
+                current = archive["releases"][identity]
+                if current != previous:
+                    ignored = {"first_seen_at", "last_verified_at"}
+                    releases_changed = {k: v for k, v in current.items() if k not in ignored} != {
+                        k: v for k, v in previous.items() if k not in ignored
+                    }
         state.update(status="complete", error=None, upstream_count=len(seen))
         if (
             not releases_changed

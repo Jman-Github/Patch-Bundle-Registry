@@ -1,10 +1,13 @@
 package me.jman.parser
 
 import java.io.File
+import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 
 /** Repair mixed Morphe public/helper inventories; retain healthy named checkpoints. */
 internal fun hasCurrentPatchCompleteness(family: String, patches: JsonArray, version: Int): Boolean {
@@ -47,6 +50,42 @@ internal class RuntimeResultCache(
     @Synchronized fun clear() { entries.clear(); bytes = 0 }
 }
 
+private fun JsonObject.hasIntegerIfPresent(key: String): Boolean {
+    val value = this[key] ?: return true
+    return value is JsonPrimitive && !value.isString && value.content.toIntOrNull() != null
+}
+
+internal fun readExtractionRecord(file: File): ExtractionRecord? {
+    return try {
+        val text = file.readBytes().decodeToString(throwOnInvalidSequence = true)
+        val record = parsingJson.parseToJsonElement(text)
+        if (record !is JsonObject || !record.hasIntegerIfPresent("completeness_version") ||
+            !isPublishableJson(record)) return null
+        for (key in listOf("terminal", "force_pending")) {
+            val flag = record[key] ?: continue
+            if (flag != JsonPrimitive(true) && flag != JsonPrimitive(false)) return null
+        }
+        parsingJson.decodeFromJsonElement<ExtractionRecord>(record)
+    } catch (_: IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+}
+
+internal fun decodePatchList(bytes: ByteArray): LocalPatchesFile? = try {
+    val document = parsingJson.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true))
+    if (document !is JsonObject || !document.hasIntegerIfPresent("metadata_schema_version") ||
+        !isPublishableJson(document)) null else
+        parsingJson.decodeFromJsonElement<LocalPatchesFile>(document).takeIf {
+            hasUsablePatchEntries(it.patches, stored = true)
+        }
+} catch (_: CharacterCodingException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
 /** Successful metadata remains owned by its source's existing checkpoint files. */
 internal object ExtractionCache {
     private val results = RuntimeResultCache()
@@ -62,23 +101,27 @@ internal object ExtractionCache {
         if (force) null else results[key(family, hash)]
 
     fun put(family: String, result: RuntimeResult) {
-        if (result.status == "verified" && result.hash != null && result.runtime != null &&
+        if (result.status == "verified" && result.hash != null && !result.runtime.isNullOrBlank() &&
             result.patches != null && isUsablePatchArray(result.patches))
             results[key(family, result.hash)] = result
     }
 
-    fun seed(family: String, record: ExtractionRecord?, list: File, content: LocalPatchesFile?) {
-        if (System.getenv("CATALOG_FORCE") == "true" || record?.status != "verified" ||
-            record.file_hash == null || record.runtime == null ||
+    fun readAndSeed(family: String, record: ExtractionRecord?, bytes: ByteArray): LocalPatchesFile? {
+        val content = decodePatchList(bytes) ?: run {
+            Logger.warning("Existing patch list is invalid JSON.")
+            return null
+        }
+        if (System.getenv("CATALOG_FORCE") == "true" || record?.status != "verified" || record.force_pending ||
+            record.file_hash == null || record.runtime.isNullOrBlank() ||
+            !matchesProviderDigest(record.provider_digest, record.file_hash, record.provider_digest) ||
             canonicalBundleFamily(record.bundle_type) != family ||
-
-            content == null || content.version != record.version ||
+            content.version != record.version ||
             content.metadata_schema_version != PATCH_METADATA_SCHEMA_VERSION ||
-            !isUsablePatchArray(content.patches) ||
-            !hasCurrentPatchCompleteness(family, content.patches, record.completeness_version) || !list.isFile ||
-            record.patch_list_hash != sha256(list)) return
-        put(family, RuntimeResult(content.patches, "verified", record.file_hash, record.runtime,
+            !hasCurrentPatchCompleteness(family, content.patches, record.completeness_version) ||
+            record.patch_list_hash == null || record.patch_list_hash != sha256(bytes)) return content
+        put(family, RuntimeResult(content.patches, "verified", record.file_hash.lowercase(), record.runtime,
             reseamBundle = record.reseam_bundle, completenessVersion = record.completeness_version))
+        return content
     }
 
     internal fun clear() = results.clear()

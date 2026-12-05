@@ -8,14 +8,34 @@ try:
     from scripts.app_catalog import build_apps
     from scripts.catalog_records import encode
     from scripts.extraction_policy import is_internal_patch
-    from scripts.git_hosts import endpoint, normalize_source
-    from scripts.source_policy import source_channels
+    from scripts.git_hosts import (
+        configured_source_key,
+        endpoint,
+        normalize_source,
+        release_inventory_url,
+        release_origin,
+        track_release_repository,
+    )
+    from scripts.historical_cache import load_history_indexes
+    from scripts.history_files import write_history_indexes, write_index
+    from scripts.release_cache import checkpoint_paths, valid_page_entries
+    from scripts.source_policy import legacy_channel_inputs, source_channels
 except ModuleNotFoundError:
     from app_catalog import build_apps
     from catalog_records import encode
     from extraction_policy import is_internal_patch
-    from git_hosts import endpoint, normalize_source
-    from source_policy import source_channels
+    from git_hosts import (
+        configured_source_key,
+        endpoint,
+        normalize_source,
+        release_inventory_url,
+        release_origin,
+        track_release_repository,
+    )
+    from historical_cache import load_history_indexes
+    from history_files import write_history_indexes, write_index
+    from release_cache import checkpoint_paths, valid_page_entries
+    from source_policy import legacy_channel_inputs, source_channels
 
 
 def configured_sources(root):
@@ -58,19 +78,79 @@ def remove_tree(root, path):
     shutil.rmtree(resolved)
 
 
+def clean_release_pages(cache, endpoints):
+    # The aggregate cache can predate individual pages. Match discovery's load order.
+    keys_by_path = {}
+    continuations = {}
+    for path in checkpoint_paths(cache / "release_cache.json"):
+        if not path.is_file():
+            continue
+        try:
+            rows = read(path, {})
+        except (ValueError, RecursionError):
+            rows = {}
+        if not isinstance(rows, dict) or not rows:
+            path.unlink(missing_ok=True)
+            continue
+        valid_keys = []
+        for url, row in valid_page_entries(rows):
+            valid_keys.append(url)
+            continuations[url] = row.get("next_url"), row.get("response_url", url)
+        keys_by_path[path] = valid_keys, len(rows)
+
+    allowed = endpoints | {release_inventory_url(url) for url in endpoints}
+    retained = {url for url in continuations if url.split("?", 1)[0] in allowed}
+    # Git hosts may link to numeric project URLs. Walk those links from configured pages.
+    pending = [
+        (url, track_release_repository({}, url)) for url in retained
+        if url.split("?", 1)[0] in endpoints
+    ]
+    while pending:
+        url, repositories = pending.pop()
+        link, served = continuations[url]
+        if not isinstance(link, str) or link in retained or link not in continuations:
+            continue
+        try:
+            if not isinstance(served, str):
+                continue
+            origin = release_origin(url)
+            if release_origin(served) != origin or release_origin(link) != origin:
+                continue
+            repositories = track_release_repository(
+                repositories, served, canonical=url in endpoints,
+            )
+            repositories = track_release_repository(repositories, link)
+        except ValueError:
+            continue
+        retained.add(link)
+        pending.append((link, repositories))
+
+    for path, (keys, original_count) in keys_by_path.items():
+        keep = retained.intersection(keys)
+        if not keep:
+            path.unlink(missing_ok=True)
+        elif len(keep) != original_count:
+            rows = read(path, {})
+            write(path, {key: row for key, row in rows.items() if key in keep})
+
+
 def clean_inputs(root):
     configured, channels = configured_sources(root)
     history = root / "internal/cache/history"
+    registry_path = history / "sources.json"
+    observations_path = history / "releases.json"
+    registry, observations = load_history_indexes(root, channels, repair_backup=True)
     archive_path = history / "archive.json"
     archive = read(archive_path, {"sources": {}, "releases": {}})
     marker = root / "internal/cache/source-removals.json"
-    known = set(archive["sources"]) | set(read(marker, []))
+    known = {url.lower() for url in archive["sources"]}
+    known.update(url.lower() for url in read(marker, []))
     manifest = read(root / "database/manifest.json", {})
     snapshot = manifest.get("snapshot", "")
     if re.fullmatch(r"snapshots/[a-f0-9]{24}", snapshot):
-        known.update(
-            row["url"].lower() for row in read(root / "database" / snapshot / "sources.json", [])
-        )
+        folder = root / "database" / snapshot
+        sources = read(folder / "sources.json", [])
+        known.update(row["url"].lower() for row in sources)
     removed = sorted(known - configured)
     if removed:
         write(marker, removed)
@@ -86,14 +166,22 @@ def clean_inputs(root):
     }
     if archive_path.exists():
         write(archive_path, archive)
-    registry_path = history / "sources.json"
-    registry = {
-        key: row
-        for key, row in read(registry_path, {}).items()
-        if normalize_source(row["patches"], root).lower() in configured
+    retained_registry = {
+        key: row for key, row in registry.items()
+        if configured_source_key(row["patches"], configured, root) is not None
     }
-    if registry_path.exists():
-        write(registry_path, registry)
+    retained_observations = {
+        key: row for key, row in observations.items() if key.lower() in configured
+    }
+    registry_changed = len(retained_registry) != len(registry)
+    observations_changed = len(retained_observations) != len(observations)
+    if registry_changed and observations_changed:
+        write_history_indexes(history, retained_registry, retained_observations)
+    elif registry_changed:
+        write_index(registry_path, retained_registry)
+    elif observations_changed:
+        write_index(observations_path, retained_observations)
+    registry = retained_registry
     issues_path = root / "internal/cache/refresh-issues.json"
     if issues_path.exists():
         write(
@@ -101,12 +189,10 @@ def clean_inputs(root):
             [
                 row
                 for row in read(issues_path, [])
-                if normalize_source(row["source"], root).lower() in configured
+                if configured_source_key(row["source"], configured, root) is not None
             ],
         )
-    allowed = set(channels) | set(registry)
     for name in (
-        "internal/cache/history/releases.json",
         "database/repository-metadata.json",
         "database/source-availability.json",
         "internal/cache/release-checks.json",
@@ -119,51 +205,46 @@ def clean_inputs(root):
     for name in ("internal/cache/bundles/discovery-status.json",):
         path = root / name
         if path.exists():
-            write(path, {key: row for key, row in read(path, {}).items() if key in allowed})
+            write(path, {key: row for key, row in read(path, {}).items() if key in channels})
     run_path = root / "internal/cache/bundle-run-metadata.json"
     if run_path.exists():
         run = read(run_path, {})
-        run["bundles"] = {key: row for key, row in run.get("bundles", {}).items() if key in allowed}
+        run["bundles"] = {
+            key: row for key, row in run.get("bundles", {}).items() if key in channels
+        }
         write(run_path, run)
-    allowed_folders = {
-        (
-            root
-            / "internal/cache/bundles"
-            / (re.sub(r"-(latest|stable|dev)$", "", alias) + "-patch-bundles")
-        ).resolve()
-        for alias in channels
-    } | {(root / row["cache_path"]).resolve().parent for row in registry.values()}
-    for folder in (root / "internal/cache/bundles", history):
-        for path in folder.glob("*-patch-bundles"):
-            keys = {
-                raw.name.removesuffix("-patches-bundle.json")
-                for raw in path.glob("*-patches-bundle.json")
-            }
-            if (keys and not keys & allowed) or (
-                not keys and path.resolve() not in allowed_folders
-            ):
-                remove_tree(root, path)
-            elif keys:
-                for key in keys - allowed:
-                    for suffix in ("patches-bundle", "patches-list", "extraction"):
-                        (path / (key + "-" + suffix + ".json")).unlink(missing_ok=True)
+    bundles = root / "internal/cache/bundles"
+    folder_aliases = {}
+    for alias in channels:
+        base = re.sub(r"-(latest|stable|dev)$", "", alias)
+        folder_aliases.setdefault(bundles / f"{base}-patch-bundles", set()).add(alias)
+    for alias, row in registry.items():
+        folder_aliases.setdefault((root / row["cache_path"]).parent, set()).add(alias)
+    component = re.compile(r"(.+)-(patches-bundle|patches-list|extraction)\.json")
+    for tree in (bundles, history):
+        resolved_tree = tree.resolve()
+        if not resolved_tree.is_relative_to(root.resolve()):
+            raise ValueError("Unsafe source cleanup path")
+        for folder in tree.glob("*-patch-bundles"):
+            if folder.is_symlink() or folder.resolve() != resolved_tree / folder.name:
+                raise ValueError("Unsafe source cleanup path")
+            allowed = folder_aliases.get(folder)
+            if allowed is None:
+                remove_tree(root, folder)
+                continue
+            legacy = legacy_channel_inputs(folder) if tree == bundles else {}
+            for file in folder.glob("*.json"):
+                match = component.fullmatch(file.name)
+                alias = match[1] if match else legacy.get(file)
+                if alias is not None and alias not in allowed:
+                    file.unlink(missing_ok=True)
     endpoints = {
         endpoint(url, root=root)
         for row in channels.values()
         for url in (row["patches"], row.get("integration"))
         if url
     }
-    cache = root / "internal/cache"
-    for path in [cache / "release_cache.json", *sorted((cache / "release-pages").glob("*.json"))]:
-        if not path.exists():
-            continue
-        retained = {
-            key: row for key, row in read(path, {}).items() if key.split("?", 1)[0] in endpoints
-        }
-        if retained:
-            write(path, retained)
-        else:
-            path.unlink()
+    clean_release_pages(root / "internal/cache", endpoints)
     return configured
 
 

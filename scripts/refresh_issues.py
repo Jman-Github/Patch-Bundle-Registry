@@ -6,10 +6,14 @@ from datetime import UTC, datetime
 
 try:
     from scripts.catalog_records import encode
+    from scripts.extraction_policy import valid_extraction_record, valid_patch_list
     from scripts.git_hosts import normalize_source
+    from scripts.history_files import read_index
 except ModuleNotFoundError:
     from catalog_records import encode
+    from extraction_policy import valid_extraction_record, valid_patch_list
     from git_hosts import normalize_source
+    from history_files import read_index
 
 
 def read_issues(root):
@@ -69,12 +73,19 @@ def extraction_issues(root, started_at):
     configured, channels = configured_sources(root)
     started = datetime.fromisoformat(started_at)
     registry_path = root / "internal/cache/history/sources.json"
-    registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {}
+    registry = read_index(registry_path)
     sources = {}
     for alias, row in channels.items():
         base = re.sub(r"-(latest|stable|dev)$", "", alias)
         path = root / "internal/cache/bundles" / (base + "-patch-bundles")
         sources[path / (alias + "-extraction.json")] = row["patches"]
+    for url in {row["patches"].lower() for row in registry.values()} - configured:
+        try:
+            canonical = normalize_source(url, root).lower()
+        except ValueError:
+            continue
+        if canonical in configured:
+            configured.add(url)
     for alias, row in registry.items():
         if row["patches"].lower() in configured:
             path = (root / row["cache_path"]).with_name(alias + "-extraction.json")
@@ -82,9 +93,12 @@ def extraction_issues(root, started_at):
                 raise ValueError("Unsafe extraction issue path")
             sources[path] = row["patches"]
     for path, source in sources.items():
-        if not path.exists():
+        try:
+            status = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError, RecursionError):
             continue
-        status = json.loads(path.read_bytes())
+        if not valid_extraction_record(status):
+            continue
         try:
             attempted = datetime.fromisoformat(
                 str(status.get("attempted_at")).replace("Z", "+00:00")
@@ -100,14 +114,21 @@ def extraction_issues(root, started_at):
                     path.name.replace("-extraction.json", "-patches-list.json")
                 )
                 try:
-                    metadata = json.loads(list_path.read_bytes())
+                    metadata = json.loads(list_path.read_text(encoding="utf-8"))
                     fallback = (
-                        metadata.get("version") == status.get("version")
-                        and isinstance(metadata.get("patches"), list)
+                        valid_patch_list(metadata)
+                        and isinstance(status.get("version"), str)
+                        and bool(status["version"].strip())
+                        and metadata.get("version") == status["version"]
                         and len(metadata["patches"]) == count
                     )
-                except (OSError, ValueError, AttributeError):
+                except (OSError, ValueError, RecursionError):
                     fallback = False
+            attempts = status.get("runtime_attempts")
+            attempts = (
+                [attempt for attempt in attempts if isinstance(attempt, dict)]
+                if isinstance(attempts, list) else []
+            )
             record_issue(
                 root,
                 source,
@@ -121,7 +142,7 @@ def extraction_issues(root, started_at):
                 + str(status.get("status") or "Extraction failed")
                 + (
                     ": " + explanation
-                    if (explanation := extraction_cause(status.get("runtime_attempts", [])))
+                    if (explanation := extraction_cause(attempts))
                     else ""
                 )
                 + (
@@ -131,12 +152,12 @@ def extraction_issues(root, started_at):
                             str(attempt.get("runtime", "unknown"))
                             + ": "
                             + str(attempt.get("status", "failed"))
-                            for attempt in status.get("runtime_attempts", [])
+                            for attempt in attempts
                             if attempt.get("status") != "verified"
                         )
                     )[:600]
                     + ")"
-                    if status.get("runtime_attempts") and not fallback
+                    if attempts and not fallback
                     else ""
                 ),
             )

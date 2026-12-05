@@ -1,6 +1,6 @@
 """Adapt the official Reseam API inventory to the shared release pipeline."""
 
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 OFFICIAL_SOURCE = "https://git.reseam.app/reseam/patches"
 GIT_RELEASES_URL = "https://git.reseam.app/api/v1/repos/reseam/patches/releases"
@@ -38,7 +38,7 @@ def release_inventory(document):
             or not parsed.netloc
             or parsed.username
             or parsed.password
-            or not parsed.path.lower().endswith(".reseam")
+            or not unquote(parsed.path).lower().endswith(".reseam")
         ):
             raise ValueError("Invalid Reseam bundle download URL")
         releases.append({

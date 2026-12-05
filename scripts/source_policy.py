@@ -2,11 +2,36 @@
 
 import json
 import re
+from functools import cache
 
 try:
-    from scripts.git_hosts import normalize_source
+    from scripts.git_hosts import configured_source_key, normalize_source
+    from scripts.history_files import atomic_write, read_index
 except ModuleNotFoundError:
-    from git_hosts import normalize_source
+    from git_hosts import configured_source_key, normalize_source
+    from history_files import atomic_write, read_index
+
+
+def legacy_channel_inputs(folder):
+    base = folder.name.removesuffix("-patch-bundles")
+    return {
+        folder / f"{base}-{channel}{suffix}": f"{base}-{channel}"
+        for channel in ("latest", "stable", "dev")
+        # Match the Kotlin parser's legacy filename precedence.
+        for suffix in (".json", "-patches.json", "-bundle.json")
+    }
+
+
+def channel_input_path(folder, alias):
+    canonical = folder / f"{alias}-patches-bundle.json"
+    if canonical.is_file():
+        return canonical
+    for path, name in legacy_channel_inputs(folder).items():
+        if name == alias and path.is_file():
+            if not path.resolve().is_relative_to(folder.resolve()):
+                raise ValueError("Legacy channel input escaped its cache folder")
+            return path
+    return canonical
 
 
 def source_channels(inventory, root):
@@ -81,37 +106,47 @@ def disabled_sources(inventory, root):
     return result
 
 
-def write_extraction_policy(root):
-    import re
+def extraction_inputs(root, channels):
+    """Yield the channel alias, repository alias, URL, and cache-relative bundle input."""
+    canonical = cache(normalize_source)
+    configured = set()
+    for alias, row in channels.items():
+        base = re.sub(r"-(latest|stable|dev)$", "", alias)
+        path = f"bundles/{base}-patch-bundles/{alias}-patches-bundle.json"
+        source = canonical(row["patches"], root).lower()
+        configured.add(source)
+        yield alias, base, source, path
+    for alias, row in read_index(root / "internal/cache/history/sources.json").items():
+        path = row["cache_path"].removeprefix("internal/cache/")
+        yield alias, row.get("alias"), configured_source_key(row["patches"], configured, root), path
 
-    inventory = source_channels(
-        json.loads((root / "config/sources.json").read_text(encoding="utf-8")), root
-    )
-    disabled = unavailable_sources(inventory, root)
-    folders = {
-        re.sub(r"-(latest|stable|dev)$", "", key) + "-patch-bundles"
-        for key, settings in inventory.items()
-        if isinstance(settings, dict)
-        and settings.get("patches")
-        and normalize_source(settings["patches"], root).lower() in disabled
-    }
-    registry = root / "internal/cache/history/sources.json"
-    if registry.exists():
-        history = json.loads(registry.read_text(encoding="utf-8"))
-        folders.update(
-            settings["cache_path"].split("/")[-2]
-            for settings in history.values()
-            if isinstance(settings, dict)
-            and settings.get("patches")
-            and settings.get("cache_path")
-            and normalize_source(settings["patches"], root).lower() in disabled
-        )
+
+def exclusion_rules(excluded, selected):
+    selected_folders = {path.rsplit("/", 1)[0] for path in selected}
+    selected_names = {folder.rsplit("/", 1)[1] for folder in selected_folders}
+    rules = set()
+    for path in excluded:
+        folder = path.rsplit("/", 1)[0]
+        name = folder.rsplit("/", 1)[1]
+        if folder in selected_folders:
+            rules.add(path)
+        elif name in selected_names:
+            rules.add(folder)
+        else:
+            rules.add(name)
+    return rules
+
+
+def write_extraction_policy(root):
+    channels = source_channels(json.loads((root / "config/sources.json").read_bytes()), root)
+    disabled = unavailable_sources(channels, root)
+    excluded, enabled = set(), set()
+    for _, _, url, path in extraction_inputs(root, channels):
+        (excluded if url is None or url in disabled else enabled).add(path)
+    rules = exclusion_rules(excluded, enabled - excluded)
     path = root / "internal/cache/disabled-extraction.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(sorted(folders)), encoding="utf-8")
-    temp.replace(path)
-    return folders
+    atomic_write(path, json.dumps(sorted(rules)).encode())
+    return rules
 
 
 PERMANENT_STATUS = {

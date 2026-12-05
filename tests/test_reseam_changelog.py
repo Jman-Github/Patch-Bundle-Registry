@@ -1,9 +1,11 @@
 """Reseam patches.json release descriptions are optional, bounded archive enrichment."""
 
 import asyncio
+import hashlib
 import json
 
 import httpx
+import pytest
 
 from scripts import reseam_changelog as reseam
 from scripts.release_archive import reconcile_archive, stable_id
@@ -66,10 +68,37 @@ def test_metadata_asset_must_be_the_unique_same_host_release_attachment():
     duplicate = release()
     duplicate["assets"].append(duplicate["assets"][-1])
     assert reseam.reseam_metadata_asset(SOURCE, duplicate) is None
+    duplicate["assets"][-1] = {
+        **duplicate["assets"][-1],
+        "browser_download_url": ASSET.replace("patches.json", "patches%2Ejson"),
+    }
+    assert reseam.reseam_metadata_asset(SOURCE, duplicate) is None
     other_bundle = release()
     other_bundle["assets"][0]["name"] = "patch.jar"
     other_bundle["assets"][0]["browser_download_url"] = "https://git.reseam.app/patch.jar"
     assert reseam.reseam_metadata_asset(SOURCE, other_bundle) is None
+
+
+@pytest.mark.parametrize("asset", [
+    ASSET, ASSET.replace("patches.json", "patches%2Ejson"),
+    ASSET.replace("git.reseam.app", "GIT.RESEAM.APP:443"),
+])
+def test_utf8_bom_changelog_is_archived_with_its_release(tmp_path, asset):
+    inventory = configure(tmp_path)
+    releases = {SOURCE: [release(asset=asset)]}
+    notes = "Correction publi\u00e9e"
+    payload = json.dumps(document(text=notes), ensure_ascii=False).encode("utf-8-sig")
+
+    async def enrich():
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=payload))
+        async with httpx.AsyncClient(transport=transport) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases)
+
+    asyncio.run(enrich())
+    archive = reconcile_archive(tmp_path, inventory, releases)
+    saved, = archive["releases"].values()
+    assert saved["reseam_metadata_checked"]
+    assert saved["changelog"] == notes
 
 
 def test_changelog_matching_rejects_other_versions_bad_format_and_oversized_notes():
@@ -85,7 +114,10 @@ def test_changelog_matching_rejects_other_versions_bad_format_and_oversized_note
     assert reseam.reseam_release_notes(repeated, "v0.34.0") is None
 
 
-def test_archive_reuses_unchanged_asset_and_prefers_native_notes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("starts_with_id", [True, False])
+def test_archive_reuses_unchanged_asset_and_prefers_native_notes(
+    tmp_path, monkeypatch, starts_with_id
+):
     inventory = configure(tmp_path)
     monkeypatch.setenv("GIT_HOST_TOKENS", '{"git.reseam.app":"secret"}')
     requests = []
@@ -101,9 +133,11 @@ def test_archive_reuses_unchanged_asset_and_prefers_native_notes(tmp_path, monke
             await reseam.enrich_reseam_releases(client, tmp_path, releases)
 
     first = {SOURCE: [release()]}
+    if not starts_with_id:
+        del first[SOURCE][0]["id"]
     asyncio.run(enrich(first))
     archived = reconcile_archive(tmp_path, inventory, first)
-    identity = stable_id(SOURCE, "123")
+    identity = stable_id(SOURCE, "123" if starts_with_id else first[SOURCE][0]["tag_name"])
     assert archived["releases"][identity]["changelog"] == "- feat: release-specific notes"
     assert archived["releases"][identity]["release_notes"] == "- feat: release-specific notes"
     assert archived["releases"][identity]["reseam_metadata_url"] == ASSET
@@ -111,9 +145,12 @@ def test_archive_reuses_unchanged_asset_and_prefers_native_notes(tmp_path, monke
 
     # A fresh discovery process reuses the committed archive without downloading.
     second = {SOURCE: [release()]}
+    if starts_with_id:
+        del second[SOURCE][0]["id"]
     asyncio.run(enrich(second))
     again = reconcile_archive(tmp_path, inventory, second)
     assert len(requests) == 1
+    assert set(again["releases"]) == {identity}
     assert again["releases"][identity]["changelog"] == "- feat: release-specific notes"
 
     upstream = {SOURCE: [release(body="Publisher's release notes")]}
@@ -124,6 +161,54 @@ def test_archive_reuses_unchanged_asset_and_prefers_native_notes(tmp_path, monke
     assert preferred["releases"][identity]["reseam_metadata_description"] == (
         "- feat: release-specific notes"
     )
+
+
+@pytest.mark.parametrize("budget", [0, 1])
+@pytest.mark.parametrize("initial_status", [200, 503])
+def test_renamed_tag_selects_its_own_notes_from_the_same_attachment(
+    tmp_path, monkeypatch, budget, initial_status
+):
+    inventory = configure(tmp_path)
+    calls = []
+
+    payload = document()
+    payload["releases"][0]["description"] = "Notes for 0.33.0"
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(initial_status if len(calls) == 1 else 200, json=payload)
+
+    async def refresh(row):
+        releases = {SOURCE: [row]}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases)
+        return reconcile_archive(tmp_path, inventory, releases)["releases"]
+
+    original = release()
+    old_id, = asyncio.run(refresh(original))
+    renamed = {**original, "tag_name": "v0.33.0", "body": "Updated publisher notes"}
+    monkeypatch.setattr(reseam, "MAX_RESEAM_DOWNLOADS_PER_RUN", budget)
+    records = asyncio.run(refresh(renamed))
+    assert set(records) == {old_id}
+    assert records[old_id]["changelog"] == ("Notes for 0.33.0" if budget else renamed["body"])
+    assert calls == [ASSET] * (1 + budget)
+    assert not records[old_id].get("reseam_metadata_attempted_at")
+
+
+def test_archive_and_bundle_history_ignore_notes_attached_to_a_previous_tag(tmp_path):
+    inventory = configure(tmp_path)
+    row = release(body="Publisher notes")
+    row["_reseam_notes"] = {
+        "tag": row["tag_name"], "url": ASSET, "revision": reseam.reseam_asset_revision(row, ASSET),
+        "description": "Original tag notes", "verified": True,
+    }
+    row["tag_name"] = "v0.33.0"
+    releases = {SOURCE: [row]}
+    saved, = reconcile_archive(tmp_path, inventory, releases)["releases"].values()
+    assert saved["changelog"] == "Publisher notes"
+    item, = save_history(tmp_path, inventory, releases).values()
+    metadata = json.loads((tmp_path / item["cache_path"]).read_bytes())
+    assert metadata["description"] == "Publisher notes"
 
 
 def test_replaced_asset_same_url_refreshes_changelog(tmp_path):
@@ -153,7 +238,8 @@ def test_replaced_asset_same_url_refreshes_changelog(tmp_path):
     assert result["releases"][stable_id(SOURCE, "123")]["changelog"] == "Updated #2"
 
 
-def test_invalid_success_response_is_retried_after_upstream_recovers(tmp_path):
+@pytest.mark.parametrize("incomplete_status", [200, 202, 206])
+def test_invalid_success_response_is_retried_after_upstream_recovers(tmp_path, incomplete_status):
     inventory = configure(tmp_path)
     calls = []
 
@@ -161,7 +247,9 @@ def test_invalid_success_response_is_retried_after_upstream_recovers(tmp_path):
         calls.append(str(request.url))
         if len(calls) == 1:
             # Some proxies return a 200 HTML/error page during an outage.
-            return httpx.Response(200, content=b"<html>Upstream unavailable</html>")
+            if incomplete_status == 200:
+                return httpx.Response(200, content=b"<html>Upstream unavailable</html>")
+            return httpx.Response(incomplete_status, json=document(text="Provisional notes"))
         return httpx.Response(200, json=document(text="Recovered notes"))
 
     async def enrich(records):
@@ -190,6 +278,45 @@ def test_invalid_success_response_is_retried_after_upstream_recovers(tmp_path):
     assert archived["releases"][identity]["reseam_metadata_checked"] is True
 
 
+def test_expired_retries_leave_room_for_unchecked_changelogs(tmp_path, monkeypatch):
+    inventory = configure(tmp_path)
+    tags = ["v3", "v2", "v1"]
+    rows = []
+    for index, tag in enumerate(tags):
+        row = release(tag, asset=ASSET.replace("v0.34.0", tag))
+        row.update(id=index, published_at=f"2026-10-0{3 - index}T00:00:00Z")
+        rows.append(row)
+    releases = {SOURCE: rows}
+    calls = []
+
+    def handler(request):
+        tag = request.url.path.split("/")[-2]
+        calls.append(tag)
+        if tag == "v1":
+            return httpx.Response(200, json=document("1", "Historical notes"))
+        return httpx.Response(503)
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases, prioritized={
+                (SOURCE, "v3"),
+            })
+        return reconcile_archive(tmp_path, inventory, releases)
+
+    monkeypatch.setattr(reseam, "MAX_RESEAM_DOWNLOADS_PER_RUN", 2)
+    archive = asyncio.run(refresh())
+    assert calls == ["v3", "v2"]
+    # Simulate a later refresh with two expired failures. v2 was tried least recently.
+    for record in archive["releases"].values():
+        if record["tag"] in ("v3", "v2"):
+            day = "02" if record["tag"] == "v3" else "01"
+            record["reseam_metadata_attempted_at"] = f"2020-01-{day}T00:00:00Z"
+    (tmp_path / "internal/cache/history/archive.json").write_text(json.dumps(archive))
+    archive = asyncio.run(refresh())
+    assert calls[2:] == ["v1", "v2"]
+    assert archive["releases"][stable_id(SOURCE, "2")]["changelog"] == "Historical notes"
+
+
 def test_failed_metadata_does_not_starve_historical_release_backfill(tmp_path):
     inventory = configure(tmp_path)
     calls = []
@@ -216,6 +343,8 @@ def test_failed_metadata_does_not_starve_historical_release_backfill(tmp_path):
     assert len(calls) == reseam.MAX_RESEAM_DOWNLOADS_PER_RUN
 
     second = {SOURCE: [dict(item) for item in releases]}
+    for item in second[SOURCE]:
+        del item["id"]
     asyncio.run(enrich(second))
     second_archive = reconcile_archive(tmp_path, inventory, second)
     assert len(calls) == len(releases)
@@ -226,6 +355,181 @@ def test_failed_metadata_does_not_starve_historical_release_backfill(tmp_path):
     assert second_archive["releases"][first_identity]["reseam_metadata_attempted_at"] == (
         first_archive["releases"][first_identity]["reseam_metadata_attempted_at"]
     )
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_shared_changelog_uses_one_budget_slot_for_all_matching_releases(
+    tmp_path, monkeypatch, status,
+):
+    inventory = configure(tmp_path)
+    mirror = "https://git.reseam.app/mirror/patches"
+    inventory["mirror"] = {"patches": mirror}
+    shared = release(body="Publisher notes")
+    mirrored = release(body="Mirror notes")
+    mirrored["assets"][1]["id"] = 456
+    newer = release("v1.0", asset=ASSET.replace("v0.34.0", "v1.0"))
+    newer.update(id=789, published_at="2026-10-20T00:00:00Z")
+    records = {SOURCE: [shared, newer], mirror: [mirrored]}
+    monkeypatch.setattr(reseam, "MAX_RESEAM_DOWNLOADS_PER_RUN", 1)
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(status, json=document(text="Shared release notes"))
+
+    async def enrich():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(
+                client, tmp_path, records, prioritized={(mirror, mirrored["tag_name"])},
+            )
+
+    asyncio.run(enrich())
+    assert calls == [ASSET]
+    assert "_reseam_notes" not in newer
+    archived = reconcile_archive(tmp_path, inventory, records)
+    for source, row in ((SOURCE, shared), (mirror, mirrored)):
+        saved = archived["releases"][stable_id(source, "123")]
+        assert saved["reseam_metadata_revision"] == reseam.reseam_asset_revision(row, ASSET)
+        assert saved["reseam_metadata_checked"] is (status == 200)
+        assert saved["changelog"] == ("Shared release notes" if status == 200 else row["body"])
+        assert bool(saved.get("reseam_metadata_attempted_at")) is (status != 200)
+
+
+def test_shared_changelog_checks_each_releases_digest_before_caching_notes(tmp_path):
+    inventory = configure(tmp_path)
+    mirror = "https://git.reseam.app/mirror/patches"
+    inventory["mirror"] = {"patches": mirror}
+    body = json.dumps(document(text="Native notes")).encode("utf-8-sig")
+    original = release(body="Original publisher notes")
+    original["assets"][1]["digest"] = "sha256:" + hashlib.sha256(body).hexdigest().upper()
+    mirrored = release(body="Mirror publisher notes")
+    mirrored["assets"][1]["digest"] = "b" * 64
+    mirrored["assets"].append({"name": "Release metadata", "browser_download_url": ASSET})
+    releases = {SOURCE: [original], mirror: [mirrored]}
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, content=body)
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases)
+        return reconcile_archive(tmp_path, inventory, releases)["releases"]
+
+    archived = asyncio.run(refresh())
+    assert calls == [ASSET]
+    good, mismatch = (archived[stable_id(source, "123")] for source in (SOURCE, mirror))
+    assert good["changelog"] == "Native notes"
+    assert good["reseam_metadata_checked"]
+    assert mismatch["changelog"] == "Mirror publisher notes"
+    assert not mismatch["reseam_metadata_checked"]
+    assert mismatch["reseam_metadata_attempted_at"]
+    pointers = save_history(tmp_path, inventory, releases)
+    descriptions = {
+        row["patches"]: json.loads((tmp_path / row["cache_path"]).read_bytes())["description"]
+        for row in pointers.values()
+    }
+    assert descriptions == {SOURCE: "Native notes", mirror: "Mirror publisher notes"}
+
+    asyncio.run(refresh())
+    assert calls == [ASSET]
+    mirrored["assets"][1]["digest"] = original["assets"][1]["digest"]
+    repaired = asyncio.run(refresh())[stable_id(mirror, "123")]
+    assert calls == [ASSET, ASSET]
+    assert repaired["changelog"] == "Native notes"
+    assert repaired["reseam_metadata_checked"]
+
+
+def test_previously_cached_notes_with_a_checksum_are_checked_again(tmp_path):
+    inventory = configure(tmp_path)
+    item = release(body="Publisher notes")
+    digest = "sha256:" + "a" * 64
+    item["assets"][1]["digest"] = digest
+    releases = {SOURCE: [item]}
+    archive = reconcile_archive(tmp_path, inventory, releases)
+    saved, = archive["releases"].values()
+    # The earlier cache revision recorded the provider's metadata without checking the download.
+    old_key = json.dumps([ASSET, [[None, None, digest, None, None, None]]], separators=(",", ":"))
+    saved.update(
+        reseam_metadata_revision=hashlib.sha256(old_key.encode()).hexdigest(),
+        reseam_metadata_checked=True, reseam_metadata_url=ASSET,
+        reseam_metadata_description="Previously cached notes",
+    )
+    (tmp_path / "internal/cache/history/archive.json").write_text(json.dumps(archive))
+
+    async def refresh():
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=document()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases)
+
+    asyncio.run(refresh())
+    saved, = reconcile_archive(tmp_path, inventory, releases)["releases"].values()
+    assert saved["changelog"] == "Publisher notes"
+    assert not saved["reseam_metadata_checked"]
+    assert saved["reseam_metadata_attempted_at"]
+
+
+def test_one_attachment_can_supply_distinct_changelogs_with_one_download(tmp_path, monkeypatch):
+    inventory = configure(tmp_path)
+    current = release(body="Publisher notes")
+    older = {**current, "id": 122, "tag_name": "v0.33.0"}
+    missing = {**current, "id": 121, "tag_name": "v0.32.0"}
+    releases = {SOURCE: [current, older, missing]}
+    payload = document(text="Current notes")
+    payload["releases"][0]["description"] = "Older notes"
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json=payload)
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, releases)
+        return reconcile_archive(tmp_path, inventory, releases)
+
+    monkeypatch.setattr(reseam, "MAX_RESEAM_DOWNLOADS_PER_RUN", 1)
+    archive = asyncio.run(refresh())
+    assert calls == [ASSET]
+    by_tag = {row["tag"]: row for row in archive["releases"].values()}
+    assert by_tag["v0.34.0"]["changelog"] == "Current notes"
+    assert by_tag["v0.33.0"]["changelog"] == "Older notes"
+    assert by_tag["v0.32.0"]["changelog"] == "Publisher notes"
+    assert by_tag["v0.32.0"]["reseam_metadata_attempted_at"]
+
+
+@pytest.mark.parametrize("first_status", [200, 503])
+@pytest.mark.parametrize("second_status", [200, 503])
+def test_new_tag_refreshes_shared_notes_without_resetting_other_tags_on_failure(
+    tmp_path, first_status, second_status
+):
+    inventory = configure(tmp_path)
+    original = release(body="Publisher notes")
+    shared = {SOURCE: [original]}
+    calls = []
+
+    async def refresh(status, text):
+        def handler(request):
+            calls.append(str(request.url))
+            return httpx.Response(status, json=document(text=text))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, shared)
+        records = reconcile_archive(tmp_path, inventory, shared)["releases"]
+        return records[stable_id(SOURCE, "123")]
+
+    before = asyncio.run(refresh(first_status, "Original notes"))
+    shared[SOURCE].append({**original, "tag_name": "v0.33.0", "id": 122})
+    after = asyncio.run(refresh(second_status, "Corrected notes"))
+    assert calls == [ASSET, ASSET]
+    if second_status == 200:
+        assert after["changelog"] == "Corrected notes"
+        assert after["reseam_metadata_checked"]
+    else:
+        assert after["changelog"] == before["changelog"]
+        attempted_at = "reseam_metadata_attempted_at"
+        assert after.get(attempted_at) == before.get(attempted_at)
 
 
 def test_selected_stable_release_is_fetched_before_newer_unselected_history(tmp_path):
@@ -244,6 +548,8 @@ def test_selected_stable_release_is_fetched_before_newer_unselected_history(tmp_
         item["id"] = index
         item["published_at"] = f"2026-10-{index + 1:02d}T00:00:00Z"
         releases.append(item)
+    # The penultimate release was published after midnight UTC on October 30.
+    releases[-2]["published_at"] = "2026-10-29T23:45:00-04:00"
     records = {SOURCE: releases}
 
     async def enrich():
@@ -254,8 +560,43 @@ def test_selected_stable_release_is_fetched_before_newer_unselected_history(tmp_
 
     asyncio.run(enrich())
     assert len(calls) == reseam.MAX_RESEAM_DOWNLOADS_PER_RUN
-    assert calls[0] == "v0.1.0"
+    assert calls[:3] == ["v0.1.0", "v0.28.0", "v0.29.0"]
     assert releases[1]["_reseam_notes"]["description"] == "Notes v0.1.0"
+
+
+@pytest.mark.parametrize("failure", ["invalid_url", "decoder_depth"])
+def test_unreadable_attachment_does_not_interrupt_other_releases(tmp_path, monkeypatch, failure):
+    inventory = configure(tmp_path)
+    other = release("v1", asset=ASSET.replace("v0.34.0", "v1"))
+    other["id"] = 456
+    url = ASSET + "?label=one\ntwo" if failure == "invalid_url" else ASSET
+    bad = release(body="Publisher notes", asset=url)
+    decode = json.loads
+
+    def load_json(data, *args, **kwargs):
+        if data == "nested attachment":
+            raise RecursionError("JSON nesting exceeds the decoder limit")
+        return decode(data, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", load_json)
+    records = {SOURCE: [bad, other]}
+
+    def handler(request):
+        if str(request.url) == ASSET:
+            return httpx.Response(200, text="nested attachment")
+        assert str(request.url) == other["assets"][1]["browser_download_url"]
+        return httpx.Response(200, json=document("1", "Other release notes"))
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await reseam.enrich_reseam_releases(client, tmp_path, records)
+
+    asyncio.run(refresh())
+    archived = reconcile_archive(tmp_path, inventory, records)["releases"]
+    failed = archived[stable_id(SOURCE, "123")]
+    assert failed["changelog"] == "Publisher notes"
+    assert failed["reseam_metadata_attempted_at"]
+    assert archived[stable_id(SOURCE, "456")]["changelog"] == "Other release notes"
 
 
 def test_bad_redirect_and_oversized_payload_do_not_publish_untrusted_notes(tmp_path):
@@ -341,7 +682,8 @@ def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkey
             row["assets"][0]["browser_download_url"] = (
                 row["assets"][0]["browser_download_url"].replace(SOURCE, third_party)
             )
-            return httpx.Response(200, json=[row])
+            draft = dict(row, id=124, draft=True, body="Unpublished draft notes")
+            return httpx.Response(200, json=[draft, row])
         raise AssertionError(f"Unexpected request: {request.url}")
 
     monkeypatch.setattr(
@@ -355,6 +697,9 @@ def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkey
         .read_text()
     )
     assert raw["description"] == "- feat: release-specific notes"
+    metadata = json.loads((cache / "bundle-run-metadata.json").read_text())["bundles"]
+    for alias in ("reseam-stable", "reseam-latest"):
+        assert metadata[alias]["patches"]["notes"] == raw["description"]
     archived = json.loads((cache / "history/archive.json").read_text())
     assert archived["releases"][stable_id(third_party, "123")]["changelog"] == raw["description"]
     assert calls.count(third_party_asset) == 1
@@ -377,6 +722,9 @@ def test_github_release_cdn_redirect_preserves_notes_without_forwarding_credenti
         calls.append(request)
         if str(request.url) == asset:
             assert request.headers.get("Authorization") == "Bearer private-token"
+            return httpx.Response(302, headers={"Location": "https://GITHUB.COM:443/canonical"})
+        if request.url.path == "/canonical":
+            assert request.headers.get("Authorization") == "Bearer private-token"
             return httpx.Response(302, headers={"Location": cdn})
         assert str(request.url) == cdn
         assert "Authorization" not in request.headers
@@ -389,7 +737,7 @@ def test_github_release_cdn_redirect_preserves_notes_without_forwarding_credenti
             )
 
     assert asyncio.run(check()) == "CDN release notes"
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_historical_inputs_keep_native_notes_on_cached_refresh(tmp_path):

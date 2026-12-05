@@ -17,16 +17,38 @@ try:
     from scripts.apkmirror_metadata import ChallengePage, UnrecognizedSearchPage
     from scripts.apkmirror_metadata import lookup as lookup_apkmirror
     from scripts.app_catalog import safe_icon
+    from scripts.extraction_policy import is_internal_patch, valid_patch_list
     from scripts.generate_database import ROOT, encoded, packages_for, read_json
-    from scripts.git_hosts import normalize_source
-    from scripts.source_policy import disabled_sources, source_channels
+    from scripts.release_assets import (
+        BUNDLE_TYPES,
+        artifact_identity,
+        cached_bundle_family,
+        cached_bundle_issue,
+    )
+    from scripts.source_policy import (
+        channel_input_path,
+        disabled_sources,
+        extraction_inputs,
+        source_channels,
+    )
 except ModuleNotFoundError:
     from apkmirror_metadata import ChallengePage, UnrecognizedSearchPage
     from apkmirror_metadata import lookup as lookup_apkmirror
     from app_catalog import safe_icon
+    from extraction_policy import is_internal_patch, valid_patch_list
     from generate_database import ROOT, encoded, packages_for, read_json
-    from git_hosts import normalize_source
-    from source_policy import disabled_sources, source_channels
+    from release_assets import (
+        BUNDLE_TYPES,
+        artifact_identity,
+        cached_bundle_family,
+        cached_bundle_issue,
+    )
+    from source_policy import (
+        channel_input_path,
+        disabled_sources,
+        extraction_inputs,
+        source_channels,
+    )
 
 INDEXES = (
     "https://f-droid.org/repo/index-v2.json",
@@ -202,57 +224,65 @@ def fresh_packages(root):
     inventory = read_json(root / "config/sources.json", {})
     channels = source_channels(inventory, root)
     disabled = disabled_sources(inventory, root)
-    configured = {normalize_source(row["patches"], root).lower() for row in channels.values()}
-    history = read_json(root / "internal/cache/history/sources.json", {})
-    inputs = []
-    cache = (root / "internal/cache").resolve()
-    for alias, row in {**channels, **history}.items():
-        url = normalize_source(row["patches"], root).lower()
-        if url not in configured or url in disabled:
-            continue
-        base = row.get("alias") or re.sub(r"-(latest|stable|dev)$", "", alias)
-        relative = row.get("cache_path") or (
-            f"internal/cache/bundles/{base}-patch-bundles/{alias}-patches-bundle.json"
-        )
-        path = root / relative
-        if not path.resolve().is_relative_to(cache):
+    cache_dir = root / "internal/cache"
+    resolved_cache = cache_dir.resolve()
+    inputs, by_name, excluded = {}, {}, set()
+    for alias, _, url, relative in extraction_inputs(root, channels):
+        path = cache_dir / relative
+        if not path.resolve().is_relative_to(resolved_cache):
             raise ValueError("Unsafe application extraction input")
-        inputs.append((alias, path))
-    wanted, seen = {}, set()
+        folder = path.parent.relative_to(cache_dir).as_posix()
+        by_name.setdefault(path.parent.name, set()).add(folder)
+        if url is not None and url not in disabled:
+            inputs.setdefault(folder, []).append((alias, path))
+        else:
+            excluded.add(folder)
+
+    counts = {}
+    scan = set(inputs)
     fresh = read_json(root / "internal/fresh-app-packages.json")
     if isinstance(fresh, dict) and isinstance(fresh.get("folders"), dict):
-        allowed = {path.parent.name for _, path in inputs}
-        for folder, counts in fresh["folders"].items():
-            if folder not in allowed or not isinstance(counts, dict):
+        scan.clear()
+        handoff = fresh["folders"]
+        for key, packages in handoff.items():
+            folders = by_name.get(key, {key})
+            eligible = folders.intersection(inputs)
+            if key in by_name:
+                eligible = eligible.difference(handoff)  # Prefer qualified entries when present.
+            if not eligible or not isinstance(packages, dict):
                 continue
-            for name, count in counts.items():
-                if PACKAGE.fullmatch(name) and isinstance(count, int) and count > 0:
-                    wanted.setdefault(name, {"package_name": name, "bundle_count": 0})[
-                        "bundle_count"
-                    ] += count
-        return wanted
-    # Standalone enrichment still supports extraction outputs from older parser builds.
-    for alias, path in inputs:
-        patches = read_json(path.with_name(alias + "-patches-list.json"), {})
-        raw = read_json(path, {})
-        if not isinstance(patches, dict) or not isinstance(raw, dict):
-            continue
-        metadata = raw.get("patches") if isinstance(raw.get("patches"), dict) else raw
-        version = metadata.get("version")
-        identity = (str(path.parent), version, metadata.get("download_url") or metadata.get("url"))
-        if identity in seen or not version or patches.get("version") != version:
-            continue
-        seen.add(identity)
-        names = {
-            package["name"]
-            for patch in patches.get("patches", [])
-            if isinstance(patch, dict)
-            for package in packages_for(patch)
-            if PACKAGE.fullmatch(package["name"])
-        }
-        for name in names:
-            wanted.setdefault(name, {"package_name": name, "bundle_count": 0})["bundle_count"] += 1
-    return wanted
+            if len(folders) > 1 or eligible.intersection(excluded):
+                # An aggregate shared with another folder or source cannot be split by alias.
+                scan.update(eligible)
+                continue
+            for name, count in packages.items():
+                if PACKAGE.fullmatch(name) and type(count) is int and count > 0:
+                    counts[name] = counts.get(name, 0) + count
+
+    for folder in sorted(scan):
+        seen = set()
+        for alias, path in inputs[folder]:
+            if folder.startswith("bundles/"):
+                path = channel_input_path(path.parent, alias)
+            raw = read_json(path)
+            if not isinstance(raw, dict) or cached_bundle_issue(raw):
+                continue
+            version, download = artifact_identity(raw)
+            if cached_bundle_family(raw, download) not in BUNDLE_TYPES.values():
+                continue
+            patches = read_json(path.with_name(alias + "-patches-list.json"))
+            if not valid_patch_list(patches) or patches.get("version") != version:
+                continue
+            for patch in patches["patches"]:
+                if is_internal_patch(patch):
+                    continue
+                for package in packages_for(patch):
+                    name = package["name"]
+                    identity = (version, download, name)
+                    if PACKAGE.fullmatch(name) and identity not in seen:
+                        seen.add(identity)
+                        counts[name] = counts.get(name, 0) + 1
+    return {name: {"package_name": name, "bundle_count": count} for name, count in counts.items()}
 
 
 def expired(stamp, now, ttl):

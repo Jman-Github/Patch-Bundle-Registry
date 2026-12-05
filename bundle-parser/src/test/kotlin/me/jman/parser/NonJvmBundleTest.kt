@@ -46,9 +46,9 @@ class NonJvmBundleTest {
               {"name":"patches-list.json","browser_download_url":"https://test/list.json"}
             ]}
         """).jsonObject
-        assertEquals("https://test/list.json", findPatchMetadataAsset(release))
+        assertEquals(listOf("https://test/list.json"), patchMetadataAssetUrls(release))
         val onlyBundle = buildJsonObject { put("assets", JsonArray(release.getValue("assets").jsonArray.take(1))) }
-        assertNull(findPatchMetadataAsset(onlyBundle))
+        assertTrue(patchMetadataAssetUrls(onlyBundle).isEmpty())
     }
 
     @Test fun cachedProductionArchivesRecoverDexButRejectMissingImplementations() {

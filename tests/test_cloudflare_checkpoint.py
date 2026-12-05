@@ -1,13 +1,17 @@
 import gzip
+import hashlib
 import io
 import json
 import tarfile
+from pathlib import Path
 
 import pytest
 from test_cloudflare_catalog import MemoryCloud
 
 from scripts import cloudflare_catalog as cloud
 from scripts import cloudflare_checkpoint as checkpoint
+from scripts import history_files
+from scripts.release_history import save_history
 
 
 def setup(root, monkeypatch):
@@ -64,6 +68,301 @@ def test_interrupted_upload_does_not_replace_complete_checkpoint(tmp_path, monke
     assert json.loads((folder / "one.json").read_bytes()) == {"one": 1}
 
 
+@pytest.mark.parametrize("capture_interrupted", [False, True])
+def test_checkpoint_restore_uses_the_history_update_it_captured(
+    tmp_path, monkeypatch, capture_interrupted
+):
+    memory, folder = setup(tmp_path, monkeypatch)
+    source = "https://github.com/owner/demo"
+    inventory = {"demo": {"patches": source}}
+    config = tmp_path / "config/sources.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps(inventory), encoding="utf-8")
+
+    def release(version):
+        return {
+            "tag_name": version,
+            "assets": [{"browser_download_url": f"{source}/{version}.rvp"}],
+        }
+
+    save_history(tmp_path, inventory, {source: [release("v1")]})
+    memory.checkpoint()
+    atomic_write = history_files.atomic_write
+
+    def interrupt(path, data):
+        atomic_write(path, data)
+        if path.name == "releases.json":
+            raise InterruptedError
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(history_files, "atomic_write", interrupt)
+        with pytest.raises(InterruptedError):
+            save_history(tmp_path, inventory, {source: [release("v2")]})
+
+    journal = folder / "history" / history_files.HISTORY_INDEX_UPDATE
+    if capture_interrupted:
+        memory.checkpoint()
+        journal.unlink()
+    memory.restore_checkpoint()
+
+    version = "v2" if capture_interrupted else "v1"
+    assert not journal.exists()
+    assert history_files.read_index(folder / "history/releases.json") == {source: {version: False}}
+    registry = history_files.read_index(folder / "history/sources.json")
+    raw, = (tmp_path / row["cache_path"] for row in registry.values())
+    assert json.loads(raw.read_bytes())["version"] == version
+
+
+@pytest.mark.parametrize(("name", "invalid"), [
+    ("releases.json", '{"repo":{"v1":0}}'),
+    ("sources.json", '{"repo":{"patches":"url"}}'),
+    ("releases.json", '{"repo":{},"repo":{}}'),
+    ("pending-indexes.json", '{"sources.json":{}}'),
+    ("pending-indexes.json", '{"sources.json":{},"releases.json":{"repo":{"v1":null}}}'),
+])
+def test_invalid_history_cannot_replace_checkpoint(tmp_path, monkeypatch, name, invalid):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    history.mkdir()
+    (history / "releases.json").write_text('{"repo":{"v1":false}}')
+    memory.checkpoint()
+    original = memory.objects.copy()
+    (history / name).write_text(invalid)
+    with pytest.raises(ValueError):
+        memory.checkpoint()
+    assert memory.objects == original
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-32-le"])
+@pytest.mark.parametrize("pending", [False, True], ids=["index", "journal"])
+def test_checkpoint_round_trips_history_encodings(tmp_path, monkeypatch, encoding, pending):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    history.mkdir()
+    releases = {"repo": {"v1": False}}
+    name = history_files.HISTORY_INDEX_UPDATE if pending else "releases.json"
+    value = {"sources.json": {}, "releases.json": releases} if pending else releases
+    path = history / name
+    original = json.dumps(value, indent=4).encode(encoding)
+    path.write_bytes(original)
+
+    memory.checkpoint()
+    assert path.read_bytes() == original
+    manifest = json.loads(memory.objects[checkpoint.MANIFEST_KEY])
+    payloads = checkpoint.payloads(memory, tmp_path, manifest)
+    captured = payloads[path.relative_to(tmp_path).as_posix()]
+    assert json.loads(captured.decode("utf-8")) == value
+    if encoding == "utf-8":
+        assert captured == original
+    path.unlink()
+    memory.restore_checkpoint()
+    assert history_files.read_index(history / "releases.json") == releases
+
+
+def test_checkpoint_can_capture_pending_history_with_a_damaged_old_index(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    history.mkdir()
+    observations = {"repo": {"v1": False}}
+    journal = history / history_files.HISTORY_INDEX_UPDATE
+    journal.write_text(json.dumps({"sources.json": {}, "releases.json": observations}))
+    (history / "releases.json").write_bytes(b"{")
+
+    memory.checkpoint()
+    journal.unlink()
+    memory.restore_checkpoint()
+
+    assert history_files.read_index(history / "releases.json") == observations
+    assert history_files.read_index(history / "sources.json") == {}
+
+
+def test_checkpoint_preserves_remote_index_when_only_local_backup_survives(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    index = folder / "history/releases.json"
+    observations = {"repo": {"v1": False}}
+    history_files.write_index(index, observations)
+    memory.checkpoint()
+    original = memory.objects.copy()
+    index.unlink()
+    with pytest.raises(ValueError, match="releases.json"):
+        memory.checkpoint()
+    assert memory.objects == original
+    assert history_files.read_index(index) == observations
+    memory.checkpoint()
+    assert memory.objects == original
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["committed", "pending"])
+def test_checkpoint_preserves_last_remote_history_after_local_index_loss(
+    tmp_path, monkeypatch, pending
+):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    history.mkdir()
+    observations = {"repo": {"v1": False}}
+    if pending:
+        journal = history / history_files.HISTORY_INDEX_UPDATE
+        journal.write_text(json.dumps({"releases.json": observations, "sources.json": {}}))
+        memory.checkpoint()
+        journal.unlink()
+    else:
+        index = history / "releases.json"
+        history_files.write_index(index, observations)
+        memory.checkpoint()
+        index.unlink()
+        index.with_suffix(".json.gz").unlink()
+    original = memory.objects.copy()
+    with pytest.raises(ValueError, match="Missing checkpoint history index"):
+        memory.checkpoint()
+    assert memory.objects == original
+    memory.restore_checkpoint()
+    assert history_files.read_index(history / "releases.json") == observations
+    # A successful discovery can still replace the old inventory with an empty one.
+    history_files.write_history_indexes(history, {}, {})
+    memory.checkpoint()
+    memory.restore_checkpoint()
+    assert history_files.read_index(history / "releases.json") == {}
+
+
+@pytest.mark.parametrize("remote_pending", [False, True])
+def test_interrupted_checkpoint_restore_recovers_both_indexes(
+    tmp_path, monkeypatch, remote_pending
+):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    source = "https://github.com/owner/demo"
+    registry = {"demo": {
+        "patches": source,
+        "cache_path": "internal/cache/history/demo-patch-bundles/demo-patches-bundle.json",
+    }}
+    observations = {source: {"v2": True}}
+    journal = history / history_files.HISTORY_INDEX_UPDATE
+    history_files.write_history_indexes(history, registry, observations)
+    if remote_pending:
+        journal.write_text(json.dumps({"sources.json": registry, "releases.json": observations}))
+    memory.checkpoint()
+    journal.unlink(missing_ok=True)
+    history_files.write_history_indexes(history, {}, {source: {"v1": False}})
+
+    write = history_files.atomic_write
+
+    def interrupt(path, data):
+        write(path, data)
+        if path.name in history_files.HISTORY_INDEX_NAMES:
+            raise InterruptedError
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(history_files, "atomic_write", interrupt)
+        with pytest.raises(InterruptedError):
+            memory.restore_checkpoint()
+
+    assert history_files.read_index(history / "releases.json") == observations
+    assert history_files.read_index(history / "sources.json") == registry
+    assert not journal.exists()
+
+
+def test_partial_checkpoint_preserves_the_other_pending_history_index(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    registry = history / "sources.json"
+    observations = history / "releases.json"
+    history_files.write_index(registry, {})
+    memory.checkpoint()
+
+    pending = {
+        "sources.json": {"demo": {
+            "patches": "https://github.com/owner/demo",
+            "cache_path": "internal/cache/history/demo-patch-bundles/demo-patches-bundle.json",
+        }},
+        "releases.json": {"repo": {"v2": True}},
+    }
+    (history / history_files.HISTORY_INDEX_UPDATE).write_text(json.dumps(pending))
+    memory.restore_checkpoint()
+
+    assert history_files.read_index(observations) == pending["releases.json"]
+    assert history_files.read_index(registry) == {}
+    registry.unlink()
+    assert history_files.read_index(registry) == {}
+    assert registry.is_file()
+
+
+@pytest.mark.parametrize("damaged_local", [False, True])
+def test_checkpoint_can_restore_first_index_write_from_pending_update(
+    tmp_path, monkeypatch, damaged_local
+):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    observations = {"repo": {"v1": False}}
+    atomic_write = history_files.atomic_write
+
+    def interrupt(path, data):
+        atomic_write(path, data)
+        if path.name == "releases.json.gz":
+            raise InterruptedError
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(history_files, "atomic_write", interrupt)
+        with pytest.raises(InterruptedError):
+            history_files.write_history_indexes(history, {}, observations)
+    memory.checkpoint()
+    (history / "releases.json.gz").unlink()
+    (history / history_files.HISTORY_INDEX_UPDATE).unlink()
+    if damaged_local:
+        # A journal-only checkpoint also needs to recover an existing damaged workspace.
+        (history / "releases.json").write_bytes(b"{")
+        (history / "sources.json.gz").write_bytes(b"truncated")
+    memory.restore_checkpoint()
+    assert history_files.read_index(history / "releases.json") == observations
+    assert history_files.read_index(history / "sources.json") == {}
+    for name in history_files.HISTORY_INDEX_NAMES:
+        index = history / name
+        assert gzip.decompress(index.with_suffix(".json.gz").read_bytes()) == index.read_bytes()
+    assert not (history / history_files.HISTORY_INDEX_UPDATE).exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_restore_validates_history_before_writing_files(tmp_path, monkeypatch, legacy):
+    memory, folder = setup(tmp_path, monkeypatch)
+    entries = {
+        "internal/cache/one.json": b'{"changed":true}',
+        "internal/cache/history/releases.json": b'{"repo":{"v1":"false"}}',
+    }
+    if legacy:
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            for name, body in entries.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                archive.addfile(entry, io.BytesIO(body))
+        memory.objects[checkpoint.LEGACY_KEY] = output.getvalue()
+    else:
+        install_block_checkpoint(memory, entries, 3)
+    with pytest.raises(ValueError):
+        memory.restore_checkpoint()
+    assert (folder / "one.json").read_text() == '{"one":1}'
+    assert not (folder / "history/releases.json").exists()
+
+
+def test_checkpoint_rejects_history_index_updates_during_capture(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    memory.checkpoint()
+    original = memory.objects.copy()
+    read_bytes = Path.read_bytes
+    releases = folder / "history/releases.json"
+
+    def read_and_update(path):
+        data = read_bytes(path)
+        if path == folder / "one.json":
+            releases.parent.mkdir()
+            releases.write_text("{}", encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", read_and_update)
+    with pytest.raises(RuntimeError, match="History indexes changed"):
+        memory.checkpoint()
+    assert memory.objects == original
+
+
 def test_corrupt_incremental_object_leaves_local_state_unchanged(tmp_path, monkeypatch):
     memory, folder = setup(tmp_path, monkeypatch)
     memory.checkpoint()
@@ -100,6 +399,43 @@ def test_legacy_checkpoint_still_restores_when_new_manifest_is_absent(tmp_path, 
     memory.objects[checkpoint.LEGACY_KEY] = output.getvalue()
     memory.restore_checkpoint()
     assert json.loads((folder / "legacy.json").read_bytes()) == {"legacy": True}
+
+
+@pytest.mark.parametrize("remote_name", ["releases.json", history_files.HISTORY_INDEX_UPDATE])
+def test_legacy_migration_preserves_the_only_copy_of_history(tmp_path, monkeypatch, remote_name):
+    memory, folder = setup(tmp_path, monkeypatch)
+    observations = {"repo": {"v1": False}}
+    value = observations if remote_name == "releases.json" else {
+        "sources.json": {}, "releases.json": observations,
+    }
+    body = json.dumps(value).encode()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        member = tarfile.TarInfo(f"internal/cache/history/{remote_name}")
+        member.size = len(body)
+        archive.addfile(member, io.BytesIO(body))
+    memory.objects[checkpoint.LEGACY_KEY] = output.getvalue()
+    previous = memory.objects.copy()
+    with pytest.raises(ValueError, match="Missing checkpoint history index"):
+        memory.checkpoint()
+    assert memory.objects == previous
+    memory.restore_checkpoint()
+    memory.checkpoint()
+    assert checkpoint.LEGACY_KEY not in memory.objects
+    assert history_files.read_index(folder / "history/releases.json") == observations
+
+
+def test_partial_restore_checks_local_journal_before_replacing_bundle_files(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    history = folder / "history"
+    history_files.write_index(history / "releases.json", {})
+    memory.checkpoint()
+    (folder / "one.json").write_text('{"local":true}')
+    (history / history_files.HISTORY_INDEX_UPDATE).write_bytes(b"{")
+
+    with pytest.raises(ValueError):
+        memory.restore_checkpoint()
+    assert json.loads((folder / "one.json").read_bytes()) == {"local": True}
 
 
 def test_failed_manifest_commit_preserves_previous_checkpoint(tmp_path, monkeypatch):
@@ -156,16 +492,11 @@ def test_checkpoint_cleanup_evicts_removed_blocks_from_the_local_cache(tmp_path,
     assert checkpoint.payloads(memory, tmp_path, checkpoint.document(memory, tmp_path))
 
 
-def test_v2_checkpoint_restores_and_migrates_without_losing_progress(tmp_path, monkeypatch):
-    import hashlib
-
-    memory, folder = setup(tmp_path, monkeypatch)
+def install_block_checkpoint(memory, entries, version):
     files, groups = {}, {}
-    for path in folder.glob("*.json"):
-        name = path.relative_to(tmp_path).as_posix()
-        body = path.read_bytes()
+    for name, body in entries.items():
         files[name] = hashlib.sha256(body).hexdigest()
-        groups.setdefault(checkpoint.bucket(name, 2), {})[name] = body.decode()
+        groups.setdefault(checkpoint.bucket(name, version), {})[name] = body.decode()
     blocks = {}
     for group, entries in groups.items():
         body = checkpoint.encode(entries)
@@ -173,8 +504,40 @@ def test_v2_checkpoint_restores_and_migrates_without_losing_progress(tmp_path, m
         blocks[group] = digest
         memory.objects[checkpoint.PREFIX + digest + ".json.gz"] = gzip.compress(body)
     memory.objects[checkpoint.MANIFEST_KEY] = checkpoint.encode(
-        {"format_version": 2, "files": files, "blocks": blocks}
+        {"format_version": version, "files": files, "blocks": blocks}
     )
+
+
+@pytest.mark.parametrize("checkpoint_format", ["tar", 2, 3])
+def test_restore_normalizes_existing_history_checkpoints(tmp_path, monkeypatch, checkpoint_format):
+    memory, folder = setup(tmp_path, monkeypatch)
+    name = "internal/cache/history/releases.json"
+    releases = {"repo": {"v1": True}}
+    if checkpoint_format == "tar":
+        body = json.dumps(releases).encode("utf-16")
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(body)
+            archive.addfile(entry, io.BytesIO(body))
+        memory.objects[checkpoint.LEGACY_KEY] = output.getvalue()
+    else:
+        # Earlier text blocks could contain BOM-less UTF-16 data, including its NUL bytes.
+        body = json.dumps(releases).encode("utf-16-le")
+        install_block_checkpoint(memory, {name: body}, checkpoint_format)
+
+    memory.restore_checkpoint()
+    index = folder / "history/releases.json"
+    assert json.loads(index.read_text(encoding="utf-8")) == releases
+    assert gzip.decompress(index.with_suffix(".json.gz").read_bytes()) == index.read_bytes()
+
+
+def test_v2_checkpoint_restores_and_migrates_without_losing_progress(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    entries = {
+        path.relative_to(tmp_path).as_posix(): path.read_bytes() for path in folder.glob("*.json")
+    }
+    install_block_checkpoint(memory, entries, 2)
     (folder / "one.json").write_text("{}")
     memory.restore_checkpoint()
     assert json.loads((folder / "one.json").read_bytes()) == {"one": 1}

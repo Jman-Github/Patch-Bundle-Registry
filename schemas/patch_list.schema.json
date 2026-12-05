@@ -6,9 +6,15 @@
     "version",
     "patches"
   ],
+  "if": {
+    "properties": { "version": { "type": "null" } }
+  },
+  "then": {
+    "properties": { "patches": { "minItems": 1 } }
+  },
   "properties": {
     "version": {
-      "type": "string",
+      "type": ["string", "null"],
       "minLength": 1
     },
     "patches": {

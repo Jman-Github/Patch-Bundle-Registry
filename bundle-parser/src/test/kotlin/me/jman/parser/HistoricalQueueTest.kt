@@ -3,6 +3,7 @@ package me.jman.parser
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlin.test.Test
 import kotlin.io.path.createTempDirectory
 import java.io.File
@@ -30,8 +31,44 @@ class HistoricalQueueTest {
         val malformed = entry("malformed", null, null)
         File(malformed, "malformed-stable-patches-bundle.json").writeText("""{"patches":[],"bundle_type":{},"provider_digest":{}}""")
         val next = entry("next", null, null)
-        assertEquals(listOf(malformed, next), historicalCandidates(directory, 2, "runtime"))
+        val input = File(malformed, "malformed-stable-patches-bundle.json")
+        val repaired = """{"version":"v1","download_url":"https://example.test/bundle.rvp"}"""
+        assertEquals(listOf(next), historicalCandidates(directory, 1, "runtime"))
+        for (badUrl in listOf("bad path.rvp", "relative.rvp", "https:///missing-host.rvp")) {
+            input.writeText(repaired.replace("https://example.test/bundle.rvp", badUrl))
+            assertEquals(listOf(next), historicalCandidates(directory, 1, "runtime"), badUrl)
+        }
+        input.writeText(repaired)
+        assertEquals(listOf(malformed), historicalCandidates(directory, 1, "runtime"))
         directory.deleteRecursively()
+    }
+
+    @Test fun `invalid variant cannot promote another retry in its folder`() {
+        try {
+            val later = entry("later", "2026-02-01", "runtime")
+            File(later, "bad-stable-patches-bundle.json").writeText("{}")
+            val earlier = entry("earlier", "2026-01-01", "runtime")
+            assertEquals(listOf(earlier), historicalCandidates(directory, 1, "runtime"))
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `verified inputs use the same version and family as extraction`() {
+        try {
+            for ((name, url, family) in listOf(
+                Triple("fragment", "https://example.test/bundle.mpp#release", "Morphe:V1"),
+                Triple("legacy", "https://example.test/bundle.jar", "ReVanced:v21")
+            )) {
+                val folder = entry(name, null, null, verified = true)
+                val metadata = if (name == "legacy")
+                    """{"version":"upstream-tag","patches":{"version":"v1","url":"$url"}}"""
+                else """{"version":"v1","download_url":"$url"}"""
+                File(folder, "$name-stable-patches-bundle.json").writeText(metadata)
+                val proof = File(folder, "$name-stable-extraction.json")
+                val record = Json.decodeFromString<ExtractionRecord>(proof.readText())
+                proof.writeText(Json.encodeToString(record.copy(download_url = url, bundle_type = family)))
+            }
+            assertEquals(emptyList(), historicalCandidates(directory, 2, "runtime"))
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun `disabled history does not consume the extraction batch`() {
@@ -39,6 +76,126 @@ class HistoricalQueueTest {
         val enabled = entry("enabled", null, null)
         assertEquals(listOf(enabled), historicalCandidates(directory, 1, "runtime", setOf(disabled.name)))
         directory.deleteRecursively()
+    }
+
+    @Test fun `current extraction skips only the excluded input in a shared folder`() {
+        val folder = File(directory, "bundles/demo-patch-bundles").apply { mkdirs() }
+        try {
+            for (channel in listOf("latest", "stable")) {
+                File(folder, "demo-$channel-patches-bundle.json").writeText(
+                    """{"version":"v1","download_url":"https://example.test/$channel.rvp"}""")
+            }
+            File(folder, "demo-stable-patches-bundle.json").copyTo(File(folder, "demo-stable.json"))
+            val proof = File(folder, "demo-stable-extraction.json").apply { writeText("original") }
+            val attempts = mutableListOf<String>()
+            processBundle(folder, disabledInputs = setOf("bundles/${folder.name}/demo-stable-patches-bundle.json"),
+                extract = { uri, _ ->
+                    attempts.add(uri.path)
+                    RuntimeResult(null, "download_failure")
+                }, fallback = { _, _ -> null })
+            assertEquals(listOf("/latest.rvp"), attempts)
+            assertEquals("original", proof.readText())
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `canonical channel input owns its output when a legacy copy remains`() {
+        val folder = File(directory, "bundles/demo-patch-bundles").apply { mkdirs() }
+        try {
+            for ((name, version) in listOf("demo-stable-patches-bundle" to "current",
+                    "demo-stable" to "old", "demo-dev" to "dev")) {
+                File(folder, "$name.json").writeText(
+                    """{"version":"$version","download_url":"https://example.test/$version.rvp"}""")
+            }
+            val attempts = mutableListOf<String>()
+            val patches = Json.parseToJsonElement("""[{"name":"Patch"}]""").jsonArray
+            processBundle(folder, extract = { uri, _ ->
+                attempts.add(uri.path)
+                RuntimeResult(patches, "verified", "a".repeat(64), "test:runtime:1")
+            }, fallback = { _, _ -> null })
+            assertEquals(listOf("/current.rvp", "/dev.rvp"), attempts.sorted())
+            val output = File(folder, "demo-stable-patches-list.json")
+            assertEquals("current", Json.decodeFromString<LocalPatchesFile>(output.readText()).version)
+            val record = File(folder, "demo-stable-extraction.json")
+            assertEquals("current", Json.decodeFromString<ExtractionRecord>(record.readText()).version)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `only the preferred legacy channel input is extracted`() {
+        val folder = File(directory, "bundles/demo-patch-bundles").apply { mkdirs() }
+        try {
+            val names = listOf("demo-stable", "demo-stable-patches", "demo-stable-bundle")
+            val inputs = names.map { name ->
+                File(folder, "$name.json").apply {
+                    writeText("""{"version":"$name","download_url":"https://example.test/$name.rvp"}""")
+                }
+            }
+            for ((index, input) in inputs.withIndex()) {
+                val attempts = mutableListOf<String>()
+                processBundle(folder, extract = { uri, _ ->
+                    attempts.add(uri.path)
+                    RuntimeResult(null, "download_failure")
+                }, fallback = { _, _ -> null })
+                assertEquals(listOf("/${names[index]}.rvp"), attempts)
+                input.delete()
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `retry order compares instants across offsets and fractional seconds`() {
+        try {
+            val first = entry("date", "2026-03-01", "runtime")
+            val second = entry("offset", "2026-03-02T01:00:00+02:00", "runtime")
+            val third = entry("whole-second", "2026-03-01T23:30:00Z", "runtime")
+            entry("fraction", "2026-03-01T23:30:00.001Z", "runtime")
+            assertEquals(listOf(first, second, third), historicalCandidates(directory, 3, "runtime"))
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `malformed proof fields cannot finish or pause historical work`() {
+        try {
+            val folder = entry("invalid", null, "runtime", verified = true)
+            val proof = File(folder, "invalid-stable-extraction.json")
+            val valid = Json.decodeFromString<ExtractionRecord>(proof.readText())
+            val verified = Json.encodeToString(valid.copy(completeness_version = 2))
+            val terminal = Json.encodeToString(valid.copy(status = "failed", terminal = true))
+            for (malformed in listOf(
+                verified.replace("\"completeness_version\":2", "\"completeness_version\":\"2\""),
+                terminal.replace("\"terminal\":true", "\"terminal\":\"true\""),
+                verified.dropLast(1) + ""","reseam_bundle":{"value":1e400}}"""
+            )) {
+                proof.writeText(malformed)
+                assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `history retries a checksummed list containing invalid UTF-8`() {
+        try {
+            val folder = entry("invalid", null, null, verified = true)
+            val list = File(folder, "invalid-stable-patches-list.json")
+            val data = list.readBytes()
+            data[data.indexOf('P'.code.toByte())] = 0xff.toByte()
+            list.writeBytes(data)
+            val proof = File(folder, "invalid-stable-extraction.json")
+            val record = Json.decodeFromString<ExtractionRecord>(proof.readText())
+            proof.writeText(Json.encodeToString(record.copy(patch_list_hash = sha256(data))))
+            assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `history retries verified options that the catalog cannot publish`() {
+        try {
+            val folder = entry("invalid", null, null, verified = true)
+            val list = File(folder, "invalid-stable-patches-list.json")
+            val proof = File(folder, "invalid-stable-extraction.json")
+            val record = Json.decodeFromString<ExtractionRecord>(proof.readText())
+            val original = list.readText()
+            for (option in listOf("1e400", """"\ud800"""")) {
+                list.writeText(original.replace(""""name":"Patch"""", """"options":[$option]"""))
+                proof.writeText(Json.encodeToString(record.copy(patch_list_hash = sha256(list))))
+                assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"), option)
+            }
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun `bounded history queue skips verified work and rotates failures`() {
@@ -50,6 +207,43 @@ class HistoricalQueueTest {
         assertEquals(listOf(changed, old), historicalCandidates(directory, 2, "runtime"))
         directory.deleteRecursively()
     }
+    @Test fun `forced retries retain deferred proof and inspect every variant in a folder`() {
+        try {
+            val shared = entry("shared", "2026-01-01", null, verified = true)
+            val deferred = entry("deferred", "2026-02-01", null, verified = true)
+            val input = File(shared, "shared-stable-patches-bundle.json")
+            input.copyTo(File(shared, "other-stable-patches-bundle.json"))
+            File(shared, "shared-stable-patches-list.json")
+                .copyTo(File(shared, "other-stable-patches-list.json"))
+            fun request(folder: File, stem: String, source: String = stem): File {
+                val proof = File(folder, "$stem-extraction.json")
+                val previous = Json.decodeFromString<ExtractionRecord>(File(folder, "$source-extraction.json").readText())
+                proof.writeText(Json.encodeToString(previous.copy(force_pending = true)))
+                return proof
+            }
+            val pending = request(shared, "other-stable", "shared-stable")
+            val later = request(deferred, "deferred-stable")
+            val before = later.readText()
+            val work = historicalWork(directory, 1, "runtime", setOf("bundles/${shared.name}"))
+            assertEquals(listOf(shared), work.historical.keys.toList())
+            assertEquals(1, work.deferred)
+            assertEquals(before, later.readText())
+            assertEquals(listOf(deferred), historicalCandidates(directory, 1, "runtime", setOf("history/${shared.name}")))
+            assertEquals(true, Json.decodeFromString<ExtractionRecord>(pending.readText()).force_pending)
+            val verified = File(shared, "shared-stable-extraction.json")
+            val originalProof = verified.readText()
+            var attempts = 0
+            val (selectedFolder, inputs) = work.historical.entries.single()
+            processBundle(selectedFolder, selectedInputs = inputs, extract = { _, _ ->
+                attempts++
+                RuntimeResult(null, "download_failure")
+            }, fallback = { _, _ -> null })
+            assertEquals(originalProof, verified.readText())
+            assertEquals(1, attempts)
+            assertEquals("download_failure", Json.decodeFromString<ExtractionRecord>(pending.readText()).status)
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun `changed provider digest requeues verified historical metadata`() {
         val folder = entry("changed", null, null, true)
         val input = File(folder, "changed-stable-patches-bundle.json")
@@ -72,6 +266,8 @@ class HistoricalQueueTest {
             val record = Json.decodeFromString<ExtractionRecord>(recordFile.readText())
             assertEquals(emptyList(), historicalCandidates(directory, 1, "runtime"))
             recordFile.writeText(Json.encodeToString(record.copy(runtime = null)))
+            assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+            recordFile.writeText(Json.encodeToString(record.copy(runtime = " ")))
             assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
             recordFile.writeText(Json.encodeToString(record.copy(bundle_type = "Morphe:V1")))
             assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
@@ -106,6 +302,9 @@ class HistoricalQueueTest {
             recordFile.writeText(Json.encodeToString(record))
             assertEquals(emptyList(), historicalCandidates(directory, 1, "runtime"))
             assertEquals(listOf(folder), historicalCandidates(directory, 1, "new-runtime"))
+            recordFile.writeText(Json.encodeToString(record.copy(file_hash = "incomplete")))
+            assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+            recordFile.writeText(Json.encodeToString(record))
             val raw = File(folder, "rejected-stable-patches-bundle.json")
             for (changed in listOf(
                 """"provider_digest":"sha256:${"b".repeat(64)}",""",
@@ -151,18 +350,34 @@ class HistoricalQueueTest {
         val older = entry("ordinary", null, null)
         val verified = entry("verified-latest", null, null, true)
         val disabled = entry("disabled-latest", null, null)
+        val firstInput = first.listFiles()!!.single { it.name.endsWith("-patches-bundle.json") }
+        firstInput.copyTo(File(first, "z-older-stable-patches-bundle.json"))
+        firstInput.copyTo(File(first, "obsolete-stable-patches-bundle.json"))
         val folders = listOf(first, second, older, verified, disabled)
         val registry = kotlinx.serialization.json.buildJsonObject {
             for (folder in folders) put(folder.name, kotlinx.serialization.json.buildJsonObject {
                 put("cache_path", kotlinx.serialization.json.JsonPrimitive(
-                    "internal/cache/history/${folder.name}/bundle.json"))
+                    "internal/cache/history/${folder.name}/${folder.name.removeSuffix("-patch-bundles")}-stable-patches-bundle.json"))
                 put("is_latest", kotlinx.serialization.json.JsonPrimitive(folder != older))
+            })
+            put("older-shared-variant", kotlinx.serialization.json.buildJsonObject {
+                put("cache_path", kotlinx.serialization.json.JsonPrimitive(
+                    "internal/cache/history/${first.name}/z-older-stable-patches-bundle.json"))
+                put("is_latest", kotlinx.serialization.json.JsonPrimitive(false))
             })
         }
         File(directory, "sources.json").writeText(registry.toString())
         val work = historicalWork(directory, 1, "runtime", setOf(disabled.name))
-        assertEquals(setOf(first, second), work.latest.toSet())
-        assertEquals(listOf(older), work.historical)
+        assertEquals(setOf(first, second), work.latest.keys)
+        assertEquals(listOf(firstInput), work.latest.getValue(first))
+        assertEquals(listOf(older), work.historical.keys.toList())
+        assertEquals(1, work.deferred)
+        val blocked = "history/${first.name}/z-older-stable-patches-bundle.json"
+        val filtered = historicalWork(directory, 2, "runtime", setOf(disabled.name, blocked))
+        assertEquals(listOf(firstInput), filtered.latest[first])
+        assertEquals(setOf(older), filtered.historical.keys)
+        val larger = historicalWork(directory, 2, "runtime", setOf(disabled.name))
+        assertEquals(listOf(File(first, "z-older-stable-patches-bundle.json")), larger.historical[first])
         directory.deleteRecursively()
     }
 
@@ -172,11 +387,11 @@ class HistoricalQueueTest {
             val second = entry("second", null, null)
             val third = entry("third", null, null)
             val initial = historicalWork(directory, 1, "runtime")
-            assertEquals(listOf(first), initial.historical)
+            assertEquals(listOf(first), initial.historical.keys.toList())
             assertEquals(2, initial.deferred)
             entry("first", null, null, verified = true)
             val resumed = historicalWork(directory, DEFAULT_HISTORICAL_BATCH_SIZE, "runtime")
-            assertEquals(listOf(second, third), resumed.historical)
+            assertEquals(listOf(second, third), resumed.historical.keys.toList())
             assertEquals(0, resumed.deferred)
         } finally { directory.deleteRecursively() }
     }

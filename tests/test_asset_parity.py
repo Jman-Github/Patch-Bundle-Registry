@@ -11,8 +11,9 @@ from test_generate_database import fixture, snapshot
 from scripts import discover_releases as discovery
 from scripts import generate_database as db
 from scripts.postgres_collation import text_key
-from scripts.release_assets import artifact_signature, asset_extension
+from scripts.release_assets import artifact_signature, asset_extension, choose_patch_bundle
 from scripts.release_history import save_history
+from scripts.validate_json import BUNDLE_VALIDATOR
 
 
 @pytest.fixture(autouse=True)
@@ -26,11 +27,206 @@ def isolate_release_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         ("https://example.test/download/123", "patches.MPP", ".mpp"),
         ("https://example.test/patches.rvp?token=1", "arbitrary title", ".rvp"),
         ("https://example.test/checksum.txt", "patches.rvp", ".txt"),
+        ("https://example.test/patches%2Empp", "patches.jar", ".mpp"),
+        ("https://example.test/checksum%2Etxt", "patches.rvp", ".txt"),
         ("https://example.test/patches.rvp.asc", "patches.rvp", ".asc"),
     ],
 )
 def test_asset_name_fallback_keeps_concrete_url_authoritative(url, name, expected):
     assert asset_extension({"url": url, "name": name}) == expected
+
+
+def test_source_jar_with_storage_filename_is_skipped():
+    sources = {"url": "https://cdn.test/123.jar", "name": "patches-sources.jar"}
+    runtime = {"url": "https://cdn.test/456.jar", "name": "patches.jar"}
+    assert choose_patch_bundle([sources, runtime]) == runtime
+
+
+def test_malformed_asset_url_keeps_valid_sibling_in_history(tmp_path):
+    source = "https://github.com/owner/demo"
+    good = "https://example.test/patches.rvp"
+    release = {"tag_name": "v1", "assets": [
+        {"browser_download_url": "https://[broken"}, {"browser_download_url": good},
+    ]}
+    registry = save_history(tmp_path, {"demo": {"patches": source}}, {source: [release]})
+    row, = registry.values()
+    assert db.read_json(tmp_path / row["cache_path"])["download_url"] == good
+
+
+def test_encoded_bundle_and_signature_keep_original_urls_in_history(tmp_path):
+    source = "https://github.com/owner/demo"
+    url = "https://example.test/patches%2Empp"
+    signature = "https://cdn.example.test/patches.mpp%2Easc"
+    assets = [url, "https://example.test/other.jar", signature, "https://cdn.example.test/other.asc"]
+    release = {"tag_name": "v1", "assets": [{"url": asset} for asset in assets]}
+    rows = save_history(tmp_path, {"demo": {"patches": source}}, {source: [release]})
+    row, = rows.values()
+    bundle = db.read_json(tmp_path / row["cache_path"])
+    assert bundle["download_url"] == url
+    assert bundle["bundle_type"] == "Morphe:V1"
+    assert bundle["signature_download_url"] == signature
+
+
+@pytest.mark.parametrize("other", ["integration.apk", "patches-sources.jar", "SHA256SUMS"])
+@pytest.mark.parametrize("opaque_urls", [False, True])
+def test_bundle_does_not_inherit_another_assets_signature(other, opaque_urls):
+    names = ["patches.rvp", other, other + ".asc"]
+    assets = [
+        {"url": "https://example.test/" + (str(index) if opaque_urls else name), "name": name}
+        for index, name in enumerate(names)
+    ]
+    if not opaque_urls:
+        assets[1]["name"] = "Additional release file"
+    assert artifact_signature(assets[0]["url"], assets) is None
+
+
+@pytest.mark.parametrize(
+    "signature",
+    ["integrations.apk.asc", "previous-patches.rvp.asc", "notes.json.asc", "archive.7z.asc"],
+)
+def test_orphan_signature_for_a_named_artifact_is_not_assigned_to_another(signature):
+    artifact = "https://example.test/patches.rvp"
+    assert artifact_signature(artifact, [artifact, "https://example.test/" + signature]) is None
+
+
+@pytest.mark.parametrize("current, previous", [
+    ("2.0", "1.9"), ("v2", "v1"), ("v2-beta", "v1-beta"), ("v2+build", "v1+build"),
+])
+def test_version_in_signature_must_match_the_selected_bundle(current, previous):
+    artifact = f"https://cdn.test/patches-{current}.rvp"
+    matching_signature = f"https://cdn.test/patches-{current}.asc"
+    previous_signature = f"https://cdn.test/patches-{previous}.asc"
+    assert artifact_signature(artifact, [artifact, matching_signature]) == matching_signature
+    assert artifact_signature(artifact, [artifact, previous_signature]) is None
+
+
+@pytest.mark.parametrize("current, previous", [
+    ("2.0", "1.9"), ("v2", "v1"), ("2.0-dev.1", "1.9-dev.1"), ("v2+build", "v1+build"),
+])
+def test_versioned_signature_path_takes_precedence_over_display_name(current, previous):
+    bundle = f"https://cdn.test/patches-{current}.rvp"
+    apk = f"https://cdn.test/integrations-{current}.apk"
+    signature = {
+        "url": f"https://cdn.test/patches-{current}.asc",
+        "name": f"integrations-{current}.asc",
+    }
+    assets = [bundle, apk, signature]
+    assert artifact_signature(bundle, assets) == signature["url"]
+    assert artifact_signature(apk, assets) is None
+
+    old_signature = {
+        "url": f"https://cdn.test/patches-{previous}.asc",
+        "name": f"patches-{current}.asc",
+    }
+    assert artifact_signature(bundle, [bundle, old_signature]) is None
+
+
+@pytest.mark.parametrize("signed_extension", ["", ".rvp"])
+def test_versioned_bundle_path_takes_precedence_over_stale_display_name(signed_extension):
+    bundle = {"url": "https://cdn.test/patches-2.0.rvp", "name": "patches-1.9.rvp"}
+    for version in ("1.9", "2.0"):
+        signature = f"https://signatures.test/patches-{version}{signed_extension}.asc"
+        assert artifact_signature(bundle["url"], [bundle, signature]) == (
+            signature if version == "2.0" else None
+        )
+
+
+def test_display_name_can_pair_a_signature_for_the_same_version():
+    bundle = {"url": "https://cdn.test/download-v2.0.rvp", "name": "patches-2.0.rvp"}
+    signature = "https://signatures.test/patches-2.0.rvp.asc"
+    assert artifact_signature(bundle["url"], [bundle, signature]) == signature
+
+
+def test_single_signature_can_name_the_versioned_bundle_stem():
+    artifact = "https://cdn.test/patches-1.0.Final.rvp"
+    signature = "https://cdn.test/patches-1.0.Final.asc"
+    assert artifact_signature(artifact, [artifact, signature]) == signature
+
+
+@pytest.mark.parametrize("storage", [False, True])
+def test_distinct_bundle_and_apk_stems_pair_with_their_signatures(tmp_path, storage):
+    names = ("patches-2.0.rvp", "integrations-2.0.apk", "patches-2.0.asc", "integrations-2.0.asc")
+    assets = [
+        {"name": name, "url": f"https://cdn.test/{i if storage else name}"}
+        for i, name in enumerate(names)
+    ]
+    _, apk, patch_sig, apk_sig = assets
+    assert artifact_signature(apk["url"], assets) == apk_sig["url"]
+    source = "https://github.com/owner/demo"
+    release = {"tag_name": "v2", "assets": assets}
+    registry = save_history(tmp_path, {"demo": {"patches": source}}, {source: [release]})
+    row, = registry.values()
+    assert db.read_json(tmp_path / row["cache_path"])["signature_download_url"] == patch_sig["url"]
+
+
+@pytest.mark.parametrize("other", ["notes.txt", "patches.txt"])
+@pytest.mark.parametrize("storage", [False, True])
+def test_signature_for_a_sibling_stem_is_never_assigned_to_the_bundle(other, storage):
+    signature = other.removesuffix(".txt") + ".asc"
+    assets = [
+        {"name": name, "url": f"https://cdn.test/{i if storage else name}"}
+        for i, name in enumerate(("patches.rvp", other, signature))
+    ]
+    assert artifact_signature(assets[0]["url"], assets) is None
+
+
+def test_signature_fallback_honors_provider_filenames_on_storage_urls():
+    artifact = {"url": "https://example.test/123.rvp", "name": "patches.rvp"}
+    signature = {"url": "https://example.test/signature.asc", "name": "patches.rvp.asc"}
+    assert artifact_signature(artifact["url"], [artifact, signature]) == signature["url"]
+    signature["name"] = "integrations.apk.asc"
+    assert artifact_signature(artifact["url"], [artifact, signature]) is None
+
+
+@pytest.mark.parametrize("patch_sig_path", ["789.asc", "asset.789.asc"])
+def test_provider_filenames_pair_signatures_for_multiple_storage_urls(patch_sig_path):
+    def asset(storage, name):
+        return {"url": "https://example.test/" + storage, "name": name}
+
+    patch = asset("123.rvp", "patches.rvp")
+    apk = asset("456.apk", "integrations.apk")
+    patch_sig = asset(patch_sig_path, "patches.rvp.asc")
+    apk_sig = asset("987.asc", "integrations.apk.asc")
+    files = [patch, apk, apk_sig, patch_sig]
+    assert artifact_signature(patch["url"], files) == patch_sig["url"]
+    assert artifact_signature(apk["url"], files) == apk_sig["url"]
+    assert artifact_signature(patch["url"], [*files, asset("other.rvp", "patches.rvp")]) is None
+    assert artifact_signature(patch["url"], [*files, asset("other.asc", "patches.rvp.asc")]) is None
+    misleading = asset("integrations.apk.asc", "patches.rvp.asc")
+    assert artifact_signature(patch["url"], [patch, apk, misleading]) is None
+    sums = asset("SHA256SUMS", "Release checksums")
+    checksum_sig = asset("SHA256SUMS.asc", "patches.rvp.asc")
+    assert artifact_signature(patch["url"], [patch, sums, checksum_sig]) is None
+
+
+def test_signatures_match_encoded_paths_without_merging_distinct_directories():
+    root = "https://cdn.test/"
+    nested = root + "arm/v7/%70atches%2Ervp"
+    escaped = root + "arm%2fv7/patches.rvp"
+    nested_sig = root + "arm/v7/patches.rvp%2Easc?token=1"
+    escaped_sig = root + "arm%2Fv7/patches.rvp.asc?token=2"
+    assets = [escaped, nested, escaped_sig, nested_sig]
+    assert artifact_signature(nested, assets) == nested_sig
+    assert artifact_signature(escaped, assets) == escaped_sig
+
+
+@pytest.mark.parametrize(("scheme", "port"), [("https", 443), ("http", 80)])
+def test_signature_query_disambiguates_artifacts_across_default_port_spellings(scheme, port):
+    root = f"{scheme}://cdn.test"
+    arm = root + "/patches.rvp?arch=arm"
+    x86 = f"{root}:{port}/patches.rvp?arch=x86"
+    signature = root + "/patches.rvp.asc?arch=x86"
+    assets = [arm, x86, signature]
+    assert artifact_signature(arm, assets) is None
+    assert artifact_signature(x86, assets) == signature
+
+
+def test_source_jar_on_same_download_path_keeps_its_own_signature():
+    root = "https://cdn.test/patches.jar"
+    runtime = {"url": root + "?variant=runtime", "name": "patches.jar"}
+    sources = {"url": root + "?variant=sources", "name": "patches-sources.jar"}
+    signature = root + ".asc?variant=sources"
+    assert artifact_signature(runtime["url"], [runtime, sources, signature]) is None
 
 
 def test_signatures_use_query_then_unique_names_and_single_bundle_fallback():
@@ -58,6 +254,7 @@ def test_signatures_use_query_then_unique_names_and_single_bundle_fallback():
         {"url": "https://example.test/signature.asc", "name": ""},
     ]
     assert artifact_signature(url, arbitrary) == arbitrary[1]["url"]
+    assert artifact_signature(url, [*arbitrary, {"url": "https://example.test/other.asc"}]) is None
     duplicate = [*named, {"url": "https://example.test/download/125", "name": "patches.rvp.asc"}]
     assert artifact_signature(named[0]["url"], duplicate) is None
 
@@ -79,6 +276,7 @@ def test_extensionless_assets_survive_discovery_history_and_restore(
         "tag_name": "v5",
         "prerelease": False,
         "published_at": date,
+        "html_url": "https://github.com/owner/demo/releases/tag/v5",
         "assets": {
             "links": [
                 {"name": "patches." + extension, "direct_asset_url": "https://example.test/123"},
@@ -103,7 +301,14 @@ def test_extensionless_assets_survive_discovery_history_and_restore(
             )
 
     asyncio.run(run())
-    save_history(tmp_path, inventory, {"https://github.com/owner/demo": [release]})
+    channel_dir = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    channel_raw = channel_dir / "demo-stable-patches-bundle.json"
+    assert db.read_json(channel_raw)["release_url"] == release["html_url"]
+    registry = save_history(tmp_path, inventory, {"https://github.com/owner/demo": [release]})
+    archived, = registry.values()
+    archived_bundle = db.read_json(tmp_path / archived["cache_path"])
+    assert archived_bundle["release_url"] == release["html_url"]
+    BUNDLE_VALIDATOR.validate(archived_bundle)
     manifest = db.build_database(tmp_path, restore=False)
     _, bundles = snapshot(tmp_path, manifest)
     current = next(row for row in bundles if row["version"] == "v5")
@@ -120,6 +325,8 @@ def test_extensionless_assets_survive_discovery_history_and_restore(
     raw_path.unlink()
     db.restore_catalog_cache(tmp_path)
     restored = json.loads(raw_path.read_text())
+    assert restored["release_url"] == release["html_url"]
+    BUNDLE_VALIDATOR.validate(restored)
     assert restored["bundle_type"] == current["bundle_type"]
     assert restored["created_at"] == date
     regenerated = next(

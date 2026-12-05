@@ -36,6 +36,7 @@ def test_retained_empty_history_also_loses_outdated_verification(tmp_path):
     for item in history.values():
         item["bundle"].update(patch_count=0, patch_completeness_version=1)
         item["patches"] = []
+        item["patch_positions"] = []
     write(path / "history.json", history)
     for file in folder.iterdir():
         file.unlink()
@@ -72,6 +73,35 @@ def test_morphe_helpers_require_public_loader_selection_proof(tmp_path, complete
     assert all(item["patches"] == [] for item in history.values())
     helpers = [p for item in history.values() for p in item["internal_patches"]]
     assert helpers and all(p["display_name"] == "Internal helper" for p in helpers)
+
+
+def test_helper_only_bundle_stays_verified_in_history_and_d1(tmp_path):
+    from scripts.catalog_reconciliation import reconcile_retained_records
+    from scripts.catalog_records import catalog_records
+
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-patches-list.json"
+        payload = db.read_json(path)
+        payload["patches"] = [{"name": None, "loader_excluded": True}]
+        write(path, payload)
+        proof = folder / f"demo-{channel}-extraction.json"
+        write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())})
+
+    for history_only in (False, True):
+        if history_only:
+            for path in folder.glob("*-patches-bundle.json"):
+                path.unlink()
+        directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        bundle, = rows
+        assert bundle["metadata_status"] == "verified"
+        assert bundle["patch_count"] == 0
+        assert not bundle["need_patches_update"]
+        assert db.read_json(directory / "packages.json") == []
+        _, records = catalog_records(tmp_path)
+        retained = reconcile_retained_records(records)["bundle", bundle["id"]]
+        assert retained["metadata_status"] == "verified"
+        assert retained["patch_count"] == 0
 
 
 def test_public_inventory_and_helpers_survive_history_restore_separately(tmp_path):
@@ -128,6 +158,8 @@ def test_unexplained_missing_morphe_public_name_is_never_current_proof():
     from scripts.extraction_policy import patch_completeness_current
 
     assert not patch_completeness_current("Morphe:V1", 1, 4, [{"name": None}])
+    assert not patch_completeness_current("Morphe:V1", 1, 4, [{"name": None, "hidden": True}])
+    assert not patch_completeness_current("Reseam", 1, True, [{"name": "Public"}])
     assert patch_completeness_current("Reseam", 1, 1, [{"name": None, "hidden": True}])
 
 

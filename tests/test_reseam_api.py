@@ -42,7 +42,8 @@ def state(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_channels_share_api_history_and_cache(state):
+@pytest.mark.parametrize("source", [OFFICIAL_SOURCE, "https://git.reseam.app/ReSeam/Patches"])
+def test_channels_share_api_history_and_cache(state, source):
     requests = []
 
     def handler(request):
@@ -58,9 +59,9 @@ def test_channels_share_api_history_and_cache(state):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             selected = await asyncio.gather(
-                discovery.get_latest_release(client, OFFICIAL_SOURCE, False),
+                discovery.get_latest_release(client, source, False),
                 discovery.get_latest_release(client, OFFICIAL_SOURCE, True),
-                discovery.get_latest_release(client, OFFICIAL_SOURCE, False, True),
+                discovery.get_latest_release(client, source, False, True),
             )
             assert [row[0] for row in selected] == [
                 "v0.45.0", "v0.46.0-dev.1", "v0.46.0-dev.1",
@@ -70,7 +71,7 @@ def test_channels_share_api_history_and_cache(state):
             assert selected[0][4] is None
             assert len(requests) == 1
             discovery.RELEASE_REQUESTS.clear()
-            again = await discovery.get_latest_release(client, OFFICIAL_SOURCE, False)
+            again = await discovery.get_latest_release(client, source, False)
             assert again == selected[0]
 
     asyncio.run(run())

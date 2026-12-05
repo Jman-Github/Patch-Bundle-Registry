@@ -25,7 +25,8 @@ data class LegacyBundleAsset(
 data class LegacyBundleFile(
     val patches: LegacyBundleAsset? = null,
     val integrations: LegacyBundleAsset? = null,
-    @SerialName("provider_digest") val providerDigest: String? = null
+    @SerialName("provider_digest") val providerDigest: String? = null,
+    @SerialName("bundle_type") val bundleType: String? = null
 )
 
 internal const val PATCH_METADATA_SCHEMA_VERSION = 3

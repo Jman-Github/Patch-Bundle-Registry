@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.net.URI
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.TimeUnit
 import java.util.jar.JarFile
 
@@ -46,7 +47,8 @@ internal data class ExtractionRecord(
     val runtime_config_hash: String? = null, val reseam_bundle: JsonObject? = null,
     val parser_revision: String? = null, val completeness_version: Int = 0,
     val runtime_attempts: List<RuntimeAttempt> = emptyList(),
-    val fallback_patch_count: Int? = null
+    val fallback_patch_count: Int? = null,
+    val force_pending: Boolean = false
 )
 internal data class RuntimeResult(val patches: JsonArray?, val status: String,
                                   val hash: String? = null, val runtime: String? = null,
@@ -56,7 +58,7 @@ internal data class RuntimeResult(val patches: JsonArray?, val status: String,
                                   val attempts: List<RuntimeAttempt> = emptyList(),
                                   val cause: String? = null,
                                   val completenessVersion: Int = 0,
-                                  val embeddedMetadata: EmbeddedPatchMetadata? = null,
+                                  val embeddedMetadata: List<EmbeddedPatchMetadata> = emptyList(),
                                   val fallbackPatchCount: Int? = null)
 
 private val runtimeJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
@@ -181,6 +183,9 @@ private fun installedRuntimes(): Map<String, InstalledRuntime> {
         ?: File("build", "runtime-classpaths.json").absolutePath
     return runtimeJson.decodeFromString(File(path).readText())
 }
+internal fun sha256(bytes: ByteArray): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
 internal fun sha256(file: File): String {
     val hash = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->
@@ -191,7 +196,7 @@ internal fun sha256(file: File): String {
             hash.update(buffer, 0, count)
         }
     }
-    return hash.digest().joinToString("") { "%02x".format(it) }
+    return HexFormat.of().formatHex(hash.digest())
 }
 
 private val diagnosticsGuard = Any()
@@ -355,26 +360,35 @@ private fun extractWithRuntime(
 }
 
 internal fun extractWithRuntimes(
-    uri: URI, legacy: Boolean, familyHint: String? = null, previous: ExtractionRecord? = null
+    uri: URI, legacy: Boolean, familyHint: String? = null, previous: ExtractionRecord? = null,
+    force: Boolean = System.getenv("CATALOG_FORCE") == "true", providerDigest: String? = null
 ): RuntimeResult {
     val hint = canonicalBundleFamily(familyHint)
-    val family = when {
-        legacy -> "ReVanced:v21"
-        hint in setOf("Morphe:V1", "ReVanced:v22", "Reseam") -> hint!!
-        uri.path.lowercase().endsWith(".reseam") -> "Reseam"
-        uri.path.lowercase().endsWith(".mpp") -> "Morphe:V1"
-        uri.path.lowercase().endsWith(".rvp") -> "ReVanced:v22"
+    val family = when (hint) {
+        "ReVanced:v21", "ReVanced:v22", "Morphe:V1", "Reseam" -> hint
+        null, "" -> when {
+            legacy -> "ReVanced:v21"
+            uri.path?.endsWith(".reseam", ignoreCase = true) == true -> "Reseam"
+            uri.path?.endsWith(".mpp", ignoreCase = true) == true -> "Morphe:V1"
+            uri.path?.endsWith(".rvp", ignoreCase = true) == true -> "ReVanced:v22"
+            else -> return RuntimeResult(null, "unsupported_format")
+        }
         else -> return RuntimeResult(null, "unsupported_format")
     }
-    val cacheKey = "$family:$uri"
+    // Only a content digest lets another request reuse this URL's verified download.
+    val checksum = providerSha256(providerDigest)
+        ?: return extractArtifact(uri, family, previous, force, providerDigest)
+    val cacheKey = "$force:$family:$uri|$checksum"
     return synchronized(runtimeLocks[Math.floorMod(cacheKey.hashCode(), runtimeLocks.size)]) {
-        runtimeResults[cacheKey] ?: extractArtifact(uri, family, previous).also {
+        runtimeResults[cacheKey] ?: extractArtifact(uri, family, previous, force, providerDigest).also {
             if (it.status == "verified") runtimeResults[cacheKey] = it
         }
     }
 }
 
-private fun extractArtifact(uri: URI, family: String, previous: ExtractionRecord?): RuntimeResult {
+private fun extractArtifact(
+    uri: URI, family: String, previous: ExtractionRecord?, force: Boolean, providerDigest: String?
+): RuntimeResult {
     val artifact = File.createTempFile("catalog-bundle", ".jar")
     return try {
         try {
@@ -388,17 +402,22 @@ private fun extractArtifact(uri: URI, family: String, previous: ExtractionRecord
             return RuntimeResult(null, status)
         }
         val hash = sha256(artifact)
+        if (!matchesProviderDigest(providerDigest, hash, providerDigest))
+            return RuntimeResult(null, "artifact_digest_mismatch", hash)
         // Still download and hash to detect replacements at unchanged URLs.
-        if (previous?.terminal == true && previous.status != "verified" && previous.file_hash == hash &&
+        if (!force && previous?.terminal == true && previous.status != "verified" && previous.file_hash.equals(hash, ignoreCase = true) &&
             canonicalBundleFamily(previous.bundle_type) == family &&
             previous.failure_fingerprint == runtimeFingerprint()) {
             return RuntimeResult(null, previous.status, hash, terminal = true, paused = true)
         }
-        ExtractionCache.withArtifact(family, hash) {
-            ExtractionCache.get(family, hash) ?: extractDownloadedArtifact(artifact, hash, family).also {
+        val result = ExtractionCache.withArtifact(family, hash) {
+            ExtractionCache.get(family, hash, force) ?: extractDownloadedArtifact(artifact, hash, family).also {
                 ExtractionCache.put(family, it)
             }
         }
+        if (result.patches == null && family != "Reseam" && !Thread.currentThread().isInterrupted) {
+            result.copy(embeddedMetadata = embeddedPatchMetadata(artifact))
+        } else result
     } catch (_: Exception) {
         RuntimeResult(null, "runtime_initialization_failure")
     } finally {
@@ -420,8 +439,7 @@ private fun extractDownloadedArtifact(artifact: File, hash: String, family: Stri
             // Extension-only and metadata-only archives still cannot prove an inventory.
             if (!hasRootPatchDex(artifact)) {
                 return RuntimeResult(null, "incomplete_patch_inventory", hash, terminal = true,
-                    attempts = listOf(RuntimeAttempt("artifact", "incomplete_patch_inventory", "No JVM patch classes")),
-                    embeddedMetadata = embeddedPatchMetadata(artifact))
+                    attempts = listOf(RuntimeAttempt("artifact", "incomplete_patch_inventory", "No JVM patch classes")))
             }
         }
     }
@@ -464,16 +482,16 @@ private fun extractDownloadedArtifact(artifact: File, hash: String, family: Stri
         allRejected = allRejected && result.terminal
         failure = result.status
     }
-    return RuntimeResult(null, failure, hash, terminal = allRejected, attempts = attempts,
-        embeddedMetadata = if (family == "Reseam") null else embeddedPatchMetadata(artifact))
+    return RuntimeResult(null, failure, hash, terminal = allRejected, attempts = attempts)
 }
 
 internal fun recordExtraction(
-    output: File, list: File, version: String, uri: URI, result: RuntimeResult,
-    providerDigest: String? = null, family: String? = null
+    output: File, version: String, uri: URI, result: RuntimeResult,
+    providerDigest: String? = null, family: String? = null, publishedList: ByteArray? = null
 ) {
+    val listHash = if (result.status == "verified") sha256(requireNotNull(publishedList)) else null
     val record = ExtractionRecord(version, uri.toString(), result.status, result.hash,
-                                  result.runtime, if (result.status == "verified") sha256(list) else null,
+                                  result.runtime, listHash,
                                   java.time.Instant.now().toString(),
                                   if (result.status == "verified") null else runtimeFingerprint(), providerDigest,
                                   result.terminal, family, runtimeConfigHash(), result.reseamBundle,
@@ -521,11 +539,14 @@ internal fun runtimeWorker(args: Array<String>) {
     File(args[3]).writeText(patches.toString())
 }
 
+private val sha256Pattern = Regex("[a-f0-9]{64}")
+
+private fun providerSha256(value: String?): String? =
+    value?.trim()?.lowercase()?.removePrefix("sha256:")?.takeIf(sha256Pattern::matches)
+
 /** Provider SHA-256 hashes invalidate proof when an artifact changes at its URL. */
 internal fun matchesProviderDigest(expected: String?, actual: String?, recorded: String? = null): Boolean {
-    val normalized = expected?.trim()?.lowercase() ?: return true
-    if (normalized.isEmpty()) return true
-    val value = normalized.removePrefix("sha256:")
-    if (!Regex("[a-f0-9]{64}").matches(value)) return expected == recorded
-    return value == actual?.lowercase()
+    if (expected.isNullOrBlank()) return true
+    val checksum = providerSha256(expected) ?: return expected == recorded
+    return checksum.equals(actual, ignoreCase = true)
 }

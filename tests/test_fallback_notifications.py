@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from test_source_cleanup import fixture, write
 
@@ -25,6 +27,39 @@ def test_only_available_fallback_lists_are_classified_as_recovered(tmp_path, met
     assert issue["phase"] == ("Metadata fallback" if metadata_valid else "Patch extraction")
     assert ("1 publisher patches available (unverified)" in issue["error"]) == metadata_valid
     assert "No JVM patch classes" in issue["error"]
+
+
+@pytest.mark.parametrize(("version", "patches", "encoding"), [
+    ("v1", [None], "utf-8"), ("v1", [{"name": 17}], "utf-8"),
+    (None, [{"name": "Patch"}], "utf-8"), ("v1", [{"name": "Patch"}], "utf-16"),
+])
+def test_unreadable_patch_metadata_is_reported_as_an_extraction_failure(
+    tmp_path, version, patches, encoding
+):
+    folder = fixture(tmp_path)
+    write(folder / "demo-stable-extraction.json", {
+        "attempted_at": "2030-01-02T00:00:00Z",
+        "version": version, "status": "incomplete_patch_inventory", "fallback_patch_count": 1,
+    })
+    data = json.dumps({"version": version, "patches": patches}).encode(encoding)
+    (folder / "demo-stable-patches-list.json").write_bytes(data)
+    extraction_issues(tmp_path, "2030-01-01T00:00:00+00:00")
+    issue, = read_issues(tmp_path)
+    assert issue["phase"] == "Patch extraction"
+    assert "publisher patches available" not in issue["error"]
+
+
+def test_unpublishable_attempt_does_not_block_another_channels_diagnostic(tmp_path):
+    folder = fixture(tmp_path)
+    record = {"attempted_at": "2030-01-02T00:00:00Z", "status": "failed", "version": "v1"}
+    invalid = {**record, "runtime_attempts": [{"runtime": "\ud800", "status": "failed"}]}
+    (folder / "demo-latest-extraction.json").write_bytes(json.dumps(invalid).encode())
+    write(folder / "demo-stable-extraction.json", record)
+
+    extraction_issues(tmp_path, "2030-01-01T00:00:00+00:00")
+    issue, = read_issues(tmp_path)
+    assert issue["phase"] == "Patch extraction"
+    assert issue["error"] == "v1: failed"
 
 
 def test_recovered_metadata_and_unrecovered_errors_have_distinct_linked_sections():

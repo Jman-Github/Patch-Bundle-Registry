@@ -2,6 +2,10 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
+from scripts.release_history import save_history
+
 SPEC = importlib.util.spec_from_file_location(
     "database_builder", Path(__file__).resolve().parents[1] / "scripts/generate_database.py"
 )
@@ -86,6 +90,191 @@ def snapshot(root, manifest):
     return path, db.read_json(path / "bundles.json")
 
 
+@pytest.mark.parametrize("family", ["Morphe:V1", "ReVanced:V4", None])
+def test_catalog_requires_matching_extraction_family(tmp_path, family):
+    folder = fixture(tmp_path)
+    for proof in folder.glob("*-extraction.json"):
+        write(proof, {**db.read_json(proof), "bundle_type": family})
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path))
+    bundle, = bundles
+    if family == "Morphe:V1":
+        assert bundle["metadata_status"] == "unverified"
+        assert bundle["extraction_status"] == "unverified"
+        assert bundle["file_hash"] is None
+        assert bundle["patch_count"] == 0
+        assert bundle["need_patches_update"]
+    else:
+        assert bundle["metadata_status"] == "verified"
+        assert bundle["patch_count"] == 1
+
+
+@pytest.mark.parametrize("same_hash", [True, False])
+def test_history_proof_keeps_discovery_metadata_from_matching_channels(tmp_path, same_hash):
+    folder = fixture(tmp_path)
+    source = "https://github.com/owner/demo"
+    release_url = source + "/releases/tag/v1"
+    raw = folder / "demo-stable-patches-bundle.json"
+    archived = tmp_path / "internal/cache/history/aaa-patch-bundles/aaa-stable-patches-bundle.json"
+    write(archived, db.read_json(raw))
+    write(archived.parent.parent / "sources.json", {"aaa-stable": {
+        "patches": source, "alias": "demo", "cache_path": archived.relative_to(tmp_path).as_posix(),
+    }})
+    metadata = db.read_json(folder / "demo-stable-extraction.json")
+    if not same_hash:
+        metadata.update(file_hash="b" * 64, attempted_at="2026-01-02T00:00:00Z")
+    write(archived.with_name("aaa-stable-extraction.json"), metadata)
+    archived.with_name("aaa-stable-patches-list.json").write_bytes(
+        (folder / "demo-stable-patches-list.json").read_bytes()
+    )
+    write(tmp_path / "internal/cache/bundles/discovery-status.json", {
+        "demo-latest": "upstream_unavailable", "demo-stable": "available",
+    })
+    write(tmp_path / "internal/cache/bundle-run-metadata.json", {
+        "bundles": {"demo-stable": {"patches": {"release_url": release_url}}},
+    })
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["file_hash"] == metadata["file_hash"]
+    assert bundle["release_status"] == "available"
+    assert bundle["release_url"] == release_url
+
+
+@pytest.mark.parametrize("stable_available", [True, False])
+@pytest.mark.parametrize("has_integrations", [True, False])
+def test_available_channel_selects_legacy_integrations(
+    tmp_path, has_integrations, stable_available
+):
+    folder = fixture(tmp_path, verified=False)
+    patches = {"version": "v1", "url": "https://example.test/demo.jar"}
+    current = {"version": "v2", "url": "https://example.test/v2.apk"}
+    stale = {"version": "v1", "url": "https://example.test/v1.apk"}
+    write(folder / "demo-stable-patches-bundle.json", {"patches": patches, "integrations": stale})
+    latest = {"patches": patches}
+    if has_integrations:
+        latest["integrations"] = current
+    write(folder / "demo-latest-patches-bundle.json", latest)
+    write(folder.parent / "discovery-status.json", {
+        "demo-latest": "available",
+        "demo-stable": "available" if stable_available else "upstream_unavailable",
+    })
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["release_status"] == "available"
+    expected = current if has_integrations else None
+    assert bundle["integrations"] == (stale if stable_available else expected)
+
+
+@pytest.mark.parametrize("channel_status", ["available", "upstream_unavailable", "unverified"])
+@pytest.mark.parametrize("new_signature", [None, "https://cdn.test/current.asc"])
+def test_publisher_edits_survive_merging_cached_extraction(tmp_path, channel_status, new_signature):
+    folder = fixture(tmp_path)
+    stable = folder / "demo-stable-patches-bundle.json"
+    raw = db.read_json(stable)
+    old = {"description": "Old notes", "signature_download_url": "https://cdn.test/old.asc",
+           "release_url": "https://example.test/old-release"}
+    new = {"description": "Updated notes" if new_signature else "",
+           "signature_download_url": new_signature, "release_url": "https://example.test/release"}
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**raw, **old})
+    fresh_channel = channel_status == "available"
+    if fresh_channel:
+        write(stable, {**raw, **new})
+    write(folder.parent / "discovery-status.json", {
+        "demo-latest": "upstream_unavailable",
+        "demo-stable": channel_status,
+    })
+    cached_run = {
+        "version": raw["version"], "download_url": raw["download_url"],
+        "release_url": old["release_url"],
+    }
+    write(folder.parent.parent / "bundle-run-metadata.json", {
+        "bundles": {"demo-latest": {"patches": cached_run}},
+    })
+    history = tmp_path / "internal/cache/history"
+    if channel_status == "unverified":
+        write(history / "releases.json", {"https://github.com/owner/demo": {"v1": False}})
+    archived = history / "old-patch-bundles/old-stable-patches-bundle.json"
+    write(archived, {**raw, **(old if fresh_channel else new)})
+    write(history / "sources.json", {"old-stable": {
+        "patches": "https://github.com/owner/demo",
+        "cache_path": archived.relative_to(tmp_path).as_posix(),
+    }})
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "verified" and bundle["patch_count"] == 1
+    assert bundle["signature_download_url"] == new_signature
+    assert bundle["description"] == new["description"]
+    assert bundle["release_url"] == new["release_url"]
+
+
+@pytest.mark.parametrize("checksum", [None, "", "  "])
+@pytest.mark.parametrize("previous", [None, "sha256:" + "a" * 64])
+def test_blank_history_checksum_keeps_matching_channel_pointers(tmp_path, checksum, previous):
+    folder = fixture(tmp_path)
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**db.read_json(path), "provider_digest": previous})
+    raw = db.read_json(folder / "demo-stable-patches-bundle.json")
+    source = "https://github.com/owner/demo"
+    save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {source: [{
+        "tag_name": raw["version"], "assets": [{"url": raw["download_url"], "digest": checksum}],
+    }]})
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["channels"] == ["latest", "stable"]
+    assert bundle["metadata_status"] == "verified"
+
+
+def test_same_url_with_different_inferred_runtimes_keeps_history_selection(tmp_path):
+    fixture(tmp_path, verified=False)
+    _, first = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    previous, = first
+    url = previous["download_url"]
+    archived = tmp_path / "internal/cache/history/old-patch-bundles/old-stable-patches-bundle.json"
+    write(archived, {"patches": {"version": "v1", "url": url}})
+    write(archived.parent.parent / "sources.json", {"old-stable": {
+        "patches": "https://github.com/owner/demo", "alias": "demo",
+        "cache_path": archived.relative_to(tmp_path).as_posix(),
+    }})
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    selected, = rows
+    assert selected["bundle_type"] == "ReVanced:v21"
+    assert selected["channels"] == []
+    assert selected["id"] == previous["id"]
+
+
+@pytest.mark.parametrize("suffix", [".json", "-patches.json", "-bundle.json"])
+def test_legacy_channel_input_supplies_the_catalog_and_fresh_packages(tmp_path, suffix):
+    from scripts.refresh_app_metadata import fresh_packages
+
+    folder = fixture(tmp_path)
+    (folder / "demo-latest-patches-bundle.json").unlink()
+    raw = folder / "demo-stable-patches-bundle.json"
+    raw.rename(folder / ("demo-stable" + suffix))
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert [(row["channels"], row["metadata_status"]) for row in bundles] == [
+        (["stable"], "verified"),
+    ]
+    assert fresh_packages(tmp_path)["com.video"]["bundle_count"] == 1
+
+
+def test_snapshot_restore_does_not_shadow_a_newer_legacy_channel(tmp_path):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    canonical = folder / "demo-stable-patches-bundle.json"
+    current = {**db.read_json(canonical), "version": "v2", "download_url": "https://test/v2.rvp"}
+    canonical.unlink()
+    write(folder / "demo-stable.json", current)
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path))
+    assert not canonical.exists()
+    assert [row["version"] for row in bundles if "stable" in row["channels"]] == ["v2"]
+
+
 def test_verified_artifact_deduplicates_channels_and_indexes_packages(tmp_path):
     fixture(tmp_path)
     manifest = db.build_database(tmp_path)
@@ -113,6 +302,50 @@ def test_verified_artifact_deduplicates_channels_and_indexes_packages(tmp_path):
     assert descriptions[bundles[0]["id"]] == bundles[0]["description"]
     assert db.read_json(path / "packages.json")[0]["versions"] == ["1.0", "2.0"]
     assert len(db.read_json(path / "availability.json")["missing"]) == 1
+
+
+@pytest.mark.parametrize("verified_channel", ["latest", "stable"])
+def test_duplicate_channels_keep_the_selected_proof_through_restore(tmp_path, verified_channel):
+    import shutil
+
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        patch_path = folder / f"demo-{channel}-patches-list.json"
+        proof_path = folder / f"demo-{channel}-extraction.json"
+        write(patch_path, {**db.read_json(patch_path), "patches": []})
+        proof = db.read_json(proof_path)
+        if channel == verified_channel:
+            proof.update(
+                completeness_version=2, parser_revision="verified-parser", runtime="test:verified",
+                runtime_config_hash="verified-config",
+                runtime_attempts=[{"runtime": "test:verified", "status": "verified"}],
+                patch_list_hash=db.digest(patch_path.read_bytes()),
+                attempted_at="2026-01-01T00:00:00Z",
+            )
+        else:
+            proof.update(
+                status="runtime_parsing_failure", patch_list_hash=None, runtime="test:failed",
+                parser_revision="failed-parser", runtime_config_hash="failed-config",
+                runtime_attempts=[{"runtime": "test:failed", "status": "runtime_parsing_failure"}],
+                attempted_at="2026-01-02T00:00:00Z",
+            )
+        write(proof_path, proof)
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "verified"
+    assert not bundle["need_patches_update"]
+    assert bundle["patch_refresh_attempted_at"] == "2026-01-02T00:00:00Z"
+
+    shutil.rmtree(tmp_path / "internal/cache")
+    db.restore_catalog_cache(tmp_path)
+    restored = db.read_json(folder / "demo-stable-extraction.json")
+    assert restored["completeness_version"] == 2
+    assert restored["parser_revision"] == "verified-parser"
+    assert restored["runtime_config_hash"] == "verified-config"
+    assert restored["runtime_attempts"] == [{"runtime": "test:verified", "status": "verified"}]
+    assert restored["runtime"] == "test:verified"
+    patches = folder / "demo-stable-patches-list.json"
+    assert restored["patch_list_hash"] == db.digest(patches.read_bytes())
 
 
 def test_compact_indexes_have_deterministic_nested_key_order(tmp_path):
@@ -249,6 +482,39 @@ def test_same_version_artifact_failure_revokes_freshness(tmp_path):
     assert db.read_json(path / "patches/00000.json")[0]["metadata_status"] == "unverified"
 
 
+def test_atomic_patch_replacement_cannot_verify_metadata_from_another_binary(tmp_path, monkeypatch):
+    folder = fixture(tmp_path)
+    (folder / "demo-stable-patches-bundle.json").unlink()
+    patches = folder / "demo-latest-patches-list.json"
+    proof = folder / "demo-latest-extraction.json"
+    updated = db.read_json(patches)
+    updated["patches"][0]["name"] = "Replacement patch"
+    data = db.encoded(updated)
+    replacement = {
+        **db.read_json(proof), "file_hash": "b" * 64, "patch_list_hash": db.digest(data),
+    }
+    original_read = db.read_json
+    swapped = False
+
+    def read(path, default=None):
+        nonlocal swapped
+        if path == proof and not swapped:
+            db.atomic_write(patches, data)
+            db.atomic_write(proof, db.encoded(replacement))
+            swapped = True
+        return original_read(path, default)
+
+    monkeypatch.setattr(db, "read_json", read)
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert swapped and bundle["file_hash"] == replacement["file_hash"]
+    if bundle["metadata_status"] == "verified":
+        item = original_read(directory / "history.json")[bundle["id"]]
+        assert item["patches"][0]["name"] == "Replacement patch"
+    else:
+        assert bundle["need_patches_update"]
+
+
 def test_patch_list_digest_mismatch_cannot_be_verified(tmp_path):
     folder = fixture(tmp_path)
     for channel in ("latest", "stable"):
@@ -305,6 +571,47 @@ def test_gitlab_nested_group_and_api_urls():
     assert db.normalize_source("github.com/Owner/Repo.git/") == "https://github.com/Owner/Repo"
 
 
+def test_package_links_distinguish_missing_null_and_unusable_versions():
+    packages = [
+        {"name": "Example", "packageName": "com.any", "versions": None, "targets": []},
+        {"name": "com.target", "targets": [{"version": "2.0"}]},
+        {"name": "com.no.targets", "targets": None},
+        {"name": "com.invalid.targets", "targets": {"version": "2.0"}},
+        {"name": "com.blank.target", "targets": [{"version": "  "}]},
+        {"name": "com.fallback", "packageName": {}, "versions": [1, False]},
+        {"name": "com.invalid", "versions": [{"bad": True}]},
+        {"name": "com.empty", "versions": []},
+        "com.bare",
+    ]
+    assert db.packages_for({"compatiblePackages": packages}) == [
+        {"name": "com.any", "versions": []},
+        {"name": "com.target", "versions": ["2.0"]},
+        {"name": "com.fallback", "versions": ["1"]},
+        {"name": "com.bare", "versions": []},
+    ]
+    assert db.packages_for({"compatiblePackages": {"com.invalid": [None, True]}}) == []
+
+
+@pytest.mark.parametrize("compatibility", [
+    False, 42, "com.example", [{"name": {}}, None],
+    {"com.example": False}, {"com.example": [True, "1.0"]}, {"com.example": 42},
+    [{"name": "com.example", "versions": [True]}], [{"name": "com.example"}, None],
+    [{"packageName": "com.example"}], ["com.example"],
+])
+def test_catalog_rejects_malformed_cached_compatibility(tmp_path, compatibility):
+    folder = fixture(tmp_path)
+    for path in folder.glob("*-patches-list.json"):
+        data = db.read_json(path)
+        data["patches"][0]["compatiblePackages"] = compatibility
+        write(path, data)
+        proof = path.with_name(path.name.replace("-patches-list.json", "-extraction.json"))
+        write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())})
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["need_patches_update"]
+    assert bundle["patch_count"] == 0
+
+
 def test_malformed_compatibility_does_not_break_unrelated_records():
     assert db.packages_for({"compatiblePackages": 42}) == []
     assert db.packages_for({"compatiblePackages": {"com.video": "1.0"}}) == [
@@ -315,12 +622,252 @@ def test_malformed_compatibility_does_not_break_unrelated_records():
     ) == [{"name": "com.video", "versions": ["2.0"]}]
 
 
+@pytest.mark.parametrize(("field", "bad"), [("file_hash", "truncated"), ("runtime", ["invalid"])])
+def test_incomplete_extraction_evidence_cannot_verify_metadata(tmp_path, field, bad):
+    folder = fixture(tmp_path)
+    for proof in folder.glob("*-extraction.json"):
+        write(proof, {**db.read_json(proof), field: bad})
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["need_patches_update"]
+    assert bundle["patch_count"] == 0
+    if field == "runtime":
+        assert bundle["patcher_runtime"] is None
+
+
+@pytest.mark.parametrize("fresh_channel", [False, True])
+def test_opaque_revision_cannot_use_another_revisions_file_hash(tmp_path, fresh_channel):
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        raw = folder / f"demo-{channel}-patches-bundle.json"
+        write(raw, {**db.read_json(raw), "provider_digest": "new-revision"})
+        proof = folder / f"demo-{channel}-extraction.json"
+        fresh = fresh_channel and channel == "stable"
+        write(proof, {
+            **db.read_json(proof),
+            "file_hash": ("b" if fresh else "a") * 64,
+            "provider_digest": "new-revision" if fresh else "old-revision",
+            "attempted_at": "2026-01-01T00:00:00Z" if fresh else "2026-01-02T00:00:00Z",
+        })
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["file_hash"] == ("b" * 64 if fresh_channel else None)
+    assert bundle["metadata_status"] == ("verified" if fresh_channel else "unverified")
+
+
+def test_malformed_binary_hash_cannot_displace_verified_channel(tmp_path):
+    folder = fixture(tmp_path)
+    latest = folder / "demo-latest-extraction.json"
+    write(latest, {**db.read_json(latest), "file_hash": "truncated",
+                   "attempted_at": "2030-01-01T00:00:00Z"})
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["file_hash"] == "a" * 64
+    assert bundle["metadata_status"] == "verified"
+    assert bundle["channels"] == ["latest", "stable"]
+
+
+@pytest.mark.parametrize("difference", ["hash_case", "digest_spelling"])
+@pytest.mark.parametrize("latest_list", ["verified", "missing"])
+def test_equivalent_binary_uses_best_available_patch_list(tmp_path, difference, latest_list):
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        raw = folder / f"demo-{channel}-patches-bundle.json"
+        proof = folder / f"demo-{channel}-extraction.json"
+        patches = folder / f"demo-{channel}-patches-list.json"
+        status = db.read_json(proof)
+        if difference == "hash_case" and channel == "stable":
+            status["file_hash"] = status["file_hash"].upper()
+        if difference == "digest_spelling":
+            checksum = ("sha256:" if channel == "latest" else "") + "a" * 64
+            write(raw, {**db.read_json(raw), "provider_digest": checksum})
+        day = "01" if channel == "latest" else "02"
+        status["attempted_at"] = f"2026-02-{day}T00:00:00Z"
+        if channel == "stable":
+            payload = db.read_json(patches)
+            payload["patches"][0]["name"] = "Updated inventory"
+            write(patches, payload)
+            status["patch_list_hash"] = db.digest(patches.read_bytes())
+        if latest_list == "missing":
+            status["status"] = "runtime_parsing_failure"
+            if channel == "latest":
+                patches.unlink()
+        write(proof, status)
+
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["channels"] == ["latest", "stable"]
+    assert bundle["patch_list_available"]
+    assert bundle["metadata_status"] == ("verified" if latest_list == "verified" else "unverified")
+    item = db.read_json(directory / "history.json")[bundle["id"]]
+    assert [patch["name"] for patch in item["patches"]] == ["Updated inventory"]
+
+
+def test_hash_letter_case_cannot_displace_verified_channel(tmp_path):
+    folder = fixture(tmp_path)
+    latest = folder / "demo-latest-extraction.json"
+    proof = db.read_json(latest)
+    write(latest, {**proof, "status": "runtime_parsing_failure", "file_hash": "A" * 64,
+                   "attempted_at": "2030-01-01T00:00:00Z"})
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "verified"
+    assert bundle["patch_count"] == 1
+    assert bundle["patch_refresh_attempted_at"] == "2030-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("version", {"v": 1}), ("download_url", ["bad"]), ("download_url", "https://[broken"),
+    ("download_url", "bundle.rvp"), ("download_url", "file:///bundle.rvp"),
+    ("download_url", "https:///bundle.rvp"), ("download_url", "https://example.test:bad/bundle.rvp"),
+    ("bundle_type", {}), ("bundle_type", "Unknown"), ("provider_digest", {"value": "broken"}),
+    ("provider_digest", "\ud800"), ("description", "\ud800"), ("integrations", {"size": 1e999}),
+])
+def test_malformed_channel_metadata_does_not_interrupt_healthy_release(tmp_path, field, invalid):
+    folder = fixture(tmp_path)
+    latest = folder / "demo-latest-patches-bundle.json"
+    latest.write_text(json.dumps({**db.read_json(latest), field: invalid}), encoding="utf-8")
+    write(tmp_path / "internal/cache/history/releases.json", {
+        "https://github.com/owner/demo": {"v1": False}
+    })
+    directory, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["channels"] == ["stable"]
+    assert bundle["metadata_status"] == "verified"
+    missing = db.read_json(directory / "availability.json")["missing"]
+    assert any(row["channel"] == "latest" and row["reason"] == "invalid_bundle" for row in missing)
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("file_hash", "short"), ("patcher_runtime", ""), ("provider_digest", "sha256:" + "b" * 64),
+    ("patch_metadata_version", "v0"), ("extraction_status", "runtime_parsing_failure"),
+    ("patch_list_available", False),
+    ("patch_metadata_schema_version", float(db.PATCH_METADATA_SCHEMA_VERSION)),
+    ("patch_completeness_version", True),
+    ("provider_digest", "changed-opaque-token"), ("provider_digest", {"value": "broken"}),
+])
+def test_snapshot_only_bundle_requires_complete_verification(tmp_path, field, invalid):
+    folder = fixture(tmp_path)
+    directory, _ = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    path = directory / "history.json"
+    history = db.read_json(path)
+    for item in history.values():
+        item["bundle"][field] = invalid
+    write(path, history)
+    for raw in folder.glob("*-patches-bundle.json"):
+        raw.unlink()
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["need_patches_update"]
+    assert bundle["patch_count"] == 0
+
+
+@pytest.mark.parametrize("bad_fields", [
+    {"extraction_status": "runtime_parsing_failure"}, {"patcher_runtime": ""},
+])
+def test_snapshot_selects_the_alias_with_valid_proof(tmp_path, bad_fields):
+    folder = fixture(tmp_path)
+    directory, _ = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    path = directory / "history.json"
+    history = db.read_json(path)
+    good, = history.values()
+    alias = "0" * 24
+    history[alias] = {**good, "bundle": {**good["bundle"], "id": alias, **bad_fields}}
+    write(path, history)
+    for raw in folder.glob("*-patches-bundle.json"):
+        raw.unlink()
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "verified"
+    assert bundle["patch_count"] == 1
+
+
+def test_noninteger_schema_version_requires_reextraction(tmp_path):
+    fixture(tmp_path, metadata_schema_version=float(db.PATCH_METADATA_SCHEMA_VERSION))
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["need_patches_update"]
+
+
 def test_invalid_sidecar_shapes_remain_unverified(tmp_path):
     folder = fixture(tmp_path)
     for channel in ("latest", "stable"):
         write(folder / f"demo-{channel}-extraction.json", [])
     _, bundles = snapshot(tmp_path, db.build_database(tmp_path))
     assert bundles[0]["metadata_status"] == "unverified"
+
+
+@pytest.mark.parametrize("run_patches", [
+    {"version": "v0"}, {"version": "v1", "download_url": "https://example.test/old.rvp"}, None,
+])
+def test_latest_channel_ignores_run_metadata_for_a_different_artifact(tmp_path, run_patches):
+    folder = fixture(tmp_path)
+    write(tmp_path / "config/sources.json", {
+        "demo-latest": {"patches": "https://github.com/owner/demo", "latest": True},
+    })
+    raw = folder / "demo-latest-patches-bundle.json"
+    write(raw, {**db.read_json(raw), "is_prerelease": False})
+    if run_patches is not None:
+        run_patches = {**run_patches, "release_url": "https://example.test/obsolete"}
+    write(tmp_path / "internal/cache/bundle-run-metadata.json", {
+        "bundles": {"demo-latest": {"is_prerelease": True, "patches": run_patches}},
+    })
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["is_prerelease"] is False
+    assert bundle["release_url"] is None
+
+
+def test_channel_update_survives_an_interrupted_discovery_run(tmp_path):
+    folder = fixture(tmp_path)
+    source = "https://github.com/owner/demo"
+    write(tmp_path / "config/sources.json", {"demo-latest": {"patches": source, "latest": True}})
+    path = folder / "demo-latest-patches-bundle.json"
+    raw = db.read_json(path)
+    release_url = source + "/releases/tag/v1"
+    # Discovery writes each channel before replacing the run-wide metadata file.
+    write(path, {**raw, "release_url": release_url, "is_prerelease": False})
+    write(tmp_path / "internal/cache/bundle-run-metadata.json", {
+        "bundles": {"demo-latest": {"is_prerelease": True, "patches": {
+            "version": raw["version"], "download_url": raw["download_url"],
+            "release_url": source + "/releases/tag/old",
+        }}},
+    })
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert (bundle["release_url"], bundle["is_prerelease"]) == (release_url, False)
+    assert bundle["metadata_status"] == "verified"
+
+
+def test_channel_checkpoint_supplies_release_url_when_run_metadata_is_missing(tmp_path):
+    folder = fixture(tmp_path)
+    source = "https://github.com/owner/demo"
+    cached_url = source + "/releases/tag/v1"
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**db.read_json(path), "release_url": cached_url})
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert rows[0]["release_url"] == cached_url
+
+    newer_channel_url = source + "/releases/current-v1"
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**db.read_json(path), "release_url": newer_channel_url})
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert rows[0]["release_url"] == newer_channel_url
+
+    updated_url = source + "/releases/release-v1"
+    save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {source: [{
+        "tag_name": "v1", "html_url": updated_url,
+        "assets": [{"url": rows[0]["download_url"]}],
+    }]})
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert rows[0]["release_url"] == updated_url
 
 
 def test_latest_only_prerelease_survives_rebuild_without_run_metadata(tmp_path):
@@ -396,6 +943,346 @@ def test_fresh_checkout_preserves_legacy_integrations(tmp_path):
     assert restored["integrations"] == integration
 
 
+@pytest.mark.parametrize("change", ["deleted", "prerelease", "replacement"])
+def test_current_restore_respects_newer_release_selection(tmp_path, change):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    source = "https://github.com/owner/demo"
+    download = "https://example.test/" + ("new.rvp" if change == "replacement" else "demo.rvp")
+    releases = [] if change == "deleted" else [{
+        "tag_name": "v1", "prerelease": change == "prerelease",
+        "assets": [{"name": download.rsplit("/", 1)[-1], "browser_download_url": download}],
+    }]
+    save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {source: releases})
+    latest = folder / "demo-latest-patches-bundle.json"
+    latest.unlink(missing_ok=True)
+    stable = folder / "demo-stable-patches-bundle.json"
+    assert not stable.exists()
+    db.restore_catalog_cache(tmp_path)
+    assert not stable.exists()
+    if change == "prerelease":
+        assert db.read_json(latest)["is_prerelease"] is True
+    else:
+        assert not latest.exists()
+
+
+@pytest.mark.parametrize("step", ["discovery", "restore", "legacy-registry", "equivalent"])
+def test_current_channel_respects_republished_asset_digest(tmp_path, step):
+    folder = fixture(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    original_digest = "sha256:" + "a" * 64
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**db.read_json(path), "provider_digest": original_digest})
+    db.build_database(tmp_path)
+    source = "https://github.com/owner/demo"
+    asset = {
+        "name": "demo.rvp", "browser_download_url": "https://example.test/demo.rvp",
+        "digest": "A" * 64 if step == "equivalent" else "sha256:" + "b" * 64,
+    }
+    proof = folder / "demo-stable-extraction.json"
+    patches = folder / "demo-stable-patches-list.json"
+    retained = proof.read_bytes(), patches.read_bytes()
+    registry = save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {
+        source: [{"tag_name": "v1", "assets": [asset]}],
+    })
+    if step == "discovery":
+        assert not raw.exists()
+        return
+    if step == "equivalent":
+        assert raw.exists()
+        _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        assert bundles[0]["metadata_status"] == "verified"
+        assert bundles[0]["channels"] == ["latest", "stable"]
+        assert all(not row["is_latest"] for row in registry.values())
+    if step == "legacy-registry":
+        from scripts.history_files import write_index
+
+        row, = registry.values()
+        registered = tmp_path / row["cache_path"]
+        alias = registered.parent / "demo-release-stable-patches-bundle.json"
+        registered.rename(alias)
+        write_index(tmp_path / "internal/cache/history/sources.json", {
+            "demo-release-stable": {**row, "cache_path": alias.relative_to(tmp_path).as_posix()}
+        })
+    raw.unlink(missing_ok=True)
+    db.restore_catalog_cache(tmp_path)
+    assert raw.exists() == (step == "equivalent")
+    assert (proof.read_bytes(), patches.read_bytes()) == retained
+
+
+@pytest.mark.parametrize("missing_channel", [False, True])
+@pytest.mark.parametrize(("checksum", "matching"), [
+    ("sha256:" + "a" * 64, True), ("sha256:" + "b" * 64, False), ("opaque-tag", False),
+])
+@pytest.mark.parametrize("previous", [None, "  "])
+def test_new_provider_checksum_requires_known_binary(
+    tmp_path, missing_channel, checksum, matching, previous,
+):
+    folder = fixture(tmp_path)
+    for path in folder.glob("*-patches-bundle.json"):
+        write(path, {**db.read_json(path), "provider_digest": previous})
+    db.build_database(tmp_path)
+    channel = folder / "demo-stable-patches-bundle.json"
+    if missing_channel:
+        channel.unlink()
+    source = "https://github.com/owner/demo"
+    asset = {
+        "name": "demo.rvp", "browser_download_url": "https://example.test/demo.rvp",
+        "digest": checksum,
+    }
+    save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {
+        source: [{"tag_name": "v1", "assets": [asset]}],
+    })
+    if missing_channel:
+        db.restore_catalog_cache(tmp_path)
+    assert channel.is_file() == matching
+    if not matching:
+        return
+    assert db.read_json(channel)["provider_digest"] == checksum
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundles[0]["channels"] == ["latest", "stable"]
+    assert bundles[0]["metadata_status"] == "verified"
+
+
+@pytest.mark.parametrize("same_binary", [True, False])
+def test_current_restore_checks_selected_binary_without_provider_digest(tmp_path, same_binary):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    db.restore_catalog_cache(tmp_path)
+    history = tmp_path / "internal/cache/history"
+    proof = next(history.rglob("*-extraction.json"))
+    record = db.read_json(proof)
+    record["file_hash"] = record["file_hash"].upper() if same_binary else "b" * 64
+    write(proof, record)
+    current = folder / "demo-stable-patches-bundle.json"
+    current.unlink()
+    db.restore_catalog_cache(tmp_path)
+    assert current.exists() == same_binary
+    assert db.read_json(proof) == record
+
+
+@pytest.mark.parametrize(("status", "family", "expect_current"), [
+    ("runtime_parsing_failure", "ReVanced:v22", False),
+    ("runtime_parsing_failure", "ReVanced:V4", False),
+    ("verified", "Morphe:V1", True),
+])
+def test_channel_recovery_uses_hash_from_the_selected_artifact(
+    tmp_path, status, family, expect_current
+):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    db.restore_catalog_cache(tmp_path)
+    proof = next((tmp_path / "internal/cache/history").rglob("*-extraction.json"))
+    record = {**db.read_json(proof), "status": status, "bundle_type": family, "file_hash": "b" * 64}
+    write(proof, record)
+    current = folder / "demo-stable-patches-bundle.json"
+    current.unlink()
+    db.restore_catalog_cache(tmp_path)
+    assert current.exists() == expect_current
+    assert db.read_json(proof) == record
+
+
+@pytest.mark.parametrize("different_binary", [False, True])
+def test_current_restore_preserves_newer_extraction(tmp_path, different_binary):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    patches = folder / "demo-stable-patches-list.json"
+    proof = folder / "demo-stable-extraction.json"
+    current = db.read_json(patches)
+    current["patches"][0]["name"] = "Newly extracted patch"
+    write(patches, current)
+    status = db.read_json(proof)
+    status["patch_list_hash"] = db.digest(patches.read_bytes())
+    status["file_hash"] = "b" * 64 if different_binary else status["file_hash"].upper()
+    write(proof, status)
+    retained = patches.read_bytes(), proof.read_bytes()
+    raw.unlink()
+    db.restore_catalog_cache(tmp_path)
+    assert (patches.read_bytes(), proof.read_bytes()) == retained
+    assert raw.exists() == (not different_binary)
+
+
+@pytest.mark.parametrize("damaged", [b"{", b"null", b'{"status":"verified"}'])
+@pytest.mark.parametrize("location", ["channel", "history"])
+def test_incomplete_extraction_record_isolated_during_channel_restore(tmp_path, damaged, location):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    db.restore_catalog_cache(tmp_path)
+    current = folder / "demo-latest-patches-bundle.json"
+    other = folder / "demo-stable-patches-bundle.json"
+    current.unlink()
+    other.unlink()
+    if location == "channel":
+        proof = folder / "demo-latest-extraction.json"
+    else:
+        proof = next((tmp_path / "internal/cache/history").rglob("*-extraction.json"))
+    proof.write_bytes(damaged)
+    db.restore_catalog_cache(tmp_path)
+    assert proof.read_bytes() == damaged
+    assert not current.exists()
+    assert other.exists() == (location == "channel")
+
+
+@pytest.mark.parametrize("local_change", [
+    "none", "new_release", "new_digest", "invalid_family", "different_checksum", "unverified",
+    "no_proof",
+])
+def test_channel_restores_missing_patch_list_with_surviving_proof(tmp_path, local_change):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    proof = folder / "demo-stable-extraction.json"
+    patches = folder / "demo-stable-patches-list.json"
+    original = patches.read_bytes()
+    patches.unlink()
+    if local_change == "new_release":
+        write(raw, {**db.read_json(raw), "version": "v2", "download_url": "https://test/v2.rvp"})
+    elif local_change == "new_digest":
+        write(raw, {**db.read_json(raw), "provider_digest": "new-token"})
+    elif local_change == "invalid_family":
+        write(raw, {**db.read_json(raw), "bundle_type": {}})
+    elif local_change == "unverified":
+        write(proof, {**db.read_json(proof), "status": "runtime_parsing_failure"})
+    elif local_change == "different_checksum":
+        write(proof, {**db.read_json(proof), "patch_list_hash": "f" * 64})
+    elif local_change == "no_proof":
+        proof.unlink()
+    raw_bytes = raw.read_bytes()
+    proof_bytes = proof.read_bytes() if proof.exists() else None
+
+    db.restore_catalog_cache(tmp_path)
+
+    assert raw.read_bytes() == raw_bytes
+    assert (proof.read_bytes() if proof.exists() else None) == proof_bytes
+    if local_change == "none":
+        assert patches.read_bytes() == original
+    else:
+        assert not patches.exists()
+
+
+@pytest.mark.parametrize("case", ["truncated", "wrong_checksum", "newer_list"])
+def test_restore_existing_channel_list_respects_extraction_proof(tmp_path, case):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    patches = folder / "demo-stable-patches-list.json"
+    proof = folder / "demo-stable-extraction.json"
+    original = patches.read_bytes()
+    if case == "newer_list":
+        payload = db.read_json(patches)
+        payload["patches"][0]["name"] = "Newly extracted patch"
+        write(patches, payload)
+    else:
+        patches.write_bytes(b"{")
+    if case == "wrong_checksum":
+        write(proof, {**db.read_json(proof), "patch_list_hash": "b" * 64})
+    local = patches.read_bytes()
+    status = proof.read_bytes()
+
+    db.restore_catalog_cache(tmp_path)
+
+    assert patches.read_bytes() == (original if case == "truncated" else local)
+    assert proof.read_bytes() == status
+
+
+@pytest.mark.parametrize("damage", [b"{", b"null", b"{}", b"[]", b"\xff"])
+@pytest.mark.parametrize("proof_state", ["matching", "conflicting", "missing"])
+def test_damaged_channel_input_requires_matching_proof(tmp_path, damage, proof_state):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    expected = db.read_json(raw)
+    proof = folder / "demo-stable-extraction.json"
+    if proof_state == "conflicting":
+        write(proof, {**db.read_json(proof), "file_hash": "b" * 64})
+    elif proof_state == "missing":
+        proof.unlink()
+    patches = folder / "demo-stable-patches-list.json"
+    kept = patches.read_bytes(), proof.read_bytes() if proof.exists() else None
+    raw.write_bytes(damage)
+
+    db.restore_catalog_cache(tmp_path)
+
+    if proof_state == "matching":
+        restored = db.read_json(raw)
+        assert (restored["version"], restored["download_url"]) == (
+            expected["version"], expected["download_url"],
+        )
+    else:
+        assert raw.read_bytes() == damage
+    assert (patches.read_bytes(), proof.read_bytes() if proof.exists() else None) == kept
+
+
+def test_snapshot_restores_kotlin_patch_field_order_from_disk(tmp_path):
+    import shutil
+
+    folder = fixture(tmp_path)
+    patches = [
+        {"name": "Helper", "hidden": True},
+        {"name": "Public", "compatiblePackages": {"com.zeta": None, "com.alpha": ["1"]}},
+    ]
+    payload = {
+        "version": "v1", "patches": patches,
+        "metadata_schema_version": db.PATCH_METADATA_SCHEMA_VERSION,
+    }
+    original = json.dumps(payload, ensure_ascii=False, indent=4).encode()
+    for path in folder.glob("*-patches-list.json"):
+        path.write_bytes(original)
+        proof = path.with_name(path.name.replace("-patches-list.json", "-extraction.json"))
+        write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(original)})
+
+    first = db.build_database(tmp_path)
+    for path in folder.glob("*-patches-list.json"):
+        path.unlink()
+    db.restore_catalog_cache(tmp_path)
+
+    for channel in ("latest", "stable"):
+        assert (folder / f"demo-{channel}-patches-list.json").read_bytes() == original
+
+    shutil.rmtree(tmp_path / "internal/cache")
+    assert db.build_database(tmp_path) == first
+
+
+def test_current_restore_requires_bytes_matching_surviving_proof(tmp_path):
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    patches = folder / "demo-stable-patches-list.json"
+    original = patches.read_bytes()
+    patches.write_bytes(original.rstrip())
+    raw.unlink()
+    db.restore_catalog_cache(tmp_path)
+    assert raw.is_file()
+    assert patches.read_bytes() == original
+
+
+def test_interrupted_current_restore_retries_from_snapshot(tmp_path, monkeypatch):
+    from scripts import historical_cache
+
+    folder = fixture(tmp_path)
+    db.build_database(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    proof = folder / "demo-stable-extraction.json"
+    patches = folder / "demo-stable-patches-list.json"
+    for path in (raw, proof, patches):
+        path.unlink()
+    write_atomic = historical_cache.atomic_write
+
+    def interrupt(path, data):
+        write_atomic(path, data)
+        if path == patches:
+            raise InterruptedError
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(historical_cache, "atomic_write", interrupt)
+        with pytest.raises(InterruptedError):
+            db.restore_catalog_cache(tmp_path)
+    assert not raw.exists()
+    db.restore_catalog_cache(tmp_path)
+    assert db.read_json(raw)["version"] == "v1"
+    assert db.read_json(proof)["patch_list_hash"] == db.digest(patches.read_bytes())
+
+
 def test_snapshot_restore_preserves_new_discovery_results(tmp_path):
     import shutil
 
@@ -419,6 +1306,39 @@ def test_snapshot_restore_preserves_new_discovery_results(tmp_path):
         else:
             assert bundles[0]["channels"] == ["latest", "stable"]
             assert bundles[0]["release_status"] == status
+
+
+@pytest.mark.parametrize(("previous_flag", "status_value", "expect_dev"), [
+    (None, None, True), (False, None, True), (True, None, False),
+    (None, "no_matching_release", False),
+])
+def test_new_release_after_missing_snapshot(tmp_path, previous_flag, status_value, expect_dev):
+    fixture(tmp_path)
+    source = "https://gitlab.com/team/empty"
+    inventory = db.read_json(tmp_path / "config/sources.json")
+    cache = tmp_path / "internal/cache/bundles"
+    status = cache / "discovery-status.json"
+    write(status, {"empty-dev": "no_matching_release"})
+    url = source + "/release/preview.rvp"
+    release = {
+        "tag_name": "preview", "prerelease": True,
+        "assets": [{"name": "preview.rvp", "browser_download_url": url}],
+    }
+    previous = [] if previous_flag is None else [{**release, "prerelease": previous_flag}]
+    save_history(tmp_path, inventory, {source: previous})
+    db.build_database(tmp_path)
+
+    save_history(tmp_path, inventory, {source: [release]})
+    write(cache / "empty-patch-bundles/empty-dev-patches-bundle.json", {
+        "version": "preview", "download_url": url, "is_prerelease": True,
+    })
+    # A cache interruption can leave the new input without its discovery-status entry.
+    write(status, {} if status_value is None else {"empty-dev": status_value})
+    path, bundles = snapshot(tmp_path, db.build_database(tmp_path))
+    preview = next(bundle for bundle in bundles if bundle["download_url"] == url)
+    assert ("dev" in preview["channels"]) == expect_dev
+    missing = db.read_json(path / "availability.json")["missing"]
+    assert any(row["source_id"] == preview["source_id"] for row in missing) != expect_dev
 
 
 def test_fresh_checkout_preserves_known_missing_channels(tmp_path):
@@ -600,6 +1520,30 @@ def terminal_fixture(root):
     return folder
 
 
+@pytest.mark.parametrize("terminal", [True, False])
+def test_equivalent_binary_keeps_latest_retry_decision(tmp_path, terminal):
+    folder = terminal_fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-extraction.json"
+        status = db.read_json(path)
+        if channel == "stable":
+            status.update(
+                file_hash="A" * 64, attempted_at="2026-10-11T00:00:00Z", terminal=terminal
+            )
+            (folder / "demo-stable-patches-list.json").unlink()
+        else:
+            status["terminal"] = not terminal
+        write(path, status)
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["patch_list_available"]
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["patch_refresh_attempted_at"] == "2026-10-11T00:00:00Z"
+    assert bundle["extraction_terminal"] is terminal
+    assert bundle["need_patches_update"] is not terminal
+
+
 def test_terminal_rejection_survives_fresh_runner_restore_without_reporting_verified(tmp_path):
     from scripts.validate_database import validate
 
@@ -619,6 +1563,30 @@ def test_terminal_rejection_survives_fresh_runner_restore_without_reporting_veri
         assert statuses and all(s["terminal"] for s in statuses)
         assert all(s["runtime_config_hash"] == db.runtime_config_hash(tmp_path) for s in statuses)
     assert not snapshot(tmp_path, db.build_database(tmp_path))[1][0]["need_patches_update"]
+
+
+def test_build_checks_parser_once_and_requeues_after_compatibility_change(tmp_path, monkeypatch):
+    shim = tmp_path / "bundle-parser/src/main/java/compat/Reference.java"
+    shim.parent.mkdir(parents=True)
+    shim.write_text("original")
+    terminal_fixture(tmp_path)
+    parser_revision = db.parser_revision
+    revisions = []
+
+    def counted_revision(root):
+        revision = parser_revision(root)
+        revisions.append(revision)
+        return revision
+
+    monkeypatch.setattr(db, "parser_revision", counted_revision)
+    before = db.build_database(tmp_path)
+    assert snapshot(tmp_path, before)[1][0]["extraction_terminal"]
+    assert len(revisions) == 1
+    shim.write_text("modified")
+    after = db.build_database(tmp_path)
+    assert snapshot(tmp_path, after)[1][0]["need_patches_update"]
+    assert len(revisions) == 2
+    assert revisions[0] != revisions[1]
 
 
 def test_changed_runtime_configuration_or_availability_requeues_terminal_rejections(tmp_path):
@@ -657,10 +1625,267 @@ def test_replaced_artifact_requeues_terminal_rejection(tmp_path):
     assert bundle["need_patches_update"] and not bundle["extraction_terminal"]
 
 
-def test_unversioned_empty_placeholder_is_missing_metadata(tmp_path):
+def test_restore_does_not_turn_a_missing_inventory_into_an_empty_patch_list(tmp_path):
+    import shutil
+
     folder = fixture(tmp_path, verified=False)
+    for path in folder.glob("*-patches-list.json"):
+        write(path, {"version": "v1", "patches": [None]})
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "missing" and not bundle["patch_list_available"]
+
+    assert bundle["patch_metadata_version"] is None
+    # Older snapshots can carry the version from an unreadable patch inventory.
+    history = db.read_json(directory / "history.json")
+    history[bundle["id"]]["bundle"]["patch_metadata_version"] = "v1"
+    write(directory / "history.json", history)
+    cache = tmp_path / "internal/cache"
+    shutil.rmtree(cache)
+    db.restore_catalog_cache(tmp_path)
+    assert (folder / "demo-stable-patches-bundle.json").is_file()
+    assert not list(cache.rglob("*-patches-list.json"))
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert rows[0]["metadata_status"] == "missing" and not rows[0]["patch_list_available"]
+
+
+@pytest.mark.parametrize("description", [{"text": "Old format"}, False])
+def test_invalid_patch_description_cannot_publish_a_verified_inventory(tmp_path, description):
+    folder = fixture(tmp_path)
     for channel in ("latest", "stable"):
-        write(folder / f"demo-{channel}-patches-list.json", {"version": None, "patches": []})
+        path = folder / f"demo-{channel}-patches-list.json"
+        data = db.read_json(path)
+        data["patches"][0]["description"] = description
+        write(path, data)
+        proof_path = folder / f"demo-{channel}-extraction.json"
+        proof = db.read_json(proof_path)
+        write(proof_path, {**proof, "patch_list_hash": db.digest(path.read_bytes())})
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "missing"
+    assert not bundle["patch_list_available"] and bundle["need_patches_update"]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("damage", [
+    "description", "position_with_helper", "position_without_helper",
+])
+def test_invalid_patch_inventory_in_previous_snapshot_is_retryable(tmp_path, restore, damage):
+    import shutil
+
+    folder = fixture(tmp_path)
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    history = db.read_json(directory / "history.json")
+    item = history[rows[0]["id"]]
+    if damage == "description":
+        # Older builders accepted false as an empty description in their search index.
+        item["patches"][0]["description"] = False
+    else:
+        item["patch_positions"] = [17]
+        if damage == "position_with_helper":
+            item["internal_patches"] = [{"name": "Helper", "hidden": True}]
+    write(directory / "history.json", history)
+    shutil.rmtree(tmp_path / "internal/cache")
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=restore))
+    bundle, = rows
+    assert bundle["metadata_status"] == "missing"
+    assert not bundle["patch_list_available"] and bundle["need_patches_update"]
+    if restore:
+        assert (folder / "demo-stable-patches-bundle.json").is_file()
+        assert not list((tmp_path / "internal/cache").rglob("*-patches-list.json"))
+
+
+@pytest.mark.parametrize("invalid_json", [r'"\ud800"', "1e400"], ids=["surrogate", "overflow"])
+@pytest.mark.parametrize("origin", ["cache", "snapshot", "restored_snapshot"])
+def test_unpublishable_patch_option_is_retryable(tmp_path, invalid_json, origin):
+    import shutil
+
+    folder = fixture(tmp_path)
+
+    def damage(path, document, patch):
+        patch["options"] = [{"value": "INVALID_OPTION_VALUE"}]
+        payload = json.dumps(document).replace('"INVALID_OPTION_VALUE"', invalid_json)
+        path.write_bytes(payload.encode("utf-8"))
+
+    if origin == "cache":
+        for path in folder.glob("*-patches-list.json"):
+            document = db.read_json(path)
+            damage(path, document, document["patches"][0])
+            proof = path.with_name(path.name.replace("-patches-list.json", "-extraction.json"))
+            write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())})
+    else:
+        directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        path = directory / "history.json"
+        document = db.read_json(path)
+        damage(path, document, document[rows[0]["id"]]["patches"][0])
+        shutil.rmtree(tmp_path / "internal/cache")
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=origin == "restored_snapshot"))
+    bundle, = rows
+    assert bundle["metadata_status"] == "missing"
+    assert bundle["need_patches_update"] and not bundle["patch_list_available"]
+    if origin == "restored_snapshot":
+        assert not list((tmp_path / "internal/cache").rglob("*-patches-list.json"))
+
+
+@pytest.mark.parametrize("invalid", [r'"\ud800"', "1e400"], ids=["surrogate", "overflow"])
+@pytest.mark.parametrize("origin", ["cache", "snapshot", "restored_snapshot"])
+def test_unpublishable_extraction_record_keeps_patch_list_retryable(tmp_path, invalid, origin):
+    import shutil
+
+    folder = fixture(tmp_path)
+
+    def damage(path, document, record):
+        record["runtime_attempts"] = [{"runtime": "test", "status": "failed", "cause": "BAD"}]
+        path.write_bytes(json.dumps(document).replace('"BAD"', invalid).encode())
+
+    if origin == "cache":
+        for path in folder.glob("*-extraction.json"):
+            record = db.read_json(path)
+            damage(path, record, record)
+    else:
+        directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        path = directory / "history.json"
+        history = db.read_json(path)
+        damage(path, history, history[rows[0]["id"]]["bundle"])
+        shutil.rmtree(tmp_path / "internal/cache")
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=origin == "restored_snapshot"))
+    bundle, = rows
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["patch_list_available"] and bundle["need_patches_update"]
+    assert bundle["runtime_attempts"] == []
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("description", "\ud800"), ("integrations", {"size": float("inf")}),
+    ("provider_digest", "\ud800"),
+])
+def test_snapshot_restore_handles_unpublishable_release_metadata(tmp_path, field, invalid):
+    import shutil
+
+    fixture(tmp_path)
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    path = directory / "history.json"
+    history = db.read_json(path)
+    history[rows[0]["id"]]["bundle"][field] = invalid
+    path.write_text(json.dumps(history), encoding="utf-8")
+    shutil.rmtree(tmp_path / "internal/cache")
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path))
+    if field == "provider_digest":
+        assert bundles == []
+    else:
+        bundle, = bundles
+        assert bundle["metadata_status"] == "verified"
+        assert bundle[field] == ("" if field == "description" else None)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_invalid_snapshot_artifacts_preserve_healthy_sibling(tmp_path, restore):
+    import shutil
+
+    fixture(tmp_path)
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    history_path = directory / "history.json"
+    history = db.read_json(history_path)
+    identifier = rows[0]["id"]
+    item = history[identifier]
+    invalid_fields = [
+        ("version", ["v2"]), ("download_url", {"url": "https://test/v2.rvp"}),
+        ("download_url", "https://[broken"), ("source_id", {}),
+        ("bundle_type", ["Reseam"]),
+    ]
+    for number, (field, value) in enumerate(invalid_fields, start=2):
+        key = f"{number:024x}"
+        damaged = {**item["bundle"], "id": key, "version": f"v{number}", field: value}
+        history[key] = {**item, "bundle": damaged}
+    history["f" * 24] = {"bundle": None}
+    write(history_path, history)
+    shutil.rmtree(tmp_path / "internal/cache")
+
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=restore))
+    assert [(row["id"], row["version"], row["metadata_status"]) for row in bundles] == [
+        (identifier, "v1", "verified")
+    ]
+
+
+@pytest.mark.parametrize(("saved_channels", "expected"), [
+    (None, []), ("unstable", []), (["stable", {"invalid": True}], ["stable"]),
+])
+def test_channel_restore_uses_only_known_channel_names(tmp_path, saved_channels, expected):
+    import shutil
+
+    fixture(tmp_path)
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    history_path = directory / "history.json"
+    history = db.read_json(history_path)
+    identifier = rows[0]["id"]
+    history[identifier]["bundle"]["channels"] = saved_channels
+    write(history_path, history)
+    shutil.rmtree(tmp_path / "internal/cache")
+
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path))
+    bundle, = rows
+    assert (bundle["id"], bundle["channels"], bundle["metadata_status"]) == (
+        identifier, expected, "verified",
+    )
+
+
+def test_publishable_sibling_keeps_unicode_and_numeric_patch_options(tmp_path):
+    folder = fixture(tmp_path)
+    options = [{"label": "Rocket \U0001f680", "value": 1e200}]
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-patches-list.json"
+        document = db.read_json(path)
+        values = [{"value": "\ud800"}] if channel == "latest" else options
+        document["patches"][0]["options"] = values
+        path.write_bytes(json.dumps(document).encode())
+        proof = folder / f"demo-{channel}-extraction.json"
+        write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())})
+
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "verified"
+    item = db.read_json(directory / "history.json")[bundle["id"]]
+    assert item["patches"][0]["options"] == options
+
+
+@pytest.mark.parametrize("has_valid_sibling", [False, True])
+def test_invalid_publisher_fields_do_not_displace_valid_metadata(tmp_path, has_valid_sibling):
+    folder = fixture(tmp_path)
+    signature = "https://example.test/patches.asc"
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-patches-bundle.json"
+        valid = has_valid_sibling and channel == "stable"
+        write(path, {
+            **db.read_json(path),
+            "description": "Release notes" if valid else {"text": "Malformed"},
+            "signature_download_url": signature if valid else ["Malformed"],
+        })
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["description"] == ("Release notes" if has_valid_sibling else "")
+    assert bundle["signature_download_url"] == (signature if has_valid_sibling else None)
+    assert bundle["metadata_status"] == "verified"
+
+
+def test_damaged_channel_inventory_keeps_healthy_alias_publishable(tmp_path):
+    folder = fixture(tmp_path)
+    (folder / "demo-latest-patches-list.json").write_bytes(b"[" * 12_000)
+    _, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = rows
+    assert bundle["metadata_status"] == "verified" and bundle["patch_count"] == 1
+
+
+@pytest.mark.parametrize(("version", "patches"), [(None, []), ("", []), ("", [{"name": "Demo"}])])
+def test_invalid_inventory_version_is_missing_metadata(tmp_path, version, patches):
+    folder = fixture(tmp_path, verified=False)
+    inventory = {"version": version, "patches": patches}
+    for channel in ("latest", "stable"):
+        write(folder / f"demo-{channel}-patches-list.json", inventory)
     bundle = snapshot(tmp_path, db.build_database(tmp_path))[1][0]
     assert bundle["metadata_status"] == "missing"
     assert not bundle["patch_list_available"] and bundle["need_patches_update"]

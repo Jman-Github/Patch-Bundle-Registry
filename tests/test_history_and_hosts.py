@@ -9,13 +9,47 @@ from test_generate_database import fixture, snapshot, write
 
 from scripts import discover_releases as discovery
 from scripts import generate_database as db
-from scripts.git_hosts import auth_headers, endpoint, normalize_source
+from scripts.git_hosts import auth_headers, endpoint, normalize_source, track_release_repository
 from scripts.release_history import save_history
 
 
 @pytest.fixture(autouse=True)
 def isolate_release_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(discovery, "RELEASE_CACHE_FILE", tmp_path / "release_cache.json")
+
+
+@pytest.mark.parametrize("project", ["team/sub/patches", "team/releases"])
+def test_gitlab_release_endpoint_round_trips_to_its_configured_source(project, tmp_path):
+    source = "https://gitlab.com/" + project
+    api = endpoint(source, root=tmp_path)
+    assert normalize_source(api, tmp_path) == source
+    assert endpoint(api, root=tmp_path) == api
+
+
+@pytest.mark.parametrize("route", [
+    "/repos/team/releases", "/api/v3/repos/team/releases", "/api/v1/repos/team/releases",
+    "/api/v4/projects/team%2Freleases", "/api/v4/projects/team/releases", "/repositories/123",
+])
+def test_release_path_cursors_keep_the_repository_identity(route):
+    endpoint_url = "https://example.test" + route + "/releases"
+    identity = track_release_repository({}, endpoint_url)
+    expected = {"numeric": "123"} if route == "/repositories/123" else {"named": "team/releases"}
+    assert identity == expected
+    assert track_release_repository(identity, endpoint_url + "/cursor/older") == identity
+    other = endpoint_url.replace("team", "other").replace("123", "456")
+    with pytest.raises(ValueError, match="changed repository"):
+        track_release_repository(identity, other + "/cursor/older")
+
+
+def test_decoded_gitlab_subgroup_named_releases_keeps_its_repository(tmp_path):
+    project = "team/sub/releases/patches"
+    source = "https://gitlab.com/" + project
+    decoded = "https://gitlab.com/api/v4/projects/" + project + "/releases"
+    assert normalize_source(decoded, tmp_path) == source
+    identity = track_release_repository({}, endpoint(source, root=tmp_path))
+    assert track_release_repository(identity, decoded + "/cursor/older") == identity
+    with pytest.raises(ValueError, match="changed repository"):
+        track_release_repository({"named": "team/sub"}, decoded + "?page=2")
 
 
 def test_git_host_endpoints_and_token_scope(tmp_path, monkeypatch):
@@ -41,11 +75,12 @@ def test_git_host_endpoints_and_token_scope(tmp_path, monkeypatch):
         normalize_source("https://unconfigured.example.test/owner/repo", tmp_path)
 
 
-def test_all_release_pages_and_cached_pagination(monkeypatch):
+@pytest.mark.parametrize("keep_page_size", [True, False])
+def test_all_release_pages_and_cached_pagination(monkeypatch, keep_page_size):
     monkeypatch.setattr(discovery, "RELEASE_CACHE", {})
     seen = []
     first = "https://api.github.com/repos/owner/repo/releases"
-    second = first + "?page=2"
+    second = first + ("?per_page=100&page=2" if keep_page_size else "?page=2")
 
     def handler(request):
         seen.append(str(request.url))
@@ -69,15 +104,63 @@ def test_all_release_pages_and_cached_pagination(monkeypatch):
             ]
 
     asyncio.run(run())
-    assert seen == [first + "?per_page=100", second, first + "?per_page=100", second]
+    initial = first + "?per_page=100"
+    # A headerless 304 needs a fresh Link if the saved URL drops the page size.
+    assert seen == [initial, second, initial, *([] if keep_page_size else [initial]), second]
+
+
+@pytest.mark.parametrize("latest_channel", [False, True])
+def test_legacy_prerelease_and_stable_keep_separate_queue_priorities(tmp_path, latest_channel):
+    from scripts.release_history import mark_latest_history
+
+    source = "https://github.com/owner/demo"
+    fixture(tmp_path, verified=False)
+    registry = {}
+    inputs = {}
+    rows = [("stable", "v1", False, "2026-01-01"), ("preview", "v2", True, "2026-02-01")]
+    for key, version, prerelease, created_at in rows:
+        relative = f"internal/cache/history/{key}-patch-bundles/{key}-patches-bundle.json"
+        raw = {"version": version, "created_at": created_at, "download_url": source + f"/{key}.rvp"}
+        inputs[key] = raw
+        registry[key] = {"patches": source, "prerelease": prerelease, "cache_path": relative}
+    channels = {}
+    if latest_channel:
+        channels["demo-latest"] = {"patches": source, "latest": True}
+        channel = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+        preview = inputs["preview"]
+        write(channel / "demo-latest-patches-bundle.json", preview)
+        write(tmp_path / "config/sources.json", channels)
+        # A prior publication knew the file hash but only had the unclassified channel.
+        extraction = channel / "demo-latest-extraction.json"
+        write(extraction, {**preview, "file_hash": "a" * 64})
+        _, previous = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        prior, = previous
+        assert not prior["is_prerelease"]
+        extraction.unlink()
+
+    for key, raw in inputs.items():
+        write(tmp_path / registry[key]["cache_path"], raw)
+    mark_latest_history(tmp_path, registry, channels, observations={})
+    assert registry["stable"]["is_latest"]
+    assert registry["preview"]["is_latest"] == (not latest_channel)
+
+    if latest_channel:
+        write(tmp_path / "internal/cache/history/sources.json", registry)
+        _, published = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        assert sorted((row["version"], row["is_prerelease"]) for row in published) == [
+            ("v1", False), ("v2", True),
+        ]
+        assert next(row["id"] for row in published if row["version"] == "v2") == prior["id"]
 
 
 def test_history_is_published_without_replacing_channels_and_restores_on_fresh_runner(tmp_path):
     folder = fixture(tmp_path)
     inventory = db.read_json(tmp_path / "config/sources.json")
+    release_page = "https://github.com/owner/demo/releases/tag/v0"
     releases = [
         {
             "tag_name": "v0",
+            "html_url": release_page,
             "published_at": "2025-01-01T00:00:00Z",
             "assets": [{"browser_download_url": "https://example.test/v0.rvp"}],
         },
@@ -94,6 +177,7 @@ def test_history_is_published_without_replacing_channels_and_restores_on_fresh_r
     bundles = db.read_json(snapshot / "bundles.json")
     historical = next(b for b in bundles if b["version"] == "v0")
     assert historical["channels"] == []
+    assert historical["release_url"] == release_page
     assert historical["need_patches_update"]
     assert next(b for b in bundles if b["version"] == "v1")["is_latest"]
     identifier = historical["legacy_id"]
@@ -102,8 +186,35 @@ def test_history_is_published_without_replacing_channels_and_restores_on_fresh_r
     db.restore_catalog_cache(tmp_path)
     second = db.build_database(tmp_path)
     bundles = db.read_json(tmp_path / "database" / second["snapshot"] / "bundles.json")
-    assert next(b for b in bundles if b["version"] == "v0")["legacy_id"] == identifier
+    restored = next(b for b in bundles if b["version"] == "v0")
+    assert restored["legacy_id"] == identifier
+    assert restored["release_url"] == release_page
     assert db.read_json(tmp_path / "internal/cache/history/sources.json")
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "modern"])
+def test_history_reconciliation_uses_version_and_url_from_the_same_artifact(tmp_path, legacy):
+    folder = fixture(tmp_path)
+    source = "https://github.com/owner/demo"
+    url = source + ("/v1.jar" if legacy else "/v1.rvp")
+    inventory = {"demo-stable": {"patches": source}}
+    write(tmp_path / "config/sources.json", inventory)
+    raw = folder / "demo-stable-patches-bundle.json"
+    metadata = (
+        {"version": "wrapper-tag", "patches": {"version": "v1", "url": url}}
+        if legacy else
+        {"version": "v1", "download_url": url, "patches": {"version": "old", "url": "old.jar"}}
+    )
+    write(raw, metadata)
+    registry = save_history(tmp_path, inventory, {
+        source: [{"tag_name": "v1", "assets": [{"browser_download_url": url}]}],
+    })
+    assert raw.is_file()
+    assert not next(iter(registry.values()))["is_latest"]
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert (bundle["version"], bundle["download_url"]) == ("v1", url)
+    assert bundle["channels"] == ["stable"]
 
 
 def test_history_retries_survive_catalog_roundtrip(tmp_path):
@@ -209,13 +320,17 @@ def test_history_merge_preserves_current_legacy_integrations(tmp_path):
     assert bundles[0]["integrations"] == integrations
 
 
-def test_release_redirect_does_not_forward_token_to_another_host():
+@pytest.mark.parametrize("destination", [
+    "https://other.test/releases", "https://gitlab.com:8443/releases",
+    "http://gitlab.com/releases", "https://user@gitlab.com/releases",
+])
+def test_release_redirect_rejects_changed_authority(destination):
     seen = []
 
     def handler(request):
         seen.append((request.url.host, request.headers.get("private-token")))
         if request.url.host == "gitlab.com":
-            return httpx.Response(302, headers={"location": "https://other.test/releases"})
+            return httpx.Response(302, headers={"location": destination})
         return httpx.Response(200, json=[])
 
     async def run():
@@ -229,6 +344,23 @@ def test_release_redirect_does_not_forward_token_to_another_host():
 
     asyncio.run(run())
     assert seen == [("gitlab.com", "scoped-token")]
+
+
+def test_release_redirect_accepts_an_equivalent_https_authority():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"location": "https://GITLAB.COM:443/canonical"})
+        return httpx.Response(200, json=[])
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await discovery._get_with_retries(client, "https://gitlab.com/releases", {})
+
+    asyncio.run(run())
+    assert seen == ["/releases", "/canonical"]
 
 
 def test_github_discovery_honors_scoped_token(monkeypatch):
@@ -392,7 +524,12 @@ def test_latest_history_replacement_is_not_covered_by_a_stale_channel_pointer(
         },
     )
     assert next(iter(registry.values()))["is_latest"]
+    # A partial cache restore can reintroduce a superseded current-channel file.
+    stale = tmp_path / "internal/cache/bundles/demo-patch-bundles/demo-stable-patches-bundle.json"
+    write(stale, {"version": "v1", "download_url": "https://example.test/demo.rvp"})
     _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundles[0]["channels"] == []
+    assert bundles[0]["import_urls"] == {}
     assert bundles[0]["is_latest"] and bundles[0]["need_patches_update"]
     assert bundles[0]["download_url"] == replacement["browser_download_url"]
     assert bundles[0]["provider_digest"] == replacement.get("digest")
@@ -472,6 +609,48 @@ def test_removed_prerelease_cannot_return_through_history_or_fresh_checkout(tmp_
     assert bundles == []
     assert db.read_json(restored / "releases.json") == {source: {}}
     assert save_history(tmp_path, inventory, {}) == {}
+
+
+@pytest.mark.parametrize("canonical_exists", [False, True])
+@pytest.mark.parametrize("available", [False, True])
+def test_inventory_reconciles_legacy_channel_inputs(tmp_path, canonical_exists, available):
+    folder = fixture(tmp_path)
+    raw = folder / "demo-stable-patches-bundle.json"
+    legacy = folder / "demo-stable.json"
+    shutil.copyfile(raw, legacy)
+    if not canonical_exists:
+        raw.unlink()
+    proof = folder / "demo-stable-extraction.json"
+    before = proof.read_bytes()
+    inventory = db.read_json(tmp_path / "config/sources.json")
+
+    release = {
+        "tag_name": "v1", "prerelease": False,
+        "assets": [{"browser_download_url": "https://example.test/demo.rvp"}],
+    }
+    releases = [release] if available else []
+    save_history(tmp_path, inventory, {"https://github.com/owner/demo": releases})
+
+    assert raw.exists() == (canonical_exists and available)
+    assert legacy.exists() == available
+    assert proof.read_bytes() == before
+
+
+def test_retiring_a_legacy_pointer_does_not_promote_its_shadowed_copy(tmp_path):
+    folder = fixture(tmp_path)
+    canonical = folder / "demo-stable-patches-bundle.json"
+    original = db.read_json(canonical)
+    shadowed = folder / "demo-stable-patches.json"
+    canonical.rename(shadowed)
+    selected = folder / "demo-stable.json"
+    write(selected, {**original, "version": "removed"})
+    source = "https://github.com/owner/demo"
+    save_history(tmp_path, db.read_json(tmp_path / "config/sources.json"), {source: [{
+        "tag_name": original["version"], "assets": [{"url": original["download_url"]}],
+    }]})
+    assert not selected.exists()
+    assert not shadowed.exists()
+    assert (folder / "demo-stable-extraction.json").is_file()
 
 
 def test_empty_release_list_only_retires_the_successfully_checked_source(tmp_path):

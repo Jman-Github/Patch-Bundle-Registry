@@ -22,7 +22,7 @@ def document():
             "created_at": date,
             "description": f"Notes {version}",
             "download_url": f"https://api.revanced.app/v5/patches-{version}.rvp",
-            "signature_download_url": f"https://api.revanced.app/v5/patches-{version}.rvp.asc",
+            "signature_download_url": f"https://cdn.example.test/signatures/{version}-signed.rvp.asc",
             "prerelease": prerelease,
         }
     return [
@@ -108,6 +108,72 @@ def test_invalid_api_inventory_is_not_cached(state, mutation):
     assert not (state / "release-pages").exists()
 
 
+def test_invalid_history_wrapper_preserves_cached_inventory(state):
+    rows = document()
+    cached = {"etag": '"previous"', "releases": release_inventory(rows)}
+    discovery.RELEASE_CACHE[HISTORY_URL] = cached
+    payload = {**rows[0], "releases": None}
+
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(ValueError):
+                await discovery.get_latest_release(client, OFFICIAL_SOURCE, False)
+
+    asyncio.run(run())
+    assert discovery.RELEASE_CACHE[HISTORY_URL] == cached
+    assert not (state / "release-pages").exists()
+
+
+@pytest.mark.parametrize("reuse_older_page", [False, True])
+def test_latest_only_response_cannot_replace_release_history(state, reuse_older_page):
+    rows = document()
+    latest = rows[0]
+    cached = {
+        "etag": '"previous"', "response_url": HISTORY_URL,
+        "releases": release_inventory([latest] if reuse_older_page else rows),
+    }
+    discovery._write_release_checkpoint(discovery.RELEASE_CACHE_FILE, {HISTORY_URL: cached})
+    discovery.RELEASE_CACHE = discovery._load_release_cache()
+
+    def handler(request):
+        if reuse_older_page and request.headers.get("If-None-Match"):
+            return httpx.Response(304)
+        return httpx.Response(200, json=latest, headers={"ETag": '"latest"'})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError, match="history"):
+                await discovery._fetch_releases(client, HISTORY_URL)
+
+    asyncio.run(run())
+    assert discovery._load_release_cache()[HISTORY_URL] == cached
+    assert not (state / "release-pages").exists()
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_one_release_history_list_can_be_revalidated(state, wrapped):
+    rows = document()[:1]
+    validators = []
+
+    def handler(request):
+        validators.append(request.headers.get("If-None-Match"))
+        if validators[-1]:
+            return httpx.Response(304)
+        payload = {"releases": rows} if wrapped else rows
+        return httpx.Response(200, json=payload, headers={"ETag": '"one"'})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                discovery.RELEASE_CACHE = discovery._load_release_cache()
+                result = await discovery._fetch_releases(client, HISTORY_URL)
+                assert result == release_inventory(rows)
+
+    asyncio.run(run())
+    assert validators == [None, '"one"']
+
+
 def test_release_inventory_supports_dict_and_omitted_signatures():
     single = {
         "version": "6.2.1",
@@ -172,6 +238,7 @@ def test_discovery_publishes_api_channels_and_full_history(state, monkeypatch):
     )
     assert asyncio.run(discovery.main()) == 0
     assert requests == [HISTORY_URL]
+    signatures = {"v" + row["version"]: row["signature_download_url"] for row in document()}
     for channel, version in [
         ("stable", "v6.2.1"), ("dev", "v6.3.0-dev.1"), ("latest", "v6.3.0-dev.1"),
     ]:
@@ -183,17 +250,21 @@ def test_discovery_publishes_api_channels_and_full_history(state, monkeypatch):
         assert raw["description"] == f"Notes {version[1:]}"
         assert raw["bundle_type"] == "ReVanced:v22"
         assert raw["download_url"].startswith("https://api.revanced.app/v5/patches-")
-        assert raw["signature_download_url"].endswith(".asc")
+        assert raw["signature_download_url"] == signatures[version]
     archive = json.loads((cache / "history/archive.json").read_text())
     assert len(archive["releases"]) == 3
     historical = json.loads((cache / "history/sources.json").read_text())
     assert len(historical) == 3
+    for row in historical.values():
+        raw = json.loads((state / row["cache_path"]).read_bytes())
+        assert raw["signature_download_url"] == signatures[raw["version"]]
     assert json.loads((cache / "release-checks.json").read_text()) == {CANONICAL_SOURCE: True}
 
 
 @pytest.mark.parametrize(("old_id", "current_id"), [(789, 999), (999, 789)])
+@pytest.mark.parametrize("removed_before_migration", [False, True])
 def test_api_migration_keeps_current_identity_after_git_release_recreation(
-    tmp_path, old_id, current_id,
+    tmp_path, old_id, current_id, removed_before_migration,
 ):
     (tmp_path / "config").mkdir()
     inventory = {"revanced": {"patches": OFFICIAL_SOURCE}}
@@ -201,6 +272,8 @@ def test_api_migration_keeps_current_identity_after_git_release_recreation(
     for upstream_id in (old_id, current_id):
         row["id"] = upstream_id
         reconcile_archive(tmp_path, inventory, {CANONICAL_SOURCE: [row]})
+    if removed_before_migration:
+        reconcile_archive(tmp_path, inventory, {CANONICAL_SOURCE: []})
     del row["id"]
 
     archive = reconcile_archive(tmp_path, inventory, {CANONICAL_SOURCE: [row]})

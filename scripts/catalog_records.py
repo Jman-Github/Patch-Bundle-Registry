@@ -10,6 +10,16 @@ def encode(value):
     ).encode()
 
 
+def release_bundle_links(bundles):
+    return {
+        "bundle_ids": sorted(bundles),
+        "runtimes": sorted(
+            {b["patcher_runtime"] for b in bundles.values() if b.get("patcher_runtime")}
+        ),
+        "bundle_types": sorted({b["bundle_type"] for b in bundles.values()}),
+    }
+
+
 def catalog_records(root):
     manifest = json.loads((root / "database/manifest.json").read_text(encoding="utf-8"))
     base = root / "database" / manifest["snapshot"]
@@ -93,22 +103,12 @@ def catalog_records(root):
     archive_path = root / "internal/cache/history/archive.json"
     archive = json.loads(archive_path.read_text(encoding="utf-8")) if archive_path.exists() else {}
     bundles_by_release = {}
-    for value in bundles.values():
-        bundles_by_release.setdefault((value["source_id"], value["version"]), []).append(value)
+    for identifier, bundle in bundles.items():
+        release = bundle["source_id"], bundle["version"]
+        bundles_by_release.setdefault(release, {})[identifier] = bundle
     for key, row in archive.get("releases", {}).items():
-        matching = bundles_by_release.get((row["source_id"], row["version"]), [])
-        add(
-            "history_release",
-            key,
-            {
-                **row,
-                "bundle_ids": [value["id"] for value in matching],
-                "runtimes": sorted(
-                    {value["patcher_runtime"] for value in matching if value.get("patcher_runtime")}
-                ),
-                "bundle_types": sorted({value["bundle_type"] for value in matching}),
-            },
-        )
+        matching = bundles_by_release.get((row["source_id"], row["version"]), {})
+        add("history_release", key, {**row, **release_bundle_links(matching)})
     for key, row in archive.get("sources", {}).items():
         add("history_source", key, row)
     return manifest, records

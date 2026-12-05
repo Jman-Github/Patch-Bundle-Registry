@@ -36,6 +36,35 @@ class ReseamPatchParserTest {
         assertEquals(true, option["default"]?.jsonPrimitive?.boolean)
     }
 
+    @Test fun declaredPatchCountMustMatchTheInventory() {
+        fun payload(count: String) = inspection().replace("\"problem\":", "\"patch_count\":$count,\"problem\":")
+        assertEquals("verified", parseReseamInspection(payload("0"), "hash", "runtime").status)
+        for (count in listOf("2147483648", "\"0\"", "{}", "1")) {
+            assertFailsWith<IncompletePatchInventory>(count) {
+                parseReseamInspection(payload(count), "hash", "runtime")
+            }
+        }
+    }
+
+    @Test fun quotedInspectorFlagsAreRejected() {
+        for ((key, flag) in listOf("hidden" to false, "enabled_by_default" to true, "required" to false)) {
+            val invalid = patch.replace("\"$key\":$flag", "\"$key\":\"$flag\"")
+            assertFailsWith<IllegalArgumentException>(key) {
+                parseReseamInspection(inspection("[$invalid]"), "hash", "runtime")
+            }
+        }
+    }
+
+    @Test fun rejectsUnpublishableOptionsAndPublisherText() {
+        val output = inspection("[$patch]")
+        for (invalid in listOf(
+            output.replace(""""value":true""", """"value":1e400"""),
+            output.replace("Example", """\ud800""")
+        )) {
+            assertFailsWith<IllegalArgumentException> { parseReseamInspection(invalid, "hash", "runtime") }
+        }
+    }
+
     @Test fun emptyCatalogAndHiddenDependenciesAreHandled() {
         assertEquals(0, parseReseamInspection(inspection(), "hash", "runtime").patches?.size)
         val hidden = patch.replace("\"hidden\":false", "\"hidden\":true").replace("example.ads", "example.hidden")

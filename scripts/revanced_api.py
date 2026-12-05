@@ -1,7 +1,7 @@
 """Adapt the official ReVanced API inventory to the shared release pipeline."""
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 OFFICIAL_SOURCE = "https://github.com/ReVanced/revanced-patches"
 GIT_RELEASES_URL = "https://api.github.com/repos/ReVanced/revanced-patches/releases"
@@ -9,13 +9,17 @@ HISTORY_URL = "https://api.revanced.app/v5/patches/history/prerelease"
 LATEST_URL = "https://api.revanced.app/v5/patches"
 
 
-def release_inventory(document):
-    """The prerelease history includes both stable and prerelease releases."""
+def release_inventory(document, *, require_history=False):
+    """Adapt a history list or, for latest-release callers, a single release."""
     if isinstance(document, list):
         rows = document
     elif isinstance(document, dict):
-        if isinstance(document.get("releases"), list):
+        if "releases" in document:
             rows = document["releases"]
+            if not isinstance(rows, list):
+                raise ValueError("ReVanced history must contain a release list")
+        elif require_history:
+            raise ValueError("ReVanced history must contain a release list")
         elif "version" in document:
             rows = [document]
         else:
@@ -52,7 +56,7 @@ def release_inventory(document):
             or not parsed.netloc
             or parsed.username
             or parsed.password
-            or not parsed.path.lower().endswith((".rvp", ".jar"))
+            or not unquote(parsed.path).lower().endswith((".rvp", ".jar"))
         ):
             raise ValueError("Invalid ReVanced bundle download URL")
         assets = [{
@@ -69,7 +73,7 @@ def release_inventory(document):
                 or not sig_parsed.netloc
                 or sig_parsed.username
                 or sig_parsed.password
-                or not sig_parsed.path.lower().endswith(".asc")
+                or not unquote(sig_parsed.path).lower().endswith(".asc")
             ):
                 raise ValueError("Invalid ReVanced release signature download URL")
             assets.append({

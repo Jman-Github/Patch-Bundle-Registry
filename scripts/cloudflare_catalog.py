@@ -36,6 +36,13 @@ from scripts.cloudflare_storage import (
 from scripts.extraction_policy import is_internal_patch
 from scripts.git_hosts import normalize_source
 from scripts.refresh_issues import read_issues
+from scripts.release_assets import (
+    canonical_bundle_type,
+    catalog_file_hash,
+    provider_confirms_hash,
+    provider_digest_key,
+    valid_file_hash,
+)
 from scripts.source_cleanup import clean_inputs, clean_snapshots, configured_sources, filter_records
 from scripts.source_policy import disabled_sources, source_channels
 
@@ -44,6 +51,33 @@ D1_CLEANUP_BATCH_SIZE = 1000
 D1_CLEANUP_SCAN_SIZE = 10_000
 D1_WRITE_BATCH_SIZE = 1000
 D1_CLEANUP_INTERVAL_SECONDS = 1.0
+
+
+def bundle_artifact_changed(previous, current):
+    """Decide whether retained patches belong to the artifact now using this bundle ID."""
+    family = canonical_bundle_type(previous.get("bundle_type"))
+    if family and family != canonical_bundle_type(current.get("bundle_type")):
+        return True
+
+    old_digest = provider_digest_key(previous.get("provider_digest"))
+    new_digest = provider_digest_key(current.get("provider_digest"))
+    old_observation = catalog_file_hash(previous)
+    new_observation = catalog_file_hash(current)
+    old_hash = old_digest if valid_file_hash(old_digest) else old_observation
+    new_hash = new_digest if valid_file_hash(new_digest) else new_observation
+    if old_digest and new_digest and old_digest != new_digest:
+        # An opaque provider revision can change even when a fresh download is identical.
+        observed_revision = provider_digest_key(current.get("extracted_provider_digest"))
+        same_bytes = (
+            observed_revision == new_digest and provider_confirms_hash(old_hash, new_observation)
+        )
+        if not same_bytes and not provider_confirms_hash(new_digest, old_hash):
+            return True
+    if old_hash is not None and new_hash is not None:
+        return old_hash.lower() != new_hash.lower()
+    old_url = previous.get("download_url")
+    new_url = current.get("download_url")
+    return bool(old_url and new_url and old_url != new_url)
 
 
 def document_files(document):
@@ -655,28 +689,37 @@ class Cloud:
                 for (kind, key), row in records.items()
                 if kind == "bundle" and row.get("metadata_status") == "verified"
             }
-            public_inventories = {
-                key
-                for key in verified_inventories
-                if (
-                    records["bundle", key].get("patch_completeness_version", 0) >= 4
-                    or (
-                        records["bundle", key].get("bundle_type") == "Reseam"
-                        and records["bundle", key].get("patch_completeness_version", 0) >= 1
-                    )
-                )
+            replacements = {
+                key for (kind, key), bundle in records.items()
+                if kind == "bundle" and (kind, key) in previous_data
+                and bundle_artifact_changed(previous_data[kind, key], bundle)
             }
+            public_inventories = replacements.copy()
+            for key in verified_inventories:
+                bundle = records["bundle", key]
+                completeness = bundle.get("patch_completeness_version", 0)
+                if (
+                    "extracted_patch_count" in bundle or completeness >= 4
+                    or (bundle.get("patch_count") == 0 and completeness >= 2)
+                    or (bundle.get("bundle_type") == "Reseam" and completeness >= 1)
+                ):
+                    public_inventories.add(key)
+            replace_associations = verified_inventories | replacements
             superseded_patches, superseded_associations = set(), set()
             for key, row in previous_data.items():
                 if key in records:
                     continue
                 if key[0] == "patch" and (
                     row["bundle_id"] in public_inventories or is_internal_patch(row)
+                    or (
+                        row["bundle_id"] in verified_inventories
+                        and row.get("metadata_status") in ("stale", "unverified", "missing")
+                    )
                 ):
                     superseded_patches.add(key[1])
                 elif key[0] == "patch_package":
                     patch = records.get(("patch", row["patch_id"]))
-                    if patch is not None and patch["bundle_id"] in verified_inventories:
+                    if patch is not None and patch["bundle_id"] in replace_associations:
                         superseded_associations.add(key[1])
             # Retain upstream release deletions for configured (including disabled) sources.
             # Removing the source itself is an explicit purge.
@@ -700,10 +743,9 @@ class Cloud:
                 records[key] = row
             for key, row in previous_data.items():
                 if key[0] == "history_release" and key in records:
-                    for field in ("bundle_ids", "runtimes", "bundle_types"):
-                        records[key][field] = sorted(
-                            set(records[key].get(field, [])) | set(row.get(field, []))
-                        )
+                    records[key]["bundle_ids"] = sorted(
+                        set(records[key].get("bundle_ids", [])) | set(row.get("bundle_ids", []))
+                    )
             records = filter_records(ROOT, reconcile_retained_records(records))
             for key, row in records.items():
                 if key[0] == "bundle":

@@ -10,12 +10,17 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+try:
+    from scripts.extraction_policy import parser_revision
+except ModuleNotFoundError:
+    from extraction_policy import parser_revision
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(command, timeout=180):
     return subprocess.run(  # noqa: S603 - explicit Java/Javac argument arrays, never a shell
-        command, check=True, capture_output=True, text=True, timeout=timeout
+        command, cwd=ROOT, check=True, capture_output=True, text=True, timeout=timeout
     )
 
 
@@ -97,8 +102,8 @@ public class PatchKt {
             jar.write(classes / "fixture/BundleMarker.class", "fixture/BundleMarker.class")
             jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n\n")
         fixture_config = {
-            # Windows JVM startup can take over two seconds for a crash/restart pair.
-            "worker": {"timeout_seconds": 6, "max_heap": "128m"},
+            # Allow for JVM startup in functional fixtures. Deadline cases set their own budget.
+            "worker": {"timeout_seconds": 30, "max_heap": "128m"},
             "runtimes": [
                 {
                     "id": "unavailable",
@@ -135,7 +140,10 @@ public class PatchKt {
             "morphe": {"available": True, "classpath": str(runtime_jar)},
         }
 
-        def extract(path, label, definition=fixture_config, runtimes=runtime_manifest):
+        def extract(
+            path, label, definition=fixture_config, runtimes=runtime_manifest, *, names=False,
+            timeout=180,
+        ):
             cfg, manifest, output = (
                 folder / "config.json",
                 folder / "runtimes.json",
@@ -146,6 +154,7 @@ public class PatchKt {
             run(
                 [
                     java,
+                    "-Dcatalog.diagnostics.directory=" + str(folder / "diagnostics"),
                     "-Dcatalog.runtime.config=" + str(cfg),
                     "-Dcatalog.runtime.manifest=" + str(manifest),
                     "-cp",
@@ -155,12 +164,30 @@ public class PatchKt {
                     str(path),
                     "legacy" if path.suffix == ".jar" else "modern",
                     str(output),
-                ]
+                    *(["--patch-names"] if names else []),
+                ],
+                timeout=timeout,
             )
             result = json.loads(output.read_text())
             results.append({"case": label, **result})
             print(label + ": " + json.dumps(result))
             return result
+
+        release_fixtures = ROOT / "bundle-parser/src/test/fixtures/release"
+        expected_revision = parser_revision(ROOT)
+        for filename, name in (
+            ("legacy.jar", "Registry legacy fixture"),
+            ("modern.rvp", "Registry modern fixture"),
+            ("morphe.mpp", "Registry Morphe fixture"),
+            ("signed.reseam", "Registry Reseam fixture"),
+        ):
+            result = extract(release_fixtures / filename, filename, config, installed, names=True)
+            if result["parser_revision"] != expected_revision:
+                raise RuntimeError("Parser revision differs from the catalog generator")
+            if (result["status"], result["patch_count"], result["patch_names"]) != (
+                "verified", 1, [name]
+            ):
+                raise RuntimeError(f"Installed parser failed {filename}: {result}")
 
         assert extract(artifact, "unavailable runtime falls back")["status"] == "verified"
         # Exercise the repaired, installed legacy runtime without another fallback
@@ -400,15 +427,15 @@ public class PatchKt {
             ),
             (
                 "hung worker deadline",
-                "Thread.sleep(10000); return List.of(new Patch());",
+                "Thread.sleep(60000); return List.of(new Patch());",
                 "runtime_timeout",
                 1,
                 None,
             ),
             (
                 "retry shares original deadline",
-                "if (attempt == 1) { Thread.sleep(3000); System.exit(7); } "
-                "Thread.sleep(10000); return List.of(new Patch());",
+                "Thread.sleep(6100); if (attempt == 1) System.exit(7); "
+                "return List.of(new Patch());",
                 "runtime_timeout",
                 2,
                 None,
@@ -431,13 +458,18 @@ public class PatchKt {
             settings = dict(fixture_config["worker"])
             if restarts is not None:
                 settings["restart_attempts"] = restarts
-            if label == "retry shares original deadline":
-                # Allow both JVMs to start on a busy runner. A reset deadline
-                # would still exceed the elapsed-time assertion below.
+            if label == "hung worker deadline":
                 settings["timeout_seconds"] = 6
-            started = time.monotonic()
-            result = extract(artifact, label, {**fixture_config, "worker": settings})
-            elapsed = time.monotonic() - started
+            elif label == "retry shares original deadline":
+                # Both attempts fit individually, but their sleeps alone exceed the
+                # shared budget. Resetting it on retry would let the fixture succeed.
+                settings["timeout_seconds"] = 12
+            # The outer deadline includes CLI startup and teardown. Keep it well inside
+            # the simulated hang so a worker that ignores its six-second budget fails.
+            result = extract(
+                artifact, label, {**fixture_config, "worker": settings},
+                timeout=30 if label == "hung worker deadline" else 180,
+            )
             assert result["status"] == status, result
             # The unavailable compatible runtime prevents a permanent rejection.
             assert not result["terminal"], result
@@ -448,9 +480,6 @@ public class PatchKt {
                 terminal = extract(artifact, "all compatible runtimes reject", only_working)
                 assert terminal["terminal"] and terminal["status"] == "runtime_parsing_failure"
                 assert int(marker.read_text()) == 1
-            if status == "runtime_timeout":
-                # Includes the parent CLI startup, but not another full worker timeout.
-                assert elapsed < settings["timeout_seconds"] + 1.5, (label, elapsed)
         # Use a JVM executable as a portable native-process fixture. Its default
         # classpath supplies the CLI's "bundle" command without changing launch arguments.
         native_artifact = folder / "fixture.reseam"

@@ -3,6 +3,7 @@
 from datetime import timedelta
 
 import httpx
+import pytest
 from test_app_catalog import NOW, play, prepare
 from test_generate_database import write
 
@@ -130,6 +131,12 @@ def test_fresh_package_handoff_avoids_reading_patch_history_and_excludes_removed
             }
         },
     )
+    write(tmp_path / "internal/cache/history/sources.json", {"removed-stable": {
+        "patches": "https://retired.example/owner/removed",
+        "cache_path": (
+            "internal/cache/history/removed-patch-bundles/removed-stable-patches-bundle.json"
+        ),
+    }})
     read = metadata.read_json
 
     def guarded(path, default=None):
@@ -140,6 +147,68 @@ def test_fresh_package_handoff_avoids_reading_patch_history_and_excludes_removed
     assert metadata.fresh_packages(tmp_path) == {
         "com.new": {"package_name": "com.new", "bundle_count": 2}
     }
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_package_handoff_distinguishes_current_and_disabled_history_folders(tmp_path, legacy):
+    active = "https://github.com/owner/active"
+    disabled = "https://github.com/owner/retired"
+    write(tmp_path / "config/sources.json", {
+        "active": {"patches": active, "disabled": False},
+        "retired": {"patches": disabled, "disabled": True},
+    })
+    cache = tmp_path / "internal/cache"
+    folder = "active-patch-bundles"
+    raw = cache / "bundles" / folder / "active-stable-patches-bundle.json"
+    write(raw, {"version": "v1", "download_url": active + "/a.rvp"})
+    write(raw.with_name("active-stable-patches-list.json"), {
+        "version": "v1", "patches": [{"compatiblePackages": {"com.active": None}}],
+    })
+    historical = cache / "history" / folder / "old-stable-patches-bundle.json"
+    write(cache / "history/sources.json", {"old-stable": {
+        "patches": disabled, "cache_path": historical.relative_to(tmp_path).as_posix(),
+    }})
+    folders = {folder: {"com.active": 1, "com.retired": 1}} if legacy else {
+        "bundles/" + folder: {"com.active": 1}, "history/" + folder: {"com.retired": 1},
+    }
+    write(tmp_path / "internal/fresh-app-packages.json", {"folders": folders})
+    assert metadata.fresh_packages(tmp_path) == {
+        "com.active": {"package_name": "com.active", "bundle_count": 1},
+    }
+
+
+@pytest.mark.parametrize(("bad_field", "bad_value"), [
+    (None, None), ("version", ["invalid"]), ("download_url", ["invalid"]), ("patches", None),
+    ("download_url", "N/A"), ("download_url", "relative.rvp"),
+    ("download_url", "https://example.test/patches-sources.jar"),
+    ("provider_digest", {"checksum": "invalid"}), ("bundle_type", "Unknown"),
+])
+def test_standalone_package_counts_match_public_extraction_outputs(tmp_path, bad_field, bad_value):
+    url = "https://github.com/owner/demo"
+    write(tmp_path / "config/sources.json", {"demo": {"patches": url, "disabled": False}})
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    for channel in ("latest", "stable"):
+        raw = {
+            "version": "v1", "download_url": url + "/bundle.rvp",
+            "patches": {"version": "old", "url": url + "/old.jar"},
+        }
+        patches = [
+            {"compatiblePackages": {"com.shared": None, f"com.{channel}": None}},
+            {"hidden": True, "compatiblePackages": {"com.private": None}},
+            {"loader_excluded": True, "compatiblePackages": {"com.helper": None}},
+        ]
+        if bad_field and channel == "latest":
+            if bad_field == "patches":
+                patches = None
+            else:
+                raw[bad_field] = bad_value
+        write(folder / f"demo-{channel}-patches-bundle.json", raw)
+        write(folder / f"demo-{channel}-patches-list.json", {"version": "v1", "patches": patches})
+    packages = metadata.fresh_packages(tmp_path)
+    expected = {"com.shared", "com.stable"}
+    if not bad_field:
+        expected.add("com.latest")
+    assert {key: row["bundle_count"] for key, row in packages.items()} == dict.fromkeys(expected, 1)
 
 
 def test_short_transport_retry_can_recover_without_skipping_the_package(tmp_path, monkeypatch):

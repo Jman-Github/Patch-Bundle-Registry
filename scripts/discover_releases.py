@@ -10,19 +10,29 @@ from datetime import UTC, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
-from httpx import AsyncClient, HTTPError, HTTPStatusError, Response, Timeout
+from httpx import URL, AsyncClient, HTTPError, HTTPStatusError, InvalidURL, Response, Timeout
 
 try:
-    from scripts.git_hosts import auth_headers, endpoint, hosts, normalize_source
+    from scripts.git_hosts import (
+        auth_headers,
+        endpoint,
+        hosts,
+        normalize_source,
+        release_inventory_url,
+        release_origin,
+        track_release_repository,
+    )
     from scripts.release_assets import (
         artifact_signature,
         asset_extension,
         choose_patch_bundle,
         release_assets,
         release_date,
+        release_page_url,
     )
+    from scripts.release_cache import checkpoint_paths, encode_page_entries, valid_page_entries
     from scripts.release_history import release_is_prerelease
     from scripts.reseam_api import (
         GIT_RELEASES_URL as RESEAM_GIT_RELEASES_URL,
@@ -34,23 +44,30 @@ try:
         release_inventory as reseam_release_inventory,
     )
     from scripts.revanced_api import (
-        GIT_RELEASES_URL as REVANCED_GIT_RELEASES_URL,
-    )
-    from scripts.revanced_api import (
         HISTORY_URL as REVANCED_HISTORY_URL,
     )
     from scripts.revanced_api import (
         release_inventory as revanced_release_inventory,
     )
 except ModuleNotFoundError:
-    from git_hosts import auth_headers, endpoint, hosts, normalize_source
+    from git_hosts import (
+        auth_headers,
+        endpoint,
+        hosts,
+        normalize_source,
+        release_inventory_url,
+        release_origin,
+        track_release_repository,
+    )
     from release_assets import (
         artifact_signature,
         asset_extension,
         choose_patch_bundle,
         release_assets,
         release_date,
+        release_page_url,
     )
+    from release_cache import checkpoint_paths, encode_page_entries, valid_page_entries
     from release_history import release_is_prerelease
     from reseam_api import (
         GIT_RELEASES_URL as RESEAM_GIT_RELEASES_URL,
@@ -60,9 +77,6 @@ except ModuleNotFoundError:
     )
     from reseam_api import (
         release_inventory as reseam_release_inventory,
-    )
-    from revanced_api import (
-        GIT_RELEASES_URL as REVANCED_GIT_RELEASES_URL,
     )
     from revanced_api import (
         HISTORY_URL as REVANCED_HISTORY_URL,
@@ -85,27 +99,12 @@ METADATA_PATH = CACHE_DIR / "bundle-run-metadata.json"
 
 def _load_release_cache() -> dict[str, Any]:
     result = {}
-    paths = [
-        RELEASE_CACHE_FILE,
-        *sorted((RELEASE_CACHE_FILE.parent / "release-pages").glob("*.json")),
-    ]
-    for path in paths:
+    for path in checkpoint_paths(RELEASE_CACHE_FILE):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
             continue
-        if not isinstance(data, dict):
-            continue
-        result.update(
-            {
-                url: entry
-                for url, entry in data.items()
-                if isinstance(entry, dict)
-                and isinstance(entry.get("etag"), str)
-                and isinstance(entry.get("releases"), list)
-                and all(isinstance(release, dict) for release in entry["releases"])
-            }
-        )
+        result.update(valid_page_entries(data))
     return result
 
 
@@ -113,7 +112,7 @@ METADATA_LOCK = asyncio.Lock()
 RELEASE_CACHE_LOCK = asyncio.Lock()
 RELEASE_CACHE = _load_release_cache()
 RELEASE_REQUESTS: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
-RELEASE_COOLDOWNS: dict[tuple[str, str], int] = {}
+RELEASE_COOLDOWNS: dict[tuple[str, str, int], int] = {}
 
 
 def _dump_json_sync(path: Path | str, payload: dict[str, Any]) -> None:
@@ -159,6 +158,8 @@ if GITLAB_TOKEN:
     GITLAB_HEADERS["PRIVATE-TOKEN"] = GITLAB_TOKEN
 
 MAX_RETRIES = 5
+RELEASE_PAGE_SIZE = 100
+RELEASE_TOTAL_HEADERS = ("X-Total", "X-Total-Count")
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 SKIPPABLE_SOURCE_STATUS_CODES = {404, 410, 451}
 HTTP_TIMEOUT = Timeout(connect=10.0, read=30.0, write=10.0, pool=30.0)
@@ -211,10 +212,11 @@ def _retry_policy(response: Response, attempt: int) -> tuple[bool, int | None]:
     return True, reset_at
 
 
-async def _get_with_retries(client: AsyncClient, url: str, headers: dict[str, str]) -> Response:
+async def _get_with_retries(
+    client: AsyncClient, url: str, headers: dict[str, str], *, validator_url: str | None = None,
+) -> Response:
     last_error: Exception | None = None
-    origin = urlparse(url)
-    authority = (origin.scheme.lower(), origin.netloc.lower())
+    authority = release_origin(url)
     for attempt in range(MAX_RETRIES):
         try:
             while True:
@@ -227,15 +229,19 @@ async def _get_with_retries(client: AsyncClient, url: str, headers: dict[str, st
                         continue
                     request_url = url
                     for redirects in range(11):
+                        hop_headers = headers
+                        if "If-None-Match" in headers and (
+                            str(URL(request_url).copy_with(fragment=None)) != (validator_url or url)
+                        ):
+                            hop_headers = {k: v for k, v in headers.items() if k != "If-None-Match"}
                         response = await client.get(
-                            request_url, headers=headers, follow_redirects=False
+                            request_url, headers=hop_headers, follow_redirects=False
                         )
                         if not response.is_redirect or "location" not in response.headers:
                             break
                         following = urljoin(request_url, response.headers["location"])
-                        target = urlparse(following)
                         # PRIVATE-TOKEN is not stripped by clients on cross-host redirects.
-                        if target.netloc != origin.netloc or target.scheme != origin.scheme:
+                        if release_origin(following) != authority:
                             raise ValueError("Release redirect changed authority")
                         if redirects == 10:
                             raise ValueError("Too many release redirects")
@@ -294,123 +300,454 @@ def _release_time(release: Mapping[str, Any]) -> str:
     return str(release_date(release) or "")
 
 
-def _release_sort_time(release: Mapping[str, Any]) -> datetime:
+def _release_sort_time(release: Mapping[str, Any]) -> tuple[bool, datetime | None]:
     value = release_date(release)
     try:
         stamp = datetime.fromisoformat(str(value))
     except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)  # noqa: UP017
+        return False, None
     if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=timezone.utc)  # noqa: UP017
-    return stamp.astimezone(timezone.utc)  # noqa: UP017
+        stamp = stamp.replace(tzinfo=UTC)
+    # Aware datetimes compare by instant, even when the UTC year would be out of range.
+    return True, stamp
 
 
 def _release_is_prerelease(release: Mapping[str, Any]) -> bool:
     return release_is_prerelease(release)
 
 
-def _release_url(release: Mapping[str, Any]) -> str | None:
-    html_url = release.get("html_url")
-    if isinstance(html_url, str):
-        return html_url
-    links = release.get("_links")
-    if isinstance(links, Mapping):
-        self_url = links.get("self")
-        if isinstance(self_url, str):
-            return self_url
-    return None
+def _channel_candidate(release):
+    return bool(release.get("tag_name")) and not (
+        release.get("draft") or release.get("upcoming_release")
+    )
+
+
+def _published_release_by_tag(releases, tag):
+    return next(
+        (release for release in releases if release.get("tag_name") == tag
+         and _channel_candidate(release)),
+        None,
+    )
 
 
 def _validate_release_page(page):
     if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
         raise ValueError("Release response is not a list of objects")
     for release in page:
-        if release.get("draft") or release.get("upcoming_release"):
+        if release.get("draft") is True or release.get("upcoming_release") is True:
             continue
+        # The archive must round-trip through strict JSON and UTF-8 consumers.
+        json.dumps(release, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        for flag in ("draft", "upcoming_release", "prerelease"):
+            if flag in release and not isinstance(release[flag], bool):
+                raise ValueError(f"Release {flag} must be a boolean")
+        for field in (
+            "name", "target_commitish", "body", "description", "created_at", "published_at",
+            "released_at", "updated_at",
+        ):
+            if release.get(field) is not None and not isinstance(release[field], str):
+                raise ValueError(f"Release {field} must be a string or null")
         tag = release.get("tag_name")
-        if release.get("id") is None and not tag:
+        upstream_id = release.get("id")
+        if upstream_id is None and not tag:
             raise ValueError("Release has neither an upstream ID nor a tag")
+        if upstream_id is not None and not (
+            type(upstream_id) is int or (isinstance(upstream_id, str) and upstream_id.strip())
+        ):
+            raise ValueError("Release ID must be an integer or a nonblank string")
         if tag is not None and not isinstance(tag, str):
             raise ValueError("Release tag must be a string")
+        if tag and not tag.strip():
+            raise ValueError("Release tag contains only whitespace")
         if not release.get("html_url") and not isinstance(release.get("_links", {}), Mapping):
             raise ValueError("Release links must be an object")
         # Validate every published release, including non-selected channels,
         # before caching or making its inventory authoritative for reconciliation.
-        release_assets(release)
+        release_assets(release, strict_urls=True)
+
+
+def _same_release_page(left, right):
+    return left.copy_with(query=None) == right.copy_with(query=None) and left.params == right.params
+
+
+def _numbered_release_page(url):
+    pages = url.params.get_list("page")
+    if len(pages) > 1:
+        raise ValueError("Ambiguous release page number")
+    if pages and pages[0].isascii() and pages[0].isdecimal():
+        number = int(pages[0])
+        if number < 1:
+            raise ValueError("Invalid release page number")
+        return number
+    return None
+
+
+def _release_page_range(response, count, position):
+    page = response.headers.get("X-Page")
+    if page is not None and (not page.isascii() or not page.isdecimal() or int(page) != position):
+        raise ValueError("Unexpected release page number; inventory incomplete")
+    total = response.headers.get("X-Total-Pages")
+    final_page = None
+    if total is not None:
+        if not total.isascii() or not total.isdecimal() or (int(total) == 0 and count):
+            raise ValueError("Invalid total release page count")
+        # An empty inventory can report zero pages while the requested page is one.
+        final_page = max(1, int(total))
+    if last := response.links.get("last", {}).get("url"):
+        try:
+            last_url = response.url.join(last)
+        except InvalidURL as exc:
+            raise ValueError("Invalid last release page URL") from exc
+        linked_page = _numbered_release_page(last_url)
+        if linked_page is None and _same_release_page(last_url, response.url):
+            linked_page = position  # A self-link also declares this the final page.
+        if final_page is not None and linked_page is not None and linked_page != final_page:
+            raise ValueError("Conflicting last release page and total page count")
+        return last_url, final_page if final_page is not None else linked_page
+    return None, final_page
+
+
+def _release_total(response, previous):
+    # GitLab and Gitea can report a collection size even when the last page omits it.
+    total = previous
+    for header in RELEASE_TOTAL_HEADERS:
+        value = response.headers.get(header)
+        if value is None:
+            continue
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError("Invalid release total")
+        reported = int(value)
+        if total is not None and total != reported:
+            raise ValueError("Provider release total changed during discovery")
+        total = reported
+    return total
+
+
+def _next_release_page(
+    response, count, cached=None, *, last_url, infer_numbered, cursor, size, confirmed_size,
+    reached_total,
+):
+    links = response.links
+    if link := links.get("next", {}).get("url"):
+        following = urljoin(str(response.url), link)
+        if infer_numbered and confirmed_size is not None:
+            try:
+                target = URL(following)
+            except InvalidURL as exc:
+                raise ValueError("Invalid next release page URL") from exc
+            if _numbered_release_page(target) is not None and not (
+                "per_page" in target.params or "limit" in target.params
+            ):
+                # A provider's default width can put page 2 at a different offset.
+                for key in ("per_page", "limit"):
+                    if key in response.url.params:
+                        return str(target.copy_set_param(key, confirmed_size))
+        return following
+    page_number = response.headers.get("X-Next-Page")
+    if page_number:
+        if not page_number.isascii() or not page_number.isdecimal() or int(page_number) < 1:
+            raise ValueError("Invalid next release page number")
+        return str(response.url.copy_set_param("page", page_number))
+    if last_url is not None:
+        same_endpoint = last_url.copy_with(query=None) == response.url.copy_with(query=None)
+        if same_endpoint and last_url.params == response.url.params:
+            return None
+        # Some hosts advertise only the last page. Keep the original filters and
+        # visit each numbered page before treating the inventory as complete.
+        if (
+            not same_endpoint
+            or "page" not in last_url.params
+            or any(last_url.params.get_list(key) != response.url.params.get_list(key)
+                   for key in last_url.params if key != "page")
+        ):
+            raise ValueError("Last release page has no usable continuation")
+        current = int(response.url.params.get("page", "1"))
+        final = int(last_url.params["page"])
+        if not 1 <= current <= final:
+            raise ValueError("Invalid release page range")
+        return str(response.url.copy_set_param("page", current + 1)) if current < final else None
+    if page_number == "" or "prev" in links or reached_total:
+        return None
+    if not infer_numbered:
+        if cursor and cached is not None:
+            raise ValueError("Cached cursor page needs provider confirmation")
+        return None
+    params = response.url.params
+    page_size = size if size is not None else RELEASE_PAGE_SIZE
+    if cached is not None:
+        following = cached.get("next_url")
+        if count >= page_size and following is None:
+            raise ValueError("Full cached release page is missing its continuation")
+        if isinstance(following, str):
+            target = urlparse(following)
+            current = urlparse(str(response.url))
+            query = parse_qs(target.query, keep_blank_values=True)
+            filters = parse_qs(current.query, keep_blank_values=True)
+            page = filters.pop("page", ["1"])
+            # A headerless 304 validates the body. Only the next consecutive numbered
+            # URL is reconstructible locally. Confirm opaque cursors with the provider.
+            if (
+                target.path != current.path or len(page) != 1 or not page[0].isdecimal()
+                or query != {**filters, "page": [str(int(page[0]) + 1)]}
+            ):
+                raise ValueError("Cached continuation needs provider confirmation")
+        return following
+    if count < page_size:
+        return None
+    page_number = str(int(params.get("page", "1")) + 1)
+    return str(response.url.copy_set_param("page", page_number))
+
+
+def _check_pagination(page, following, origin, position, visited, seen_releases, repositories):
+    if following is not None:
+        if not isinstance(following, str) or not following:
+            raise ValueError("Invalid next release page URL")
+        if release_origin(following) != origin:
+            raise ValueError("Release pagination changed authority")
+        repositories = track_release_repository(repositories, following)
+        if following in visited:
+            raise ValueError("Cyclic release pagination")
+        try:
+            next_page = _numbered_release_page(URL(following))
+        except InvalidURL as exc:
+            raise ValueError("Invalid next release page URL") from exc
+        if next_page is not None and next_page != position + 1:
+            raise ValueError("Nonconsecutive release pages; inventory incomplete")
+    keys = [("id", str(row["id"])) for row in page if row.get("id") is not None]
+    keys.extend(("tag", row["tag_name"]) for row in page if _channel_candidate(row))
+    identities = set(keys)
+    if len(identities) != len(keys):
+        raise ValueError("Upstream repeated releases within a page; inventory incomplete")
+    if page and not identities:
+        # Draft-only pages may have no identifiers. Still detect a repeating page.
+        payload = json.dumps(page, sort_keys=True, separators=(",", ":")).encode()
+        identities.add(("page", hashlib.sha256(payload).hexdigest()))
+    if not seen_releases.isdisjoint(identities):
+        raise ValueError("Upstream repeated releases across pages; inventory incomplete")
+    seen_releases.update(identities)
+    return repositories
+
+
+def _inventory_endpoint(repo_url):
+    return release_inventory_url(endpoint(repo_url))
+
+
+class UnavailableReleaseEndpoint(HTTPStatusError):
+    """The provider reported that the repository's initial release endpoint is unavailable."""
+
+
+def _write_release_checkpoint(path, pages):
+    _dump_json_sync(path, encode_page_entries(pages))
 
 
 async def _fetch_releases(client: AsyncClient, api_url: str) -> list[dict[str, Any]]:
-    reseam_api = api_url == RESEAM_GIT_RELEASES_URL
-    if reseam_api:
-        api_url = RESEAM_HISTORY_URL
-    revanced_api = api_url.lower() == REVANCED_GIT_RELEASES_URL.lower()
-    if revanced_api:
-        api_url = REVANCED_HISTORY_URL
+    reseam_api = api_url == RESEAM_HISTORY_URL
+    revanced_api = api_url == REVANCED_HISTORY_URL
     custom_api = reseam_api or revanced_api
+    # Pagination can use numeric project IDs. Authenticate against the original repository.
+    base_headers = (
+        {"Accept": "application/json", "User-Agent": GITHUB_HEADERS["User-Agent"]}
+        if custom_api else _headers_for_url(api_url)
+    )
+    origin = release_origin(api_url)
     releases = []
     next_url = api_url
+    first_page = _numbered_release_page(URL(api_url)) or 1
     visited = set()
-    page_fingerprints = set()
+    served_urls = set()
+    seen_releases = set()
+
+    async def fetch_page(url, headers, validator_url=None):
+        try:
+            return await _get_with_retries(client, url, headers, validator_url=validator_url)
+        except HTTPStatusError as exc:
+            if len(visited) == 1 and exc.response.status_code in SKIPPABLE_SOURCE_STATUS_CODES:
+                raise UnavailableReleaseEndpoint(
+                    str(exc), request=exc.request, response=exc.response
+                ) from exc
+            raise
+
+    # Keep a provider's last-page hint across responses that omit pagination headers.
+    last_page_number = None
+    release_total = None
+    last_cursor_url = None
+    numbered_page_size = None
+    reported_sizes = {}
+    inventory_repositories = track_release_repository({}, api_url)
+
+    def validate_page(page, response, cached=None):
+        nonlocal last_page_number, last_cursor_url, inventory_repositories
+        nonlocal numbered_page_size, release_total
+        served_url = response.url.copy_with(fragment=None)
+        if served_url in served_urls:
+            raise ValueError("Release pagination revisited a previous page after redirects")
+        _validate_release_page(page)
+        if revanced_api and cached is not None and len(page) == 1 and (
+            cached.get("history_list_confirmed") is not True
+        ):
+            # Older checkpoints normalized a latest-release object and a one-row list identically.
+            raise ValueError("Cached ReVanced history needs confirmation from a release list")
+        ordinal = len(visited)
+        position = first_page + ordinal - 1
+        # The first response can redirect a renamed repository to its canonical route.
+        repositories = track_release_repository(
+            inventory_repositories, str(response.url), canonical=ordinal == 1,
+        )
+        last_url, page_count = _release_page_range(response, len(page), position)
+        if (cached and cached.get("reported_page_range") and last_url is None
+                and page_count is None and last_page_number is None and last_cursor_url is None):
+            # The ETag covers this page's body. Recover the collection boundary from the host.
+            raise ValueError("Cached page needs a current provider page range")
+        if (
+            last_cursor_url is not None and last_url is not None
+            and not _same_release_page(last_cursor_url, last_url)
+        ):
+            raise ValueError("Last release cursor changed during discovery")
+        if page_count is None:
+            page_count = last_page_number
+        elif last_page_number is not None and page_count != last_page_number:
+            raise ValueError("Release page count changed during discovery; inventory incomplete")
+
+        page_number = _numbered_release_page(response.url)
+        if page_number is not None and page_number != position:
+            raise ValueError("Unexpected release page number; inventory incomplete")
+        if last_url is None:
+            if last_cursor_url is not None:
+                last_url = last_cursor_url
+            elif page_count is not None and (ordinal == 1 or page_number is not None):
+                last_url = response.url.copy_set_param("page", page_count)
+        # Only the initial URL and numbered pages support a synthesized page parameter.
+        cursor = not custom_api and page_number is None and (
+            ordinal > 1 or bool(response.url.params.get("page"))
+        )
+        # Hosts can cap a requested page size and omit that header on later pages.
+        params = response.url.params
+        requested_size = params.get("per_page", params.get("limit"))
+        reported_size = response.headers.get("X-Per-Page")
+        if reported_size is None and cached is not None:
+            reported_size = cached.get("reported_page_size")
+        if reported_size is None:
+            reported_size = reported_sizes.get(requested_size)
+        size = reported_size if reported_size is not None else requested_size
+        if size is not None:
+            if (
+                not isinstance(size, str) or not size.isascii() or not size.isdecimal()
+                or int(size) < 1
+            ):
+                raise ValueError("Invalid release page size")
+            size = int(size)
+            if not cursor and numbered_page_size is not None and size != numbered_page_size:
+                raise ValueError("Numbered release page size changed during discovery")
+        total = _release_total(response, release_total)
+        if total is None and cached and cached.get("reported_release_total"):
+            # A 304 validates this page's body, but the collection size may have changed.
+            raise ValueError("Cached page needs a current provider release total")
+        collected = len(releases) + len(page)
+        # A reported width or a full page confirms the offset used by numbered links.
+        confirmed_size = (
+            size if reported_size is not None or len(page) == size else numbered_page_size
+        )
+        following = _next_release_page(
+            response, len(page), cached, last_url=last_url,
+            infer_numbered=not custom_api and not cursor, cursor=cursor, size=size,
+            confirmed_size=confirmed_size, reached_total=first_page == 1 and collected == total,
+        )
+        if following and last_url is not None and _same_release_page(last_url, response.url):
+            raise ValueError("Release inventory ended outside its advertised page range")
+        if page_count is not None and (
+            position > page_count or (following is None) != (position == page_count)
+        ):
+            raise ValueError("Release inventory ended outside its advertised page range")
+        if custom_api and (
+            following is not None or "prev" in response.links
+            or (cached is not None and cached.get("next_url") is not None)
+        ):
+            raise ValueError("Unexpected pagination for a single-document inventory")
+        if first_page == 1 and total is not None:
+            if collected > total or (following is None and collected != total):
+                raise ValueError("Inventory does not match the provider release total")
+        inventory_repositories = _check_pagination(
+            page, following, origin, position, visited, seen_releases, repositories
+        )
+        release_total = total
+        served_urls.add(served_url)
+        if reported_size is not None:
+            reported_sizes[requested_size] = reported_size
+        numbered_page_size = None if cursor else confirmed_size
+        last_page_number = page_count
+        if last_url is not None:
+            last_cursor_url = last_url if _numbered_release_page(last_url) is None else None
+        return following, reported_size
+
     while next_url:
-        if next_url in visited:
-            raise ValueError("Cyclic release pagination")
         visited.add(next_url)
         page_budget = int(os.environ.get("HISTORY_MAX_PAGES", "0"))
         if page_budget and len(visited) > page_budget:
             raise ValueError("Historical inventory incomplete: configured page budget reached")
-        # The public Reseam and ReVanced APIs must never receive Git-host credentials.
-        headers = (
-            {"Accept": "application/json", "User-Agent": GITHUB_HEADERS["User-Agent"]}
-            if custom_api else _headers_for_url(next_url)
-        )
+        headers = base_headers.copy()
         cached = RELEASE_CACHE.get(next_url)
-        if cached and cached["etag"]:
+        # Only a single entity tag can validate this page's saved representation.
+        # HTTPX encodes string headers as ASCII.
+        if cached and re.fullmatch(r'(?:W/)?"[\x21\x23-\x7e]*"', cached["etag"]):
             headers["If-None-Match"] = cached["etag"]
-        from urllib.parse import urlparse
-
         request_url = next_url
-        if not custom_api and not urlparse(next_url).query:
-            from urllib.parse import urlencode
-
+        if next_url == api_url and not custom_api and not urlparse(api_url).query:
             kind = hosts().get(
-                urlparse(normalize_source(_repository_from_release_url(next_url))).netloc
+                urlparse(normalize_source(_repository_from_release_url(api_url))).netloc
             )
-            request_url += "?" + urlencode({"limit" if kind == "gitea" else "per_page": 100})
-        response = await _get_with_retries(client, request_url, headers)
+            size_param = "limit" if kind == "gitea" else "per_page"
+            request_url += "?" + urlencode({size_param: RELEASE_PAGE_SIZE})
+        validator_url = cached.get("response_url", request_url) if cached else None
+        response = await fetch_page(request_url, headers, validator_url)
         if response.status_code == 304:
-            if cached is None:
-                raise ValueError(f"Received 304 without cached releases for {next_url}")
+            if "If-None-Match" not in headers:
+                raise ValueError(f"Received 304 without a cache validator for {next_url}")
             page = cached["releases"]
-            _validate_release_page(page)
-            following = cached.get("next_url")
-        else:
-            if reseam_api:
-                page = reseam_release_inventory(response.json())
-            elif revanced_api:
-                page = revanced_release_inventory(response.json())
-            else:
+            try:
+                if str(response.url.copy_with(fragment=None)) != validator_url:
+                    raise ValueError("304 response came from a different release page")
+                etag = response.headers.get("ETag", cached["etag"])
+                # If-None-Match uses weak comparison, but the opaque tag must still match.
+                if etag.removeprefix("W/") != cached["etag"].removeprefix("W/"):
+                    raise ValueError("304 ETag does not match the cached release page")
+                following, reported_size = validate_page(page, response, cached)
+            except ValueError as cache_error:
+                # A server's ETag cannot attest to the integrity of the local checkpoint.
+                del headers["If-None-Match"]
+                response = await fetch_page(request_url, headers)
+                if response.status_code == 304:
+                    raise ValueError("Unconditional release request returned 304") from cache_error
+        if response.status_code != 304:
+            if response.status_code != 200:
+                raise ValueError(f"Incomplete release response: HTTP {response.status_code}")
+            try:
                 page = response.json()
-            _validate_release_page(page)
-            following = None if custom_api else response.links.get("next", {}).get("url")
-            # GitLab can also paginate using X-Next-Page.
-            if not custom_api and not following and response.headers.get("x-next-page"):
-                from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-                parts = urlsplit(request_url)
-                query = dict(parse_qsl(parts.query))
-                query["page"] = response.headers["x-next-page"]
-                following = urlunsplit(parts._replace(query=urlencode(query)))
-            if not custom_api and not following and len(page) == 100:
-                from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-                parts = urlsplit(request_url)
-                query = dict(parse_qsl(parts.query))
-                query["page"] = str(int(query.get("page", "1")) + 1)
-                following = urlunsplit(parts._replace(query=urlencode(query)))
-            entry = {"etag": response.headers.get("ETag", ""), "releases": page}
-            if following:
-                entry["next_url"] = following
-            RELEASE_CACHE[next_url] = entry
+            except RecursionError as exc:
+                raise ValueError("Release response exceeds the JSON nesting limit") from exc
+            if reseam_api:
+                page = reseam_release_inventory(page)
+            elif revanced_api:
+                page = revanced_release_inventory(page, require_history=True)
+            following, reported_size = validate_page(page, response)
+        default_etag = cached["etag"] if response.status_code == 304 else ""
+        entry = {
+            "etag": response.headers.get("ETag", default_etag), "releases": page,
+            "response_url": str(response.url.copy_with(fragment=None)),
+        }
+        if any(header in response.headers for header in RELEASE_TOTAL_HEADERS) or (
+            response.status_code == 304 and cached.get("reported_release_total")
+        ):
+            entry["reported_release_total"] = True
+        if ("X-Total-Pages" in response.headers or response.links.get("last", {}).get("url")
+                or (response.status_code == 304 and cached.get("reported_page_range"))):
+            entry["reported_page_range"] = True
+        if revanced_api and len(page) == 1:
+            entry["history_list_confirmed"] = True
+        if following is not None:
+            entry["next_url"] = following
+        if reported_size is not None or following is not None:
+            entry["reported_page_size"] = reported_size
+        if response.status_code != 304 or entry != cached:
             # Checkpoint each successful page even if a later page fails.
             async with RELEASE_CACHE_LOCK:
                 page_path = (
@@ -418,22 +755,10 @@ async def _fetch_releases(client: AsyncClient, api_url: str) -> list[dict[str, A
                     / "release-pages"
                     / (hashlib.sha256(next_url.encode()).hexdigest() + ".json")
                 )
-                await asyncio.to_thread(_dump_json_sync, page_path, {next_url: entry})
-        if following:
-            from urllib.parse import urlparse
-
-            if (
-                urlparse(following).netloc != urlparse(api_url).netloc
-                or urlparse(following).scheme != urlparse(api_url).scheme
-            ):
-                raise ValueError("Release pagination changed authority")
-        if page:
-            fingerprint = hashlib.sha256(
-                json.dumps(page, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            if fingerprint in page_fingerprints:
-                raise ValueError("Upstream repeated a release page; inventory incomplete")
-            page_fingerprints.add(fingerprint)
+                await asyncio.to_thread(
+                    _write_release_checkpoint, page_path, {next_url: entry}
+                )
+                RELEASE_CACHE[next_url] = entry
         releases.extend(page)
         next_url = following
     return releases
@@ -454,28 +779,7 @@ async def get_latest_release(
     str | None,
     str | None,
 ]:
-    async def get_version_urls(
-        release: Mapping[str, Any], file_types: tuple[str, ...]
-    ) -> tuple[str, str, str, dict[str, str | None], str | None, str | None]:
-        version = release["tag_name"]
-        published_at = _release_time(release)
-        description = release.get("body") or release.get("description") or ""
-        download_urls: dict[str, str | None] = {ext: None for ext in file_types}
-        release_url = _release_url(release)
-        assets = release_assets(release)
-        bundle = choose_patch_bundle(assets)
-        for asset in assets:
-            extension = asset_extension(asset)
-            if extension in file_types and extension not in {".jar", ".rvp", ".mpp", ".reseam"}:
-                download_urls[extension] = asset["url"]
-        if bundle:
-            download_urls[asset_extension(bundle)] = bundle["url"]
-            download_urls["provider_digest"] = bundle.get("provider_digest")
-        selected = bundle["url"] if bundle else None
-        signature_url = artifact_signature(selected, assets) if selected else None
-        return version, published_at, description, download_urls, signature_url, release_url
-
-    api_url = endpoint(repo_url)
+    api_url = _inventory_endpoint(repo_url)
     # Creation happens before yielding, so all variants share successes and failures.
     if api_url not in RELEASE_REQUESTS:
         RELEASE_REQUESTS[api_url] = asyncio.create_task(_fetch_releases(client, api_url))
@@ -483,11 +787,7 @@ async def get_latest_release(
     if not releases:
         print(f"No releases found for {repo_url}")
         return None, None, None, None, None, None
-    releases = [
-        release
-        for release in releases
-        if not release.get("draft") and not release.get("upcoming_release")
-    ]
+    releases = [release for release in releases if _channel_candidate(release)]
     if latest_flag:
         filtered_releases = sorted(releases, key=_release_sort_time, reverse=True)
     elif prerelease:
@@ -502,16 +802,29 @@ async def get_latest_release(
         )
     file_types = (".jar", ".apk", ".rvp", ".mpp", ".reseam")
     for release in filtered_releases:
-        (
-            version,
-            created_at,
-            description,
-            download_urls,
-            signature_url,
-            release_url,
-        ) = await get_version_urls(release, file_types)
-        if any(download_urls[ext] for ext in required_extensions):
-            return version, created_at, description, download_urls, signature_url, release_url
+        assets = release_assets(release)
+        available = {}
+        for asset in assets:
+            if asset_extension(asset) == ".apk":
+                available[".apk"] = asset
+        bundle = choose_patch_bundle(assets)
+        if bundle:
+            available[asset_extension(bundle)] = bundle
+        selected = next((available[ext] for ext in required_extensions if ext in available), None)
+        if selected is None:
+            continue
+        download_urls = {
+            ext: available[ext]["url"] if ext in available else None for ext in file_types
+        }
+        download_urls["provider_digest"] = selected.get("provider_digest")
+        signature = artifact_signature(
+            selected["url"], assets, paired_by_provider=api_url == REVANCED_HISTORY_URL
+        )
+        return (
+            release["tag_name"], _release_time(release),
+            release.get("body") or release.get("description") or "",
+            download_urls, signature, release_page_url(release),
+        )
     print(f"No suitable release with {required_extensions} assets found for {repo_url}")
     return None, None, None, None, None, None
 
@@ -540,10 +853,8 @@ async def fetch_release_data(
             DISCOVERY_STATUS[source] = "no_matching_release"
             return None
         info_dict: dict[str, Any]
-        cached_releases = await RELEASE_REQUESTS[endpoint(patches_repo)]
-        selected_release: dict[str, Any] = next(
-            (r for r in cached_releases if r.get("tag_name") == patches_version), {}
-        )
+        cached_releases = await RELEASE_REQUESTS[_inventory_endpoint(patches_repo)]
+        selected_release = _published_release_by_tag(cached_releases, patches_version) or {}
         metadata_entry: dict[str, Any] = {
             "source": source,
             "base_source": re.sub(r"-(latest|stable|dev)$", "", source),
@@ -650,6 +961,8 @@ async def fetch_release_data(
         filepath = directory / f"{source}-patches-bundle.json"
         info_dict["is_prerelease"] = metadata_entry["is_prerelease"]
         info_dict["provider_digest"] = patches_download_urls.get("provider_digest")
+        if patches_release_url:
+            info_dict["release_url"] = patches_release_url
         await asyncio.to_thread(_dump_json_sync, filepath, info_dict)
         relative_filepath = filepath.relative_to(PROJECT_ROOT)
         print(f"Latest release information saved to {relative_filepath}")
@@ -662,7 +975,7 @@ async def fetch_release_data(
         issue(repo.get("patches", source), "Release check", exc)
         DISCOVERY_STATUS[source] = "upstream_unavailable"
         status_code = exc.response.status_code
-        if status_code in SKIPPABLE_SOURCE_STATUS_CODES:
+        if isinstance(exc, UnavailableReleaseEndpoint):
             print(
                 f"Skipping {source}: release data unavailable ({status_code}) for {exc.request.url}"
             )
@@ -737,7 +1050,7 @@ async def main() -> int:
             repo = settings.get("patches")
             if not repo:
                 continue
-            task = RELEASE_REQUESTS.get(endpoint(repo))
+            task = RELEASE_REQUESTS.get(_inventory_endpoint(repo))
             if task and task.done() and not task.cancelled():
                 error = task.exception()
                 canonical = normalize_source(repo).lower()
@@ -745,18 +1058,20 @@ async def main() -> int:
                     release_sets[canonical] = task.result()
                 elif not isinstance(error, HTTPError | ValueError):
                     raise error
-                elif (
-                    isinstance(error, HTTPStatusError)
-                    and error.response.status_code in PERMANENT_STATUS
-                ):
+                elif isinstance(error, UnavailableReleaseEndpoint):
                     availability[canonical] = PERMANENT_STATUS[error.response.status_code]
         try:
             from scripts.reseam_changelog import (
                 enrich_reseam_releases,
                 publisher_release_notes,
+                reseam_notes_for_tag,
             )
         except ModuleNotFoundError:
-            from reseam_changelog import enrich_reseam_releases, publisher_release_notes
+            from reseam_changelog import (
+                enrich_reseam_releases,
+                publisher_release_notes,
+                reseam_notes_for_tag,
+            )
         # The extra asset fetch is optional. It cannot invalidate an otherwise
         # authoritative release inventory or force binary extraction to rerun.
         prioritized_reseam = {
@@ -775,15 +1090,13 @@ async def main() -> int:
             if metadata.get("type") != "reseam":
                 continue
             repository = normalize_source(sources[alias]["patches"], PROJECT_ROOT).lower()
-            selected = next(
-                (release for release in release_sets.get(repository, [])
-                 if release.get("tag_name") == metadata["patches"]["version"]),
-                None,
+            selected = _published_release_by_tag(
+                release_sets.get(repository, []), metadata["patches"]["version"]
             )
             if selected is None:
                 continue
             notes = (
-                (selected.get("_reseam_notes") or {}).get("description")
+                reseam_notes_for_tag(selected).get("description")
                 or publisher_release_notes(selected)
             )
             if not isinstance(notes, str) or not notes.strip():
@@ -839,7 +1152,7 @@ async def main() -> int:
         }
         await asyncio.to_thread(_dump_json_sync, METADATA_PATH, metadata_payload)
         if os.environ.get("CATALOG_BACKEND") != "d1":
-            await asyncio.to_thread(_dump_json_sync, RELEASE_CACHE_FILE, RELEASE_CACHE)
+            await asyncio.to_thread(_write_release_checkpoint, RELEASE_CACHE_FILE, RELEASE_CACHE)
         await asyncio.to_thread(
             _dump_json_sync, PATCH_BUNDLES_DIR / "discovery-status.json", DISCOVERY_STATUS
         )

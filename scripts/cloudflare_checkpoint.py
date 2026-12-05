@@ -7,19 +7,52 @@ import json
 import re
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 from scripts.cloudflare_storage import BlobCache
+from scripts.history_files import (
+    HISTORY_INDEX_NAMES,
+    HISTORY_INDEX_UPDATE,
+    finish_history_index_update,
+    history_index_revision,
+    parse_history_bytes,
+    restore_history_documents,
+)
 
 MANIFEST_KEY = "checkpoints/latest.json"
 LEGACY_KEY = "checkpoints/latest.tgz"
 PREFIX = "checkpoints/objects/"
+HISTORY_DOCUMENTS = {
+    f"internal/cache/history/{name}" for name in (*HISTORY_INDEX_NAMES, HISTORY_INDEX_UPDATE)
+}
+
+
+def validate_payload(name, body):
+    if name in HISTORY_DOCUMENTS:
+        body, _ = parse_history_bytes(body, PurePosixPath(name))
+    else:
+        json.loads(body)
+    return body
 
 
 def missing(error, key):
     absent = isinstance(error, KeyError) and error.args == (key,)
     code = getattr(error, "response", {}).get("Error", {}).get("Code")
     return absent or code in ("NoSuchKey", "404")
+
+
+@contextmanager
+def legacy_archive(cloud):
+    try:
+        body = cloud.get(LEGACY_KEY)
+    except Exception as error:
+        if not missing(error, LEGACY_KEY):
+            raise
+        yield None
+        return
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        yield archive
 
 
 def target(root, name):
@@ -114,7 +147,14 @@ def block_cache(cloud):
 def save(cloud, root, *, cleanup_obsolete=True):
     previous = document(cloud, root)
     known = set(previous["blocks"].values()) if previous else set()
+    history_dir = root / "internal/cache/history"
+    history_revision = history_index_revision(history_dir)
     paths = list((root / "internal/cache").rglob("*.json"))
+    journal_path = history_dir / HISTORY_INDEX_UPDATE
+    if journal_path in paths and journal_path.is_file() and not journal_path.is_symlink():
+        # The journal contains both new indexes. Older primaries may be incomplete.
+        superseded = {history_dir / name for name in HISTORY_INDEX_NAMES}
+        paths = [path for path in paths if path not in superseded]
     paths += [root / "database/ids.json", root / "database/repository-metadata.json"]
     (root / "internal").mkdir(parents=True, exist_ok=True)
     # Stream into bounded blocks instead of keeping the full extraction history in RAM.
@@ -129,8 +169,7 @@ def save(cloud, root, *, cleanup_obsolete=True):
                     continue
                 name = path.relative_to(root).as_posix()
                 target(root, name)
-                body = path.read_bytes()
-                json.loads(body)
+                body = validate_payload(name, path.read_bytes())
                 files[name] = hashlib.sha256(body).hexdigest()
                 group = bucket(name)
                 if group not in streams:
@@ -147,6 +186,24 @@ def save(cloud, root, *, cleanup_obsolete=True):
         finally:
             for stream in streams.values():
                 stream.close()
+        # A captured journal carries both indexes, even during their first write.
+        journal = f"internal/cache/history/{HISTORY_INDEX_UPDATE}"
+        if journal not in files:
+            missing_indexes = HISTORY_DOCUMENTS - {journal} - files.keys()
+            previous_files = previous["files"] if previous else {}
+            if missing_indexes and previous is None:
+                # The first incremental save can retire the only legacy recovery archive.
+                with legacy_archive(cloud) as archive:
+                    if archive is not None:
+                        previous_files = {
+                            entry.name for entry in archive if entry.name in HISTORY_DOCUMENTS
+                        }
+            for relative in sorted(missing_indexes):
+                if (relative in previous_files or journal in previous_files
+                        or (root / relative).with_suffix(".json.gz").exists()):
+                    raise ValueError(f"Missing checkpoint history index: {relative}")
+        if history_index_revision(history_dir) != history_revision:
+            raise RuntimeError("History indexes changed during checkpoint capture")
         blocks = {}
         for group in streams:
             with (Path(temporary) / group).open("rb") as stream:
@@ -230,8 +287,7 @@ def payloads(cloud, root, current):
                 body = text.encode("utf-8")
                 if hashlib.sha256(body).hexdigest() != current["files"][name]:
                     raise ValueError("Checkpoint file integrity mismatch")
-                json.loads(body)
-                restored[name] = body
+                restored[name] = validate_payload(name, body)
     if set(restored) != set(current["files"]):
         raise ValueError("Checkpoint file set mismatch")
     return restored
@@ -241,29 +297,32 @@ def restore(cloud, root, merge_ids, clean_inputs):
     current = document(cloud, root)
     restored = {}
     if current is None:
-        try:
-            body = cloud.get(LEGACY_KEY)
-        except Exception as error:
-            if missing(error, LEGACY_KEY):
+        with legacy_archive(cloud) as archive:
+            if archive is None:
                 return
-            raise
-        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
             for member in archive:
                 path = target(root, member.name)
                 if not member.isfile() or path in restored:
                     raise ValueError("Unsafe checkpoint entry")
                 payload = archive.extractfile(member).read()
-                json.loads(payload)
-                restored[path] = payload
+                restored[path] = validate_payload(member.name, payload)
     else:
         restored = {
             target(root, name): body for name, body in payloads(cloud, root, current).items()
         }
-    ids_path = root / "database/ids.json"
+    ids_path = (root / "database/ids.json").resolve()
     if ids_path in restored:
         published = json.loads(ids_path.read_bytes()) if ids_path.exists() else {}
         restored[ids_path] = encode(merge_ids(published, json.loads(restored[ids_path])))
     # Check every hash, path and ID conflict before the first local write.
+    history_dir = (root / "internal/cache/history").resolve()
+    history_documents = {
+        name: restored.pop(history_dir / name)
+        for name in (*HISTORY_INDEX_NAMES, HISTORY_INDEX_UPDATE) if history_dir / name in restored
+    }
+    if history_documents and history_documents.keys() < set(HISTORY_INDEX_NAMES):
+        # Finish the local update while its original bundle files are still in place.
+        finish_history_index_update(history_dir)
     for path, payload in restored.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -275,5 +334,7 @@ def restore(cloud, root, merge_ids, clean_inputs):
         finally:
             if temporary:
                 temporary.unlink(missing_ok=True)
+    if history_documents:
+        restore_history_documents(history_dir, history_documents)
     if (root / "config/sources.json").exists():
         clean_inputs(root)

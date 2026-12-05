@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from test_generate_database import db, fixture
@@ -133,6 +134,73 @@ def test_publish_is_incremental_verified_and_atomic(tmp_path, monkeypatch):
         )[0]["n"]
         == 1
     )
+
+
+def test_renamed_upstream_release_does_not_keep_the_old_tags_bundle(tmp_path, monkeypatch):
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    memory.publish()
+    initial, = (item for item in memory.read_records(memory.document(memory.active()))
+                if item["kind"] == "history_release")
+    assert len(initial["data"]["bundle_ids"]) == 1
+
+    archive(tmp_path, [release(1, tag_name="v2"), release(2, tag_name="v1")])
+    memory.publish()
+    published = memory.read_records(memory.document(memory.active()))
+    rows = {item["data"]["tag"]: item for item in published if item["kind"] == "history_release"}
+    assert rows["v2"]["key"] == initial["key"]
+    for field in ("bundle_ids", "runtimes", "bundle_types"):
+        assert rows["v2"]["data"][field] == []
+        assert rows["v1"]["data"][field] == initial["data"][field]
+
+
+@pytest.mark.parametrize(("reuse_url", "same_bytes", "old_digest"), [
+    (False, False, False), (True, False, False), (True, True, True), (True, True, False),
+])
+def test_publish_separates_cached_bundles_after_tag_recreation(
+    tmp_path, monkeypatch, reuse_url, same_bytes, old_digest
+):
+    from test_generate_database import write
+
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    folder = fixture(tmp_path)
+    latest = folder / "demo-latest-patches-bundle.json"
+    raw = db.read_json(latest)
+    old_url = raw["download_url"]
+    new_url = old_url if reuse_url else "https://example.test/replacement.rvp"
+    for upstream_id, url in ((1, old_url), (2, new_url)):
+        prerelease = upstream_id == 2
+        asset = {"browser_download_url": url}
+        channel = {**raw, "download_url": url, "is_prerelease": prerelease}
+        if same_bytes and (old_digest or prerelease):
+            asset["digest"] = "sha256:" + "a" * 64
+            if prerelease:
+                # The older extraction predates the checksum in the channel cache.
+                channel["provider_digest"] = asset["digest"]
+        write(latest, channel)
+        if prerelease:
+            proof = folder / "demo-latest-extraction.json"
+            write(proof, {
+                **db.read_json(proof), "download_url": url,
+                "file_hash": ("a" if same_bytes else "b") * 64,
+            })
+        publication = release(upstream_id, tag_name="v1", prerelease=prerelease, assets=[asset])
+        archive(tmp_path, [publication])
+        db.build_database(tmp_path, restore=False)
+        memory.publish()
+
+    published = memory.read_records(memory.document(memory.active()))
+    bundles = {
+        row["key"]: (row["data"]["download_url"], row["data"]["is_prerelease"])
+        for row in published if row["kind"] == "bundle"
+    }
+    linked = {
+        row["data"]["upstream_id"]: [bundles[key] for key in row["data"]["bundle_ids"]]
+        for row in published if row["kind"] == "history_release"
+    }
+    assert linked == {"1": [(old_url, False)], "2": [(new_url, True)]}
 
 
 def test_incomplete_inventory_and_corrupt_backup_cannot_publish(tmp_path, monkeypatch):
@@ -377,7 +445,10 @@ def test_checkpoint_validates_json_before_replacing_saved_progress(tmp_path, mon
     assert memory.objects["checkpoints/latest.json"] == previous
 
 
-def test_checkpoint_merges_published_and_unpublished_numeric_ids(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relative_root", [False, True])
+def test_checkpoint_merges_published_and_unpublished_numeric_ids(
+    tmp_path, monkeypatch, relative_root
+):
     memory = MemoryCloud(tmp_path)
     monkeypatch.setattr(cloud, "ROOT", tmp_path)
     ids = tmp_path / "database/ids.json"
@@ -387,6 +458,9 @@ def test_checkpoint_merges_published_and_unpublished_numeric_ids(tmp_path, monke
     memory.checkpoint()
     current = {"source": {"first": 1, "second": 2}, "bundle": {"old": 1, "new": 2}}
     ids.write_text(json.dumps(current))
+    if relative_root:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(cloud, "ROOT", Path("."))
     memory.restore_checkpoint()
     assert json.loads(ids.read_text()) == {
         "source": {"first": 1, "second": 2},
@@ -526,7 +600,10 @@ def test_publication_requires_current_enabled_source_coverage(tmp_path, monkeypa
     assert memory.document(memory.active())["complete"] is True
 
 
-def test_repaired_public_inventory_does_not_restore_old_helpers_from_d1(tmp_path, monkeypatch):
+@pytest.mark.parametrize("completeness", [0, 4])
+def test_repaired_public_inventory_does_not_restore_old_helpers_from_d1(
+    tmp_path, monkeypatch, completeness
+):
     from test_generate_database import write
 
     memory = MemoryCloud(tmp_path)
@@ -546,7 +623,7 @@ def test_repaired_public_inventory_does_not_restore_old_helpers_from_d1(tmp_path
             status_path = folder / f"demo-{channel}-extraction.json"
             status = db.read_json(status_path)
             status.update(patch_list_hash=db.digest(path.read_bytes()),
-                          completeness_version=4 if repaired else 0)
+                          completeness_version=completeness if repaired else 0)
             write(status_path, status)
         db.build_database(tmp_path, restore=False)
         memory.publish()
@@ -562,6 +639,184 @@ def test_repaired_public_inventory_does_not_restore_old_helpers_from_d1(tmp_path
                        for row in records if row["kind"] == "package")
             assert all(row["key"] != "com.helper.only"
                        for row in records if row["kind"] == "app")
+            memory.verify_database(memory.active()["seq"], memory.document(memory.active()))
+
+
+@pytest.mark.parametrize("current", [
+    {"download_url": "https://example.test/patches.rvp"},
+    {"download_url": "https://mirror.test/patches.rvp", "file_hash": "AB" * 32},
+    {"download_url": "https://mirror.test/patches.rvp", "provider_digest": "sha256:" + "AB" * 32},
+    {"download_url": "https://mirror.test/patches.rvp", "provider_digest": "sha256:" + "AB" * 32,
+     "file_hash": "CD" * 32, "extraction_status": "artifact_digest_mismatch"},
+    {"download_url": "https://mirror.test/patches.rvp", "file_hash": "AB" * 32,
+     "provider_digest": "new-revision", "extracted_provider_digest": "new-revision"},
+])
+def test_missing_extraction_or_matching_mirror_keeps_retained_inventory(current):
+    previous = {
+        "file_hash": "ab" * 32, "provider_digest": "opaque-revision",
+        "download_url": "https://example.test/patches.rvp",
+    }
+    assert not cloud.bundle_artifact_changed(previous, current)
+
+
+@pytest.mark.parametrize("new_checksum", [False, True])
+def test_rejected_download_uses_the_published_checksum(tmp_path, monkeypatch, new_checksum):
+    from test_generate_database import write
+
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    checksum = "sha256:" + "a" * 64
+    for raw in folder.glob("*-patches-bundle.json"):
+        write(raw, {**db.read_json(raw), "provider_digest": checksum})
+    db.build_database(tmp_path, restore=False)
+    memory.publish()
+    original = memory.read_records(memory.document(memory.active()))
+    previous, = (row for row in original if row["kind"] == "bundle")
+    assert previous["data"]["metadata_status"] == "verified"
+
+    if new_checksum:
+        checksum = "sha256:" + "b" * 64
+    for raw in folder.glob("*-patches-bundle.json"):
+        write(raw, {**db.read_json(raw), "provider_digest": checksum})
+        proof = raw.with_name(raw.name.replace("-patches-bundle", "-extraction"))
+        write(proof, {
+            **db.read_json(proof),
+            "status": "artifact_digest_mismatch",
+            "provider_digest": checksum,
+            "file_hash": "c" * 64,
+            "patch_list_hash": None,
+            "attempted_at": "2026-02-01T00:00:00Z",
+        })
+        raw.with_name(raw.name.replace("-patches-bundle", "-patches-list")).unlink()
+
+    db.build_database(tmp_path, restore=False)
+    memory.publish()
+    rows = memory.read_records(memory.document(memory.active()))
+    current, = (row for row in rows if row["kind"] == "bundle")
+    assert current["key"] == previous["key"]
+    assert current["data"]["file_hash"] == (None if new_checksum else "a" * 64)
+    patches = [row["data"]["name"] for row in rows if row["kind"] == "patch"]
+    assert patches == ([] if new_checksum else ["Hide ads"])
+
+
+@pytest.mark.parametrize("change", ["hash", "family", "provider_digest", "opaque_digest", "url"])
+def test_failed_replacement_cannot_inherit_previous_patches(tmp_path, monkeypatch, change):
+    from test_generate_database import write
+
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    for path in folder.glob("*-patches-list.json"):
+        payload = db.read_json(path)
+        payload["patches"].append({"name": "Old patch", "compatiblePackages": {"com.old": None}})
+        write(path, payload)
+        proof = path.with_name(path.name.replace("-patches-list", "-extraction"))
+        status = {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())}
+        if change == "opaque_digest":
+            raw_path = path.with_name(path.name.replace("-patches-list", "-patches-bundle"))
+            write(raw_path, {**db.read_json(raw_path), "provider_digest": "revision-one"})
+            status["provider_digest"] = "revision-one"
+        write(proof, status)
+    db.build_database(tmp_path, restore=False)
+    memory.publish()
+    original = memory.document(memory.active())
+    bundle_id, = (row["key"] for row in memory.read_records(original) if row["kind"] == "bundle")
+
+    for path in folder.glob("*-patches-list.json"):
+        raw_path = path.with_name(path.name.replace("-patches-list", "-patches-bundle"))
+        raw = db.read_json(raw_path)
+        proof = path.with_name(path.name.replace("-patches-list", "-extraction"))
+        status = {**db.read_json(proof), "status": "runtime_parsing_failure"}
+        if change == "hash":
+            status["file_hash"] = "b" * 64
+        elif change == "family":
+            raw["bundle_type"] = status["bundle_type"] = "Morphe:V1"
+        elif change == "provider_digest":
+            raw["provider_digest"] = "sha256:" + "b" * 64
+            status.pop("file_hash")
+        elif change == "opaque_digest":
+            # The extraction record still describes the previous provider revision.
+            raw["provider_digest"] = "revision-two"
+        else:
+            raw["download_url"] = status["download_url"] = "https://example.test/replacement.rvp"
+            status.pop("file_hash")
+        write(raw_path, raw)
+        write(proof, status)
+        payload = db.read_json(path)
+        payload["patches"] = [{"name": "Hide ads", "compatiblePackages": {"com.video": ["2.0"]}}]
+        write(path, payload)
+
+    db.build_database(tmp_path, restore=False)
+    memory.publish()
+    rows = memory.read_records(memory.document(memory.active()))
+    bundle, = (item for item in rows if item["kind"] == "bundle")
+    assert bundle["key"] == bundle_id
+    assert bundle["data"]["metadata_status"] == "unverified"
+    patches = [item["data"] for item in rows if item["kind"] == "patch"]
+    assert [(patch["name"], patch["metadata_status"]) for patch in patches] == [
+        ("Hide ads", "unverified")
+    ]
+    packages = [item["data"] for item in rows if item["kind"] == "package"]
+    assert [(package["name"], package["version"]) for package in packages] == [("com.video", "2.0")]
+    assert any(row["data"]["name"] == "Old patch" for row in memory.read_records(original)
+               if row["kind"] == "patch")
+
+
+@pytest.mark.parametrize("change", ["replacement", "family", "empty", "fallback"])
+def test_verified_inventory_removes_superseded_d1_patches(tmp_path, monkeypatch, change):
+    empty = change == "empty"
+    from test_generate_database import write
+
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    for initial in (True, False):
+        for channel in ("latest", "stable"):
+            path = folder / f"demo-{channel}-patches-list.json"
+            payload = db.read_json(path)
+            if initial:
+                payload["patches"].append({
+                    "name": "Removed patch", "compatiblePackages": {"com.removed": None},
+                })
+            else:
+                payload["patches"] = [] if empty else payload["patches"][:1]
+            write(path, payload)
+            proof = folder / f"demo-{channel}-extraction.json"
+            status = db.read_json(proof)
+            if change == "fallback":
+                status["status"] = "runtime_parsing_failure" if initial else "verified"
+            elif not initial and change == "family":
+                raw = folder / f"demo-{channel}-patches-bundle.json"
+                write(raw, {**db.read_json(raw), "bundle_type": "Morphe:V1"})
+                status.update(bundle_type="Morphe:V1", runtime="app.morphe:patcher:1.0")
+            elif not initial and not empty:
+                status["file_hash"] = "b" * 64
+            status.update(patch_list_hash=db.digest(path.read_bytes()),
+                          completeness_version=2 if empty else 0)
+            write(proof, status)
+        db.build_database(tmp_path, restore=False)
+        memory.publish()
+        rows = memory.read_records(memory.document(memory.active()))
+        bundle, = (row for row in rows if row["kind"] == "bundle")
+        patches = [row["data"] for row in rows if row["kind"] == "patch"]
+        if initial:
+            original = bundle["key"]
+            assert {row["name"] for row in patches} == {"Hide ads", "Removed patch"}
+        else:
+            assert bundle["key"] == original
+            assert bundle["data"]["metadata_status"] == "verified"
+            assert bundle["data"]["patch_count"] == len(patches)
+            assert [row["name"] for row in patches] == ([] if empty else ["Hide ads"])
+            if change == "family":
+                release_row, = (row["data"] for row in rows if row["kind"] == "history_release")
+                assert release_row["bundle_types"] == ["Morphe:V1"]
+                assert release_row["runtimes"] == ["app.morphe:patcher:1.0"]
+            assert all(row["data"]["name"] != "com.removed" for row in rows
+                       if row["kind"] == "package")
             memory.verify_database(memory.active()["seq"], memory.document(memory.active()))
 
 

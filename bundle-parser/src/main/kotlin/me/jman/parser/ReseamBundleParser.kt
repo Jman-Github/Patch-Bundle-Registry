@@ -40,15 +40,23 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
         require(value.isString)
         return value.content
     }
+    fun JsonObject.flag(key: String): Boolean {
+        val value = getValue(key).jsonPrimitive
+        require(!value.isString) { "Invalid Reseam boolean field $key" }
+        return value.boolean
+    }
     val publisher = buildJsonObject {
         for (key in listOf("name", "author", "description", "public_key"))
             put(key, bundle.text(key))
     }
     require(Regex("[a-fA-F0-9]{64}").matches(publisher.getValue("public_key").jsonPrimitive.content))
     val inventory = response.getValue("patches").jsonArray.map { it.jsonObject }
-    val expected = (bundle["patch_count"] as? JsonPrimitive)?.intOrNull
-    if (expected != null && expected != inventory.size)
-        throw IncompletePatchInventory("Inspector patch count does not match its inventory")
+    val declaredCount = bundle["patch_count"]
+    if (declaredCount != null && declaredCount != JsonNull) {
+        val count = (declaredCount as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()
+        if (count != inventory.size)
+            throw IncompletePatchInventory("Inspector patch count does not match its inventory")
+    }
     val ids = inventory.mapNotNull { (it["id"] as? JsonPrimitive)?.contentOrNull }
     if (ids.size != ids.distinct().size)
         throw IncompletePatchInventory("Inspector repeated a patch ID")
@@ -61,7 +69,7 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
     }
     val patches = inventory.map { patch ->
             val name = patch.patchText("name")
-            val hidden = patch.getValue("hidden").jsonPrimitive.boolean
+            val hidden = patch.flag("hidden")
             val id = (patch["id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             val officialLabel = (patch["display_name"] as? JsonPrimitive)
                 ?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -85,14 +93,14 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
                 put("hidden", hidden)
                 if (hidden) put("loader_excluded", true)
                 put("description", patch.patchText("description"))
-                put("use", patch.getValue("enabled_by_default").jsonPrimitive.boolean)
+                put("use", patch.flag("enabled_by_default"))
                 put("dependencies", patch.getValue("dependencies").jsonArray)
                 put("compatiblePackages", packages)
                 put("options", JsonArray(patch.getValue("options").jsonArray.map { value ->
                     val option = value.jsonObject
                     buildJsonObject {
                         for (key in listOf("key", "title", "description")) put(key, option.text(key))
-                        put("required", option.getValue("required").jsonPrimitive.boolean)
+                        put("required", option.flag("required"))
                         put("type", option.text("option_type"))
                         put("default", (option["default_value"] as? JsonObject)?.get("value") ?: JsonNull)
                         val values = option["valid_values"] as? JsonArray
@@ -103,7 +111,11 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
                 }))
             }
         }
-    return RuntimeResult(JsonArray(patches), "verified", hash, runtime, reseamBundle = publisher, completenessVersion = 1)
+    val published = JsonArray(patches)
+    require(isPublishableJson(publisher) && isUsablePatchArray(published)) {
+        "Reseam inspection contains unpublishable metadata"
+    }
+    return RuntimeResult(published, "verified", hash, runtime, reseamBundle = publisher, completenessVersion = 1)
 }
 
 /** Supply an explicit key to older inspectors without changing their global trust store. */
