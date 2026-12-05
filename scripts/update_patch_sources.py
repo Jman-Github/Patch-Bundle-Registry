@@ -12,7 +12,7 @@ from scripts.git_hosts import ROOT, endpoint, normalize_source
 from scripts.source_policy import source_channels
 
 FEED = "https://morphe-patches.software/json/bundles.json"
-FEED_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
+FEED_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "codeberg": "codeberg.org"}
 MAX_FEED_BYTES = 64 * 1024 * 1024
 
 
@@ -45,8 +45,8 @@ def discover(client, root):
         repo = bundle.get("repo") if host else None
         if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", repo, re.ASCII):
             raise ValueError("Invalid repository in Morphe source feed")
-        if host == "github.com" and repo.count("/") != 1:
-            raise ValueError("Invalid GitHub repository in Morphe source feed")
+        if host != "gitlab.com" and repo.count("/") != 1:
+            raise ValueError(f"Invalid repository path for {host} in Morphe source feed")
         url = normalize_source("https://" + host + "/" + repo, root)
         sources.setdefault(repository_key(url), url)
     return sources

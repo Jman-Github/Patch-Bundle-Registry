@@ -78,6 +78,28 @@ def test_updates_sources_and_prunes_only_confirmed_404(tmp_path):
     }
 
 
+def test_updates_sources_from_codeberg_feed_entries(tmp_path):
+    source_file = tmp_path / "config/sources.json"
+    source_file.parent.mkdir()
+    source_file.write_text("{}", encoding="utf-8")
+
+    def respond(request):
+        if str(request.url) == FEED:
+            return httpx.Response(
+                200, json={"bundles": [{"source": "codeberg", "repo": "Owner/Morphe-Patches"}]}
+            )
+        assert str(request.url) == "https://codeberg.org/api/v1/repos/Owner/Morphe-Patches"
+        assert "authorization" not in request.headers
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert update_sources(tmp_path, client, "test-token") == (["morphe-patches"], [])
+
+    assert json.loads(source_file.read_bytes())["morphe-patches"]["patches"] == (
+        "https://codeberg.org/Owner/Morphe-Patches"
+    )
+
+
 def test_aliases_avoid_existing_legacy_channels(tmp_path):
     path = tmp_path / "config/sources.json"
     path.parent.mkdir()
@@ -120,6 +142,7 @@ def test_aliases_avoid_existing_legacy_channels(tmp_path):
         httpx.Response(200, text="<html>try later</html>"),
         httpx.Response(200, json={"bundles": []}),
         httpx.Response(200, json={"bundles": [{"source": "github", "repo": "../bad"}]}),
+        httpx.Response(200, json={"bundles": [{"source": "codeberg", "repo": "owner/repo/extra"}]}),
     ],
 )
 def test_invalid_feed_leaves_inventory_untouched(tmp_path, feed):
