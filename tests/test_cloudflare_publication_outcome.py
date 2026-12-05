@@ -34,6 +34,45 @@ def test_cleanup_failure_reports_successful_activation_and_can_retry(
     assert memory.publication_metrics["publication_outcome"]["retention"] == "completed"
 
 
+def test_cli_reports_live_generation_when_source_purge_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    memory = MemoryCloud(tmp_path)
+    catalog(tmp_path)
+    monkeypatch.setattr(module, "Cloud", lambda: memory)
+    monkeypatch.setattr("sys.argv", ["cloudflare_catalog", "publish"])
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    (tmp_path / "internal/cache/source-removals.json").write_text(
+        '["https://github.com/owner/unpublished"]'
+    )
+
+    def fail(sequence):
+        assert memory.active()["seq"] == sequence
+        raise RuntimeError("D1 overloaded during purge")
+
+    monkeypatch.setattr(memory, "clear_future_boundaries", fail)
+    with pytest.raises(RuntimeError, match="D1 overloaded"):
+        module.main()
+    outcome = memory.publication_metrics["publication_outcome"]
+    assert outcome["published"] and outcome["source_purge"] == outcome["retention"] == "pending"
+    text = summary.read_text()
+    assert memory.active()["generation"] in text
+    assert "Removed-source cleanup is **pending**" in text
+
+    # A fresh Actions step gets a fresh summary, even if it fails resuming the same purge.
+    active = memory.active()
+    assert memory.document(active)["source_purge_pending"]
+    summary.unlink()
+    with pytest.raises(RuntimeError, match="D1 overloaded"):
+        module.main()
+    assert memory.active() == active
+    text = summary.read_text()
+    assert f"`{active['generation']}` remains active" in text
+    assert "Removed-source cleanup is **pending**" in text
+    assert "published successfully" not in text
+
+
 def test_failed_insert_does_not_report_publication_success(tmp_path, monkeypatch):
     memory = MemoryCloud(tmp_path)
     monkeypatch.setattr(module, "ROOT", tmp_path)

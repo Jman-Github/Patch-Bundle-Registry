@@ -60,8 +60,9 @@ class MemoryCloud(cloud.Cloud):
     def __init__(self, root):
         self.database = sqlite3.connect(":memory:")
         self.database.row_factory = sqlite3.Row
-        schema = (cloud.ROOT / "worker/migrations/0001_catalog.sql").read_text()
-        self.database.executescript(schema)
+        migrations = Path(__file__).resolve().parents[1] / "worker/migrations"
+        for migration in sorted(migrations.glob("*.sql")):
+            self.database.executescript(migration.read_text(encoding="utf-8"))
         from types import SimpleNamespace
 
         self.objects = {}

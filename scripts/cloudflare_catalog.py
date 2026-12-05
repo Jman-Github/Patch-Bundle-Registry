@@ -334,6 +334,13 @@ class Cloud:
             # Failed requests consume resources too. Keep pacing on resumption.
             self._cleanup_not_before = time.monotonic() + D1_CLEANUP_INTERVAL_SECONDS
 
+    def apply_cleanup_batch(self, statement, params, rowids):
+        self.cleanup_query(
+            statement + " AND rowid IN (SELECT value FROM json_each(?))",  # noqa: S608
+            [*params, encode(rowids).decode()],
+        )
+        self.transfers().add("d1_cleanup_batches")
+
     def cleanup_records(self, statement, params=()):
         # Evaluate the predicate in the projection so LIMIT bounds rows scanned,
         # even when no records match. Only matching rows need write requests.
@@ -355,11 +362,7 @@ class Cloud:
                 targets = [row["rowid"] for row in rows if row["matches"]]
                 for start in range(0, len(targets), D1_CLEANUP_BATCH_SIZE):
                     batch = targets[start : start + D1_CLEANUP_BATCH_SIZE]
-                    self.cleanup_query(
-                        statement + " AND rowid IN (SELECT value FROM json_each(?))",  # noqa: S608
-                        [*params, encode(batch).decode()],
-                    )
-                    self.transfers().add("d1_cleanup_batches")
+                    self.apply_cleanup_batch(statement, params, batch)
                     completed += len(batch)
                     progress.update(rows=completed, rows_scanned=scanned)
                 progress.update(rows=completed, rows_scanned=scanned)
@@ -659,7 +662,13 @@ class Cloud:
             if active_document and active_document.get("source_purge_pending"):
                 # A prior purge may have discarded generation rows before removing
                 # their record versions. Finish it before choosing or reusing a seq.
-                self.finish_source_purge(active_document)
+                try:
+                    self.finish_source_purge(active_document)
+                except Exception as error:
+                    generation = active["generation"]
+                    self.publication_metrics["pending_source_purge_generation"] = generation
+                    error.add_note(f"Active catalog {generation} still has pending source cleanup.")
+                    raise
             tips = self.sql(
                 "SELECT * FROM catalog_generations WHERE status='ready' ORDER BY seq DESC LIMIT 1"
             )
@@ -777,17 +786,16 @@ class Cloud:
                 [generation],
             )
         if existing and active and active["generation"] == generation:
-            self.finish_source_purge(active_document)
-            self.finish_publication(generation)
+            self.finish_publication(active_document)
             print("Catalog unchanged; no D1 writes or repeated full verification")
             return
         if existing:
             with self.phase("verify_existing_generation"):
-                self.verify_document(self.document(existing[0]))
+                document = self.document(existing[0])
+                self.verify_document(document)
             with self.phase("activate_generation"):
                 self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [existing[0]["seq"]])
-            self.finish_source_purge(self.document(existing[0]))
-            self.finish_publication(generation)
+            self.finish_publication(document)
             print("Reactivated verified existing generation")
             return
         if active and active["generation"] == generation:
@@ -953,16 +961,23 @@ class Cloud:
         with self.phase("activate_generation"):
             self.sql("UPDATE catalog_generations SET status='ready' WHERE seq=?", [seq])
             self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [seq])
-        with self.phase("purge_removed_sources"):
-            self.finish_source_purge(document)
-        self.finish_publication(generation)
+        self.finish_publication(document)
         print(json.dumps({"generation": generation, "records_changed": writes, "records": count}))
 
-    def finish_publication(self, generation):
+    def finish_publication(self, document):
+        generation = document["manifest"]["generation"]
         self.publication_metrics = getattr(self, "publication_metrics", {})
         outcome = {"generation": generation, "published": True, "retention": "pending"}
         self.publication_metrics["publication_outcome"] = outcome
         print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+        try:
+            with self.phase("purge_removed_sources"):
+                self.finish_source_purge(document)
+        except Exception as error:
+            outcome["source_purge"] = "pending"
+            print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+            error.add_note(f"Catalog {generation} is active. Removed-source cleanup is pending.")
+            raise
         try:
             self.prune("PRUNE", verify=False)
         except Exception as error:
@@ -975,6 +990,34 @@ class Cloud:
             raise
         outcome["retention"] = "completed"
         print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+
+    def clear_future_boundaries(self, sequence):
+        statement = "UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?"
+        # The migration is deployed independently of the publisher. Until it lands,
+        # keep reads bounded by the original rowid scan.
+        if not self.cleanup_query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='catalog_closed_to_seq'", []
+        ):
+            self.cleanup_records(statement, [sequence])
+            return
+
+        completed = 0
+        with Progress("d1_cleanup") as progress:
+            while True:
+                rows = self.cleanup_query(
+                    "SELECT rowid FROM catalog_records WHERE to_seq>? "
+                    "ORDER BY to_seq,rowid LIMIT ?", [sequence, D1_CLEANUP_BATCH_SIZE],
+                )
+                if not rows:
+                    return
+                # Clearing to_seq removes these rows from the partial index. Pin the
+                # rowids on each write so a retry cannot advance to another batch.
+                targets = [row["rowid"] for row in rows]
+                self.apply_cleanup_batch(statement, [sequence], targets)
+                completed += len(targets)
+                progress.update(rows=completed)
+                if len(targets) < D1_CLEANUP_BATCH_SIZE:
+                    return
 
     def finish_source_purge(self, document):
         if not document.get("source_purge_pending") and not (
@@ -997,7 +1040,7 @@ class Cloud:
         )
         # Discarded future versions must not expire rows retained by this snapshot
         # when their sequence numbers are reused by a later publication.
-        self.cleanup_records("UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?", [sequence])
+        self.clear_future_boundaries(sequence)
         retained = {"objects/" + digest for digest in self.object_digests(document)}
         retained.add(active["manifest_key"])
         for row in self.read_records(document):
@@ -1505,15 +1548,22 @@ def main():
         except (OSError, ValueError) as error:
             print("Could not save Cloudflare performance diagnostics: " + str(error), flush=True)
         try:
-            outcome = getattr(cloud, "publication_metrics", {}).get("publication_outcome")
+            metrics = getattr(cloud, "publication_metrics", {})
+            outcome = metrics.get("publication_outcome", {})
+            pending_generation = metrics.get("pending_source_purge_generation")
             summary = os.environ.get("GITHUB_STEP_SUMMARY")
-            if summary and outcome:
+            if summary and (outcome or pending_generation):
                 with open(summary, "a", encoding="utf-8") as output:
-                    output.write(
-                        "Catalog generation `" + outcome["generation"]
-                        + "` published successfully.\n\n"
-                        "Retention cleanup: **" + outcome["retention"] + "**.\n"
-                    )
+                    if pending_generation:
+                        output.write(f"Catalog generation `{pending_generation}` remains active.\n")
+                    else:
+                        generation = outcome["generation"]
+                        output.write(
+                            f"Catalog generation `{generation}` published successfully.\n\n"
+                            f"Retention cleanup: **{outcome['retention']}**.\n"
+                        )
+                    if pending_generation or outcome.get("source_purge") == "pending":
+                        output.write("\nRemoved-source cleanup is **pending**.\n")
         except (OSError, ValueError) as error:
             # Diagnostics and a disposable cache must not mask the operation's outcome.
             print("Could not save Cloudflare publication summary: " + str(error), flush=True)

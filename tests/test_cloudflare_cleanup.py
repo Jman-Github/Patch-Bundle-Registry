@@ -161,7 +161,9 @@ def test_cleanup_matches_unbounded_sql_using_fixed_rowid_pages(
     assert len(calls) == len(mutations) + len(selects)
     assert memory.transfers().metrics["d1_cleanup_batches"] == len(pages)
     plan = memory.sql("EXPLAIN QUERY PLAN " + mutations[0][0], mutations[0][1])
-    assert any("SEARCH catalog_records USING INTEGER PRIMARY KEY" in row["detail"] for row in plan)
+    # Either the table key or the partial index can seek directly to each fixed rowid.
+    assert any(row["detail"].startswith("SEARCH catalog_records ") and "rowid=?" in row["detail"]
+               for row in plan)
     assert not any("SCAN catalog_records" in row["detail"] for row in plan)
 
 
@@ -175,6 +177,35 @@ def test_empty_cleanup_does_not_issue_mutations(memory, monkeypatch, statement, 
          [*params, cloud.D1_CLEANUP_SCAN_SIZE])
     ]
     assert memory.transfers().metrics.get("d1_cleanup_batches", 0) == 0
+
+
+@pytest.mark.parametrize("migrated", [True, False])
+def test_future_boundaries_repair_uses_index_after_migration(memory, monkeypatch, migrated):
+    if not migrated:
+        memory.database.execute("DROP INDEX catalog_closed_to_seq")
+    monkeypatch.setattr(cloud, "D1_CLEANUP_BATCH_SIZE", 2)
+    seed_versions(memory)
+    statement = "UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?"
+    expected = expected_cleanup(memory, statement, [3])
+    calls = capture_sql(memory, monkeypatch)
+    memory.clear_future_boundaries(3)
+    assert record_versions(memory.database) == expected
+
+    selects = [(sql, args) for sql, args in calls if sql.startswith("SELECT rowid")]
+    if migrated:
+        query, params = selects[0]
+        plan = memory.database.execute("EXPLAIN QUERY PLAN " + query, params).fetchall()
+        assert any("SEARCH" in row["detail"] and "catalog_closed_to_seq" in row["detail"]
+                   for row in plan)
+        assert not any("TEMP B-TREE" in row["detail"] for row in plan)
+        batches = [json.loads(args[-1]) for sql, args in calls if sql == statement + RESTRICTION]
+        assert batches == [[22, 4096], [1007]]
+        calls.clear()
+        memory.clear_future_boundaries(3)
+        assert [sql for sql, _ in calls if sql.startswith("SELECT rowid")] == [query]
+        assert all(sql.startswith("SELECT") for sql, _ in calls)
+    else:
+        assert "AS matches" in selects[0][0]
 
 
 def test_cleanup_default_batch_size_stays_below_d1_binding_limit(memory, monkeypatch):

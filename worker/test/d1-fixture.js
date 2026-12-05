@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import worker from "../src/index.js";
 import { fixture } from "./fixture.js";
@@ -9,7 +9,10 @@ const hash = value => createHash("sha256").update(value).digest("hex");
 export function d1Fixture(historyCount = 0) {
   const old = fixture();
   const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(readFileSync(new URL("../migrations/0001_catalog.sql",import.meta.url),"utf8"));
+  const migrations = new URL("../migrations/", import.meta.url);
+  for (const name of readdirSync(migrations).filter(name => name.endsWith(".sql")).sort()) {
+    sqlite.exec(readFileSync(new URL(name, migrations), "utf8"));
+  }
   const queryLog = [];
   const db = {prepare(sql) {
     let values = [];
