@@ -5194,5 +5194,10 @@
     "patches": "https://gitlab.com/spartan-lab/morphe/waze-custom-patches",
     "integrations": false,
     "disabled": false
+  },
+  "patched-apks-by-claude": {
+    "patches": "https://github.com/deernet/Patched_APKs_by_Claude",
+    "integrations": false,
+    "disabled": false
   }
 }
