@@ -276,8 +276,16 @@ test("Patch display preserves options and distinguishes universal from empty res
   runInNewContext(code,context);
   const options = [{key:"enabled",default:false}];
   assert.equal(context.transformPatch({packages:[],compatiblePackages:null,options}).universal,true);
+  assert.equal(context.transformPatch({packages:[],compatiblePackages:[],universal:false}).universal,false);
+  assert.equal(context.transformPatch({packages:[],compatiblePackages:[]}).universal,true);
   assert.equal(context.transformPatch({packages:[],compatiblePackages:{"com.video":[]},options}).universal,false);
-  const patch = context.transformPatch({packages:[{name:"com.video",versions:[]}],options});
+  const patch = context.transformPatch({packages:[{name:"com.video",versions:[]}],options,
+    use:false,dependencies:["Core"]});
+  assert.equal(context.transformPatch({packages:[],default:false}).use,false);
+  assert.equal(context.transformPatch({packages:[],excluded:true}).use,false);
+  assert.equal(context.transformPatch({packages:[]}).use,null);
+  assert.equal(patch.use,false);
+  assert.deepEqual(patch.dependencies,["Core"]);
   assert.equal(patch.universal,false);
   assert.equal(patch.options,options);
 });

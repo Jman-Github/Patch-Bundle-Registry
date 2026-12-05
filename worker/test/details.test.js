@@ -373,6 +373,47 @@ test("Comparison loads history only when opened and explains when no verified ba
     assert.match(dialog.querySelector(".release-comparison").innerHTML, /No other releases with verified patch metadata/);
 });
 
+test("Opening comparison rechecks a previously unverified release against current history", async t => {
+    const {api, dialog} = browser(t, async () => [], {
+        comparisonReleases: async () => ({candidates: []})
+    });
+    await api.openBundle({id:"new", version:"v2", sourceUrl:"https://github.com/o/a",
+        hasPatches:false, metadataStatus:"unverified"}, {section:"compare"});
+    assert.match(dialog.querySelector(".release-comparison").innerHTML,
+        /No other releases with verified patch metadata/);
+});
+
+test("A changed patch shows its target when another same-name variant is unchanged", async t => {
+    const source = {sourceUrl:"https://github.com/o/a", hasPatches:true, metadataStatus:"verified"};
+    const selected = {...source, id:"new", version:"v2", patchCount:2};
+    const baseline = {...source, id:"old", version:"v1", patchCount:2};
+    const variants = use => ["com.music", "com.video"].map(name => ({
+        name:"Hide ads", use, compatiblePackages:[{name}]
+    }));
+    const {api, dialog} = browser(t, async () => [], {
+        comparisonReleases: async () => ({candidates:[baseline], selected, defaultId:baseline.id}),
+        comparisonPatches: async (current, previous) => {
+            assert.equal(current, selected);
+            assert.equal(previous, baseline);
+            const currentVariants = variants(true);
+            currentVariants[1].use = false;
+            return [currentVariants, variants(false)];
+        }
+    });
+    const previousOption = Object.getOwnPropertyDescriptor(globalThis, "Option");
+    globalThis.Option = class {};
+    t.after(() => {
+        if (previousOption) Object.defineProperty(globalThis, "Option", previousOption);
+        else delete globalThis.Option;
+    });
+    const panel = dialog.querySelector(".release-comparison");
+    panel.querySelector("select").replaceChildren = () => {};
+    await api.openBundle({...selected, patchCount:1}, {section:"compare"});
+    const output = panel.querySelector("[data-diff-results]").innerHTML;
+    assert.match(output, /Hide ads \(com\.music\)/);
+    assert.doesNotMatch(output, /com\.video/);
+});
+
 test("Closing a comparison during its history request prevents follow-up work", async t => {
     let resolveHistory;
     const history = new Promise(resolve => { resolveHistory = resolve; });

@@ -59,7 +59,7 @@ jobs:
           else
             git --no-pager diff -- config/sources.json
           fi
-      - name: Push the inventory to start the catalog refresh
+      - name: Push source inventory changes
         if: inputs.dry_run != true
         env:
           GH_TOKEN: ${{ steps.sources-token.outputs.token }}
@@ -75,7 +75,7 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- config/sources.json
           git commit -m 'chore: update patch sources'
-          # The same credential used by catalog publication also delivers the push event.
+          # The GitHub App token lets this push trigger catalog validation.
           gh auth setup-git --hostname github.com --force
           git push origin HEAD:refs/heads/bundles
       - name: Report incomplete verification

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 import worker from "../src/index.js";
+import {compareReleaseDates, releaseTimestamp} from "../../shared/catalog.js";
 import {D1Catalog} from "../src/d1-catalog.js";
 import {CatalogSubscriptions} from "../src/subscriptions.js";
 import {handleAdmission} from "../src/subscription-admission.js";
@@ -141,6 +142,121 @@ test("Bundle details recover from a changed generation once and retain all filte
   calls=0;context.catalog.patchRows=async()=>{calls++;throw Error("permanent");};
   await assert.rejects(context.bundlePatches({id:"missing"}),/permanent/);
   assert.equal(calls,2); // Recovery is attempted once; the second failure is returned.
+});
+
+test("Comparisons use verified inventories even after browsing an unverified row", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function bundlePatches("), source.indexOf("\nasync function bundleChangelog("));
+  const calls = [];
+  const catalog = {manifest: {generation: "g"}, patchRows: async args => {
+    calls.push([args.bundle_id, args.include_unverified]);
+    return {rows: args.include_unverified ? [{name: "Retained"}] : []};
+  }};
+  const context = {catalog, transformPatch: row => row};
+  runInNewContext(code, context);
+  await context.bundlePatches({id: "new"});
+  const lists = await context.comparisonPatches({id: "new"}, {id: "old"}, "g");
+  assert.equal(lists.flat().length, 0);
+  assert.deepEqual(calls, [["new", true], ["new", false], ["old", false]]);
+});
+
+test("A partial verified inventory cannot produce a diff or poison a retry", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function bundlePatches("), source.indexOf("\nasync function bundleChangelog("));
+  let available = false;
+  const catalog = {manifest: {generation: "g"}, patchRows: async ({bundle_id}) => ({
+    rows: bundle_id === "new" && available ? [{name: "Ads"}] : []
+  })};
+  const context = {catalog, transformPatch: row => row};
+  runInNewContext(code, context);
+  const compare = () => context.comparisonPatches({id: "new", patchCount: 1}, {id: "old", patchCount: 0}, "g");
+  await assert.rejects(compare(), /expected 1.*received 0/i);
+  available = true;
+  const [current, previous] = await compare();
+  assert.deepEqual(Array.from(current, row => row.name), ["Ads"]);
+  assert.equal(previous.length, 0);
+});
+
+test("Expired comparison inventories are retried with the new release counts", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function bundlePatches("), source.indexOf("\nasync function bundleChangelog("));
+  const expired = Object.assign(new Error("Expired generation"), {generationUnavailable: true});
+  const freshReads = [];
+  const fresh = {manifest: {generation: "g2"}, patchRows: async ({bundle_id}) => {
+    freshReads.push(bundle_id);
+    return {rows: bundle_id === "selected" ? [{name: "New inventory"}] : []};
+  }};
+  const context = {catalog: {manifest: {generation: "g1"}, patchRows: async ({bundle_id}) => {
+    if (bundle_id === "selected") throw expired;
+    return {rows: []};
+  }}, transformPatch: row => row, recoverGeneration: async () => {
+    context.catalog = fresh;
+    context.bundlePatches.cache.clear();
+    return true;
+  }};
+  runInNewContext(code, context);
+  const baseline = {id: "baseline", patchCount: 0};
+  const compare = (generation, patchCount) => context.comparisonPatches({id: "selected", patchCount}, baseline, generation);
+  await assert.rejects(compare("g1", 2), /catalog changed/i);
+  assert.deepEqual(freshReads, []);
+  const [selected] = await compare("g2", 1);
+  assert.equal(selected[0].name, "New inventory");
+  assert.deepEqual(freshReads, ["selected", "baseline"]);
+});
+
+test("Comparison history recovers once when the catalog generation expires", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function comparisonReleases("), source.indexOf("\nasync function comparisonPatches("));
+  const expired = Object.assign(new Error("Expired generation"), {generationUnavailable: true});
+  const selected = {id: "release", source: {url: "repo"}, bundle_type: "family",
+    metadata_status: "verified", patch_list_available: true};
+  const requested = [];
+  const stale = {historyBundles: async sourceUrl => { requested.push(sourceUrl); throw expired; }};
+  const fresh = {manifest: {generation: "new"}, historyBundles: async sourceUrl => {
+    requested.push(sourceUrl);
+    return [selected];
+  }};
+  let recoveries = 0;
+  const context = {catalog: stale, transformBundle: row => row, compareReleaseDates, releaseTimestamp,
+    recoverGeneration: async error => {
+      assert.equal(error, expired);
+      recoveries++;
+      context.catalog = fresh;
+      return true;
+    }};
+  runInNewContext(code, context);
+  const load = () => context.comparisonReleases({id: "release", sourceUrl: "repo", bundleType: "family"});
+  const result = await load();
+  assert.equal(result.generation, "new");
+  assert.equal(result.selected, selected);
+  assert.deepEqual(requested, ["repo", "repo"]);
+  assert.equal(recoveries, 1);
+
+  context.catalog = stale;
+  fresh.historyBundles = async () => { throw expired; };
+  await assert.rejects(load(), expired);
+  assert.equal(recoveries, 2);
+});
+
+test("Default baseline requires a known earlier date and verified metadata", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function comparisonReleases("), source.indexOf("\nasync function comparisonPatches("));
+  const row = (id, date, status = "verified") => ({
+    id, created_at: date, source: {url: "repo"}, bundle_type: "family",
+    patch_list_available: true, metadata_status: status
+  });
+  const rows = [row("selected", "2026-05-02"), row("tie", "2026-05-02"),
+    row("fallback", "2026-05-01", "unverified"), row("older", "2026-04-30"), row("undated", null)];
+  const context = {catalog: {manifest: {}, historyBundles: async () => rows},
+    transformBundle: item => item, compareReleaseDates, releaseTimestamp};
+  runInNewContext(code, context);
+  const load = id => context.comparisonReleases({id, bundleType: "family", sourceUrl: "repo"});
+  const {defaultId, candidates, selected} = await load("selected");
+  assert.equal(selected, rows[0]);
+  assert.equal(defaultId, "older");
+  assert.ok(candidates.some(item => item.id === "tie"));
+  assert.equal((await load("older")).defaultId, undefined);
+  assert.equal((await load("undated")).defaultId, undefined);
 });
 
 function storage(values=new Map()) {

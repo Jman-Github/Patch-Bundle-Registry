@@ -31,6 +31,47 @@ test("Reordered patch metadata and app display-name changes leave the diff empty
     assert.deepEqual(comparePatchLists([before],[after]), { added:[], removed:[], changed:[] });
 });
 
+test("Repeated entries for an app compare by the versions they support", () => {
+    const versions = (...lists) => patch("Ads", {
+        compatiblePackages: lists.map(versions => ({name: "com.video", versions}))
+    });
+    const split = versions(["1"], ["2", "1"]);
+    assert.deepEqual(comparePatchLists([split], [versions(["2", "1"])]).changed, []);
+    assert.deepEqual(comparePatchLists([versions(["1"], [])], [versions([], ["1"])]).changed, []);
+    assert.deepEqual(comparePatchLists([versions(["1"], [])], [versions([])]).changed[0].fields, ["compatibility"]);
+    assert.deepEqual(comparePatchLists([split], [versions(["1"])]).changed[0].fields, ["compatibility"]);
+});
+
+test("Release comparison includes default selection and dependency changes", () => {
+    const before = patch("Ads", {use: false, dependencies: ["Core", "Video"]});
+    const reordered = patch("Ads", {use: false, dependencies: ["Video", " Core ", "Core"]});
+    assert.deepEqual(comparePatchLists([before], [reordered]).changed, []);
+    const after = patch("Ads", {use: true, dependencies: ["Core"], category: "Privacy"});
+    assert.deepEqual(comparePatchLists([before], [after]).changed, [
+        {before, after, fields: ["use", "dependencies", "category"]}
+    ]);
+});
+
+test("Duplicate names with distinct package targets keep their own changes", () => {
+    const variant = (name, description) => patch("Ads", {compatiblePackages: [{name}], description});
+    const video = variant("com.video", "Old video"), music = variant("com.music", "Old music");
+    const video2 = variant("com.video", "New video"), music2 = variant("com.music", "New music");
+    assert.deepEqual(comparePatchLists([video, music], [music2, video2]), {
+        added: [], removed: [], changed: [
+            {before: video, after: video2, fields: ["description"]},
+            {before: music, after: music2, fields: ["description"]}
+        ]
+    });
+});
+
+test("An unchanged sibling does not pair variants for different apps", () => {
+    const variant = name => patch("Ads", {compatiblePackages: [{name}]});
+    const music = variant("com.music"), video = variant("com.video"), news = variant("com.news");
+    assert.deepEqual(comparePatchLists([music, video], [news, music]), {
+        added: [news], removed: [video], changed: []
+    });
+});
+
 test("Source indentation changes alone do not change a patch description", () => {
     const before = patch("Logo", {description:"\n    Choose a file.\n\n    - logo.png\n- mask.png\n"});
     const after = patch("Logo", {description:"Choose a file.\n\n- logo.png\n- mask.png"});
@@ -85,5 +126,10 @@ test("Word differences retain original text and highlight only the words that ch
     assert.equal(diff.filter(item => item.kind !== "removed").map(item => item.text).join(""), after);
     assert.deepEqual(diff.filter(item => item.kind !== "same").map(item => item.text), ["video ", "player "]);
     const long = "a ".repeat(500);
-    assert.deepEqual(wordDiff(long, long + "b").map(item => item.kind), ["removed", "added"]);
+    assert.deepEqual(wordDiff(long, long + "b"), [{kind:"same", text:long}, {kind:"added", text:"b"}]);
+    assert.deepEqual(wordDiff(long + "old " + long, long + "new " + long), [
+        {kind:"same", text:long}, {kind:"removed", text:"old "},
+        {kind:"added", text:"new "}, {kind:"same", text:long}
+    ]);
+    assert.deepEqual(wordDiff(long, "z ".repeat(500)).map(item => item.kind), ["removed", "added"]);
 });

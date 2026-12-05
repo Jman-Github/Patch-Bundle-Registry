@@ -1,9 +1,6 @@
 name: Refresh patch catalog
 
 on:
-  push:
-    branches: [bundles]
-    paths: ['config/sources.json']
   workflow_dispatch:
     inputs:
       source:

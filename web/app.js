@@ -696,32 +696,44 @@ async function selectBundleVersion(version) {
 }
 
 function transformPatch(patch) {
+    // Older publisher inventories use default or the inverse excluded flag.
+    const enabled = [patch.use, patch.default].find(value => typeof value === "boolean") ??
+        (typeof patch.excluded === "boolean" ? !patch.excluded : null);
     return { name: patch.name, display_name: patch.display_name, description: patch.description,
         hidden: patch.hidden === true, options: patch.options || [],
-        universal: patch.packages.length === 0 && (patch.compatiblePackages == null || Object.keys(patch.compatiblePackages).length === 0),
+        use: enabled, dependencies: patch.dependencies,
+        category: typeof patch.category === "string" ? patch.category.trim() : "",
+        universal: patch.packages.length === 0 && patch.universal !== false &&
+            (patch.compatiblePackages == null || Object.keys(patch.compatiblePackages).length === 0),
         compatiblePackages: patch.packages.map(pkg => ({ name: pkg.name, appName: pkg.app_name || pkg.name, versions: pkg.versions })) };
 }
 
-async function bundlePatches(bundle) {
+async function bundlePatches(bundle, { verifiedOnly = false } = {}) {
     const cache = bundlePatches.cache = bundlePatches.cache || new Map();
-    const key = `${bundle.id}:${bundle.appPackage || ""}`;
-    if (bundle.loadedPatches) return bundle.loadedPatches;
+    const key = JSON.stringify([bundle.id, bundle.appPackage || "", verifiedOnly, verifiedOnly ? bundle.patchCount : null]);
+    if (!verifiedOnly && bundle.loadedPatches) return bundle.loadedPatches;
     if (cache.has(key)) return cache.get(key);
     const loadPromise = (async () => {
-        const load = () => catalog.patchRows({ bundle_id: bundle.id, package: bundle.appPackage,
-            all: true, include_unverified: true, compact: true });
+        const activeCatalog = catalog;
+        const load = source => source.patchRows({ bundle_id: bundle.id, package: bundle.appPackage,
+            all: true, include_unverified: !verifiedOnly, compact: true });
         let result;
-        try { result = await load(); }
+        try { result = await load(activeCatalog); }
         catch (error) {
-            if (!await recoverGeneration(error, true)) throw error;
-            result = await load();
+            if (catalog === activeCatalog && !await recoverGeneration(error, true)) throw error;
+            // A comparison must reload its release counts before reading a new inventory.
+            if (verifiedOnly) throw new Error("The catalog changed. Retry to compare the current metadata.");
+            result = await load(catalog);
         }
-        return result.rows.filter(patch => !patch.hidden && !patch.loader_excluded).map(transformPatch);
+        const patches = result.rows.filter(patch => !patch.hidden && !patch.loader_excluded).map(transformPatch);
+        if (verifiedOnly && Number.isSafeInteger(bundle.patchCount) && patches.length !== bundle.patchCount)
+            throw new Error(`Verified patch count mismatch for ${bundle.version || bundle.id}. Expected ${bundle.patchCount}, received ${patches.length}.`);
+        return patches;
     })();
     cache.set(key, loadPromise);
     try {
         const patches = await loadPromise;
-        bundle.loadedPatches = patches;
+        if (!verifiedOnly) bundle.loadedPatches = patches;
         return patches;
     } catch (error) {
         if (cache.get(key) === loadPromise) cache.delete(key);
@@ -730,20 +742,32 @@ async function bundlePatches(bundle) {
 }
 
 async function comparisonReleases(bundle) {
-    const activeCatalog = catalog;
-    const history = activeCatalog.historyBundles
-        ? await activeCatalog.historyBundles(bundle.sourceUrl)
-        : summaries;
+    const readHistory = active => active.historyBundles ? active.historyBundles(bundle.sourceUrl) : summaries;
+    let activeCatalog = catalog;
+    let history;
+    try {
+        history = await readHistory(activeCatalog);
+    } catch (error) {
+        if (!error.generationUnavailable ||
+            (catalog === activeCatalog && !await recoverGeneration(error, true))) throw error;
+        activeCatalog = catalog;
+        history = await readHistory(activeCatalog);
+    }
     const releases = history.filter(item => item.source?.url === bundle.sourceUrl &&
         item.bundle_type === bundle.bundleType).sort(compareReleaseDates);
     const currentIndex = releases.findIndex(item => item.id === bundle.id);
-    const baseline = releases.slice(currentIndex + 1).find(item =>
-        item.patch_list_available && item.metadata_status === "verified");
+
     if (catalog !== activeCatalog) throw new Error("The catalog changed. Retry to load the current releases.");
     if (currentIndex < 0 || !releases[currentIndex].patch_list_available || releases[currentIndex].metadata_status !== "verified")
         throw new Error("Verified patch metadata is unavailable for this release in the current catalog.");
+    const selectedTime = releaseTimestamp(releases[currentIndex].created_at);
+    const baseline = releases.find(item => {
+        const time = releaseTimestamp(item.created_at);
+        return Number.isFinite(time) && time < selectedTime && item.patch_list_available && item.metadata_status === "verified";
+    });
     return {
         generation: activeCatalog.manifest.generation,
+        selected: transformBundle(releases[currentIndex]),
         candidates: releases.filter(item => item.id !== bundle.id &&
             item.patch_list_available && item.metadata_status === "verified").map(transformBundle),
         defaultId: baseline?.id
@@ -755,7 +779,7 @@ async function comparisonPatches(bundle, baseline, generation) {
     if (original.manifest.generation !== generation)
         throw new Error("The catalog changed. Retry to compare the current metadata.");
     const results = await Promise.all([bundle, baseline].map(item =>
-        bundlePatches({ id: item.id })));
+        bundlePatches({ id: item.id, version: item.version, patchCount: item.patchCount }, { verifiedOnly: true })));
     if (catalog !== original) throw new Error("The catalog changed. Retry to compare the current metadata.");
     return results;
 }

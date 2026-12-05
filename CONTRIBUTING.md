@@ -15,7 +15,7 @@ To submit a source directly, edit [config/sources.json](config/sources.json) and
 - Set `integrations: false` when no separate integrations APK is needed. For legacy bundles requiring one, set `integrations: true` and add `integration` with its normal repository URL immediately after it. Keep this enabled if historical releases still need integrations.
 - Include `disabled: false` for an active source. Setting it to `true` disables every channel and format from that repository; an optional `unavailable_reason` explains why.
 
-Include an example release artifact. Catalog snapshots are generated automatically; source submissions should change the inventory rather than generated data.
+Include an example release artifact and update the source inventory. Pushes to `main` and `bundles` run **Validate patch catalog**. To refresh the catalog after a source change, run **Refresh patch catalog** from the Actions tab or dispatch that workflow externally.
 
 ## Report a problem
 
@@ -46,9 +46,9 @@ To correct a name or provide metadata for an unlisted application, add an entry 
 
 ## Preview website changes
 
-Run `python scripts/preview_site.py --refresh-apps`, then open `http://localhost:8790`. Stop with Ctrl+C. The preview rebuilds its catalog under the ignored `internal/site-preview` directory and serves your current website files; it does not update the tracked database or publish anything.
+From the repository root, run `python scripts/preview_site.py --live` and open <http://localhost:8790>. The preview serves your working-tree website files and reads data from the live catalog. Press Ctrl+C to stop the server.
 
-The optional `--refresh-apps` flag populates cached F-Droid and bounded Google Play metadata. Omit it for faster restarts using cached names and icons. Apps without a public listing still use their package name and an initials icon.
+To test against a local catalog snapshot, run `python scripts/preview_site.py`. With a snapshot in `database/`, this builds a separate catalog in `internal/site-preview` using your current configuration. It uses live data if a local snapshot is unavailable. Add `--refresh-apps` in local snapshot mode to fetch fresh F-Droid and Google Play names and icons.
 
 ## Validate API changes
 

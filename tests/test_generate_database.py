@@ -2005,8 +2005,11 @@ def test_valid_fallback_metadata_wins_over_missing_or_stale_history(tmp_path):
 def test_empty_compatible_versions_do_not_create_unrestricted_packages(tmp_path):
     from jsonschema import Draft202012Validator
 
+    from scripts.catalog_records import catalog_records
+
     folder = fixture(tmp_path)
     entries = [
+        {"name": "Universal", "compatiblePackages": None},
         {"name": "Any version", "compatiblePackages": {"com.any": None}},
         {"name": "No versions", "compatiblePackages": {"com.none": []}},
         {
@@ -2048,6 +2051,12 @@ def test_empty_compatible_versions_do_not_create_unrestricted_packages(tmp_path)
     assert set(index["packages"]) == {"com.any", "com.array.any", "com.specific"}
     rows = [p for page in index["pages"] for p in db.read_json(path / page)]
     assert next(p for p in rows if p["name"] == "No versions")["packages"] == []
+    _, d1_records = catalog_records(tmp_path)
+    patches = {row["name"]: row for (kind, _), row in d1_records.items() if kind == "patch"}
+    assert patches["No versions"]["compatiblePackages"] == []
+    assert patches["Universal"]["compatiblePackages"] == []
+    assert patches["No versions"]["universal"] is False
+    assert "universal" not in patches["Universal"]
     assert manifest["counts"]["patches"] == len(entries)
     assert bundles[0]["patch_count"] == len(entries)
     for file in folder.iterdir():

@@ -72,6 +72,10 @@ def catalog_records(root):
             continue
         for row in read(name):
             key = row["id"]
+            # Normalizing an explicit restriction with no supported versions yields the
+            # same empty package list as a universal patch. Preserve the distinction.
+            if not row["packages"] and row.get("compatiblePackages"):
+                row["universal"] = False
             add(
                 "patch",
                 key,
