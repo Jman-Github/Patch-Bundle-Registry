@@ -229,11 +229,6 @@
     "integrations": false,
     "disabled": false
   },
-  "hoo-dles": {
-    "patches": "https://github.com/hoo-dles/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "vinceTheProgrammer": {
     "patches": "https://github.com/vinceTheProgrammer/sticknodes-patches",
     "integrations": false,
