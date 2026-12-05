@@ -5194,5 +5194,10 @@
     "patches": "https://github.com/deernet/Patched_APKs_by_Claude",
     "integrations": false,
     "disabled": false
+  },
+  "ginarena-patch-2": {
+    "patches": "https://github.com/ginDoki19/GinArena-patch",
+    "integrations": false,
+    "disabled": false
   }
 }
