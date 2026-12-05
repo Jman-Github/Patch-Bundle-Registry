@@ -3280,11 +3280,6 @@
     "integrations": false,
     "disabled": false
   },
-  "kmmiio99o-reseam-patches": {
-    "patches": "https://github.com/kmmiio99o/reseam-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "rj-patches": {
     "patches": "https://gitlab.com/rudrakshrajpurohit417/rj-patches",
     "integrations": false,
