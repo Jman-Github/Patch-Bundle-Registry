@@ -4040,11 +4040,6 @@
     "integrations": false,
     "disabled": false
   },
-  "ginarena-patch-2": {
-    "patches": "https://github.com/ginDoki19/GinArena-patch",
-    "integrations": false,
-    "disabled": false
-  },
   "line-notification-patches": {
     "patches": "https://github.com/gomjirak0803/line-notification-patches",
     "integrations": false,
