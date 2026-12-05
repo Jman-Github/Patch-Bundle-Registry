@@ -43,6 +43,42 @@
       "fallback": true
     },
     {
+      "id": "morphe-1-0-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.0.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.0.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-0-1",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.0.1",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.0.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-1-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.1.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.1.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
       "id": "morphe-early",
       "family": "Morphe:V1",
       "loader": "morphe",
@@ -67,6 +103,18 @@
       "fallback": false
     },
     {
+      "id": "morphe-1-3-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.3.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.3.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
       "id": "morphe-1-3-1",
       "family": "Morphe:V1",
       "loader": "morphe",
@@ -79,12 +127,48 @@
       "fallback": true
     },
     {
-      "id": "morphe-1-3-0",
+      "id": "morphe-1-3-2",
       "family": "Morphe:V1",
       "loader": "morphe",
-      "coordinate": "app.morphe:morphe-patcher:1.3.0",
+      "coordinate": "app.morphe:morphe-patcher:1.3.2",
       "dependencies": [
-        "app.morphe:morphe-patcher:1.3.0",
+        "app.morphe:morphe-patcher:1.3.2",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-3-3",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.3.3",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.3.3",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-4-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.4.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.4.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-4-1",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.4.1",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.4.1",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": null,
@@ -103,12 +187,48 @@
       "fallback": true
     },
     {
+      "id": "morphe-1-5-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.5.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.5.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-5-1",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.5.1",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.5.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
       "id": "morphe-1-5-2",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "app.morphe:morphe-patcher:1.5.2",
       "dependencies": [
         "app.morphe:morphe-patcher:1.5.2",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-6-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.6.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.6.0",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": null,
@@ -127,12 +247,72 @@
       "fallback": true
     },
     {
+      "id": "morphe-1-8-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.8.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.8.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-9-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.9.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.9.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-10-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.10.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.10.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-11-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.11.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.11.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
       "id": "morphe-1-12-0",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "app.morphe:morphe-patcher:1.12.0",
       "dependencies": [
         "app.morphe:morphe-patcher:1.12.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-13-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.13.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.13.0",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": null,
@@ -151,12 +331,48 @@
       "fallback": true
     },
     {
+      "id": "morphe-1-14-1",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.14.1",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.14.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-1-15-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:1.15.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:1.15.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
       "id": "morphe-1-15-1",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "app.morphe:morphe-patcher:1.15.1",
       "dependencies": [
         "app.morphe:morphe-patcher:1.15.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-2-0-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.0.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.0.0",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": null,
@@ -223,12 +439,72 @@
       "fallback": true
     },
     {
-      "id": "morphe-latest",
+      "id": "morphe-2-5-0",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "app.morphe:morphe-patcher:2.5.0",
       "dependencies": [
         "app.morphe:morphe-patcher:2.5.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-2-6-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.6.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.6.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-2-7-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.7.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.7.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-2-8-0",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.8.0",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.8.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-2-8-1",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.8.1",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.8.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-latest",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "app.morphe:morphe-patcher:2.8.2",
+      "dependencies": [
+        "app.morphe:morphe-patcher:2.8.2",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": ">1.2.0",
@@ -277,6 +553,139 @@
       "fallback": true
     },
     {
+      "id": "reseam-v1-4-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.4.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.4.0/reseam-windows-x64.exe",
+          "sha256": "90021ce38dea694eed223e28d4f0e96cd54ee17bdfc19bc9cb69f687cc396848"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.4.0/reseam-linux-x64",
+          "sha256": "347f06e691be83d1fcec84f31b93be69efecba07876ec7efc1d635b0a58f4fe5"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-3-2",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.3.2",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.2/reseam-windows-x64.exe",
+          "sha256": "a1eaa41172432d0844321fcda6a09bcf2bbf2f5d1034830c1b7f64931c30a75f"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.2/reseam-linux-x64",
+          "sha256": "440ce8085a84b5d53230e3dad0865fd3b54ff3597e602be36e3ba754e8674dc8"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-3-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.3.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.1/reseam-windows-x64.exe",
+          "sha256": "4ccd498c71cd54ce7a327cbed0fcd4ebbd40eb0fc2922c17ec2426c0a887fcdb"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.1/reseam-linux-x64",
+          "sha256": "e2e7872d158aa93957207efb28bfd1fa99d276f016d4bface654b6b01e0b1c2d"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-3-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.3.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.0/reseam-windows-x64.exe",
+          "sha256": "6c4583ef3c858485f93074cfea76c9ee55d6b68be663dec242dbb854bacd02e0"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.3.0/reseam-linux-x64",
+          "sha256": "95412afe9d004c184c5fd108f43e2649191679c39babecbae786c5c09eefee89"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-2-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.2.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.2.1/reseam-windows-x64.exe",
+          "sha256": "dec6c896c7d35c23416bbe34c05b750d5106f75a38ef68dea062536c862b15e5"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.2.1/reseam-linux-x64",
+          "sha256": "3b695a8f079d7d39dbbc0c6fc11d39e5b4cb59193547c400c776355a1c1b0a3f"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-2-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.2.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.2.0/reseam-windows-x64.exe",
+          "sha256": "90c0f5201412e56f79dbb3a9b6fcbfd98f63c7934a621dfc30b2ae40548cea9a"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.2.0/reseam-linux-x64",
+          "sha256": "72ce496dbf35385d40c5034ddd30cdd24db069b79e7fac7bc396dfe5297a537a"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-1-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.1.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.1.0/reseam-windows-x64.exe",
+          "sha256": "aadf07d60cbcbe0edc7c1f161b40a22b655dd1a7e8fddefac57c068c9b2596d3"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.1.0/reseam-linux-x64",
+          "sha256": "cdc3f4069298134ea019124d1755afbb0a51d64ddb04c0111e45e51fc8a9a1a5"
+        }
+      }
+    },
+    {
       "id": "reseam-v1-0-1",
       "family": "Reseam",
       "loader": "reseam",
@@ -286,11 +695,11 @@
       "fallback": true,
       "executables": {
         "windows-x64": {
-          "url": "https://cdn.reseam.app/engine/v1.0.1/reseam-windows-x64.exe",
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.0.1/reseam-windows-x64.exe",
           "sha256": "9879469cee0e09477d027ce4cb65da5771874063500bf05d032dddcbc3991eb9"
         },
         "linux-x64": {
-          "url": "https://cdn.reseam.app/engine/v1.0.1/reseam-linux-x64",
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.0.1/reseam-linux-x64",
           "sha256": "7c52bfba91e56aae7c3117840f2e76d37ab433b259aa605a40d35e5920c0c224"
         }
       }
@@ -305,11 +714,11 @@
       "fallback": true,
       "executables": {
         "windows-x64": {
-          "url": "https://cdn.reseam.app/engine/v1.0.0/reseam-windows-x64.exe",
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.0.0/reseam-windows-x64.exe",
           "sha256": "1d7dfd94035ec48b6f6bb65d8716be7e0878e2853f5c8fdf311ae913f69e1e61"
         },
         "linux-x64": {
-          "url": "https://cdn.reseam.app/engine/v1.0.0/reseam-linux-x64",
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.0.0/reseam-linux-x64",
           "sha256": "c5dd165f2f424fcf0960ba5c20cb9634da5d2a7d2e1095e67b155dd4e4d45332"
         }
       }
@@ -324,12 +733,50 @@
       "fallback": true,
       "executables": {
         "windows-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.42.2/reseam-windows-x64.exe",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.2/reseam-windows-x64.exe",
           "sha256": "c1d99133ea96fbb10c7a4969daa3aaf744474385ac9f353a31d790032a9bb605"
         },
         "linux-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.42.2/reseam-linux-x64",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.2/reseam-linux-x64",
           "sha256": "334a6f4c49fe31e69d6cac8bedb3073f8c6e72d330e73e6e741c5b8477a9afc6"
+        }
+      }
+    },
+    {
+      "id": "reseam-v0-42-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:0.42.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.1/reseam-windows-x64.exe",
+          "sha256": "bfd98ef401c785449456e795f6a5cef92128b333ac28b1805e4b560c8e2ed985"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.1/reseam-linux-x64",
+          "sha256": "29348e5abce1df4fe1ddc0468ea021223d11576adcee9b7d919b65b2a69c33a8"
+        }
+      }
+    },
+    {
+      "id": "reseam-v0-42-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:0.42.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.0/reseam-windows-x64.exe",
+          "sha256": "f2020016fad7a9c5423cd8a58cd39b1b5f9ed87e37a8bd7f62187ed1efa30b24"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.42.0/reseam-linux-x64",
+          "sha256": "bf8f8ea7e3c148012894e9557c227caed6059d1ba3af33dce75476c5b405a338"
         }
       }
     },
@@ -343,11 +790,11 @@
       "fallback": true,
       "executables": {
         "windows-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.41.0/reseam-windows-x64.exe",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.41.0/reseam-windows-x64.exe",
           "sha256": "e34b79faa88eb7c34a30e9f69f78700c7551f084d951e0197cec79148647a2fb"
         },
         "linux-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.41.0/reseam-linux-x64",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.41.0/reseam-linux-x64",
           "sha256": "a0a28b3baaa160bdb1ccbea649f79d86e88d7c02fc758e2b72c892c40d64039d"
         }
       }
@@ -362,11 +809,11 @@
       "fallback": true,
       "executables": {
         "windows-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.40.0/reseam-windows-x64.exe",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.40.0/reseam-windows-x64.exe",
           "sha256": "6411a2d7beb39ab1120d7d6ff645678f119e152aaa9eae749d1f2639eb3cae90"
         },
         "linux-x64": {
-          "url": "https://cdn.reseam.app/engine/v0.40.0/reseam-linux-x64",
+          "url": "https://github.com/Reseam/reseam/releases/download/v0.40.0/reseam-linux-x64",
           "sha256": "24e0ff697ff04792f19981081fdbe0e265658304dd23b2c757e450b7019156f3"
         }
       }
