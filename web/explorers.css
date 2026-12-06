@@ -114,3 +114,41 @@ body.graphiql-light #graphiql .graphiql-container {
         border-top: 1px solid currentColor;
     }
 }
+
+@media (max-width: 480px) {
+    .rest-page .swagger-ui .responses-inner,
+    .rest-page .swagger-ui .table-container { padding-inline: 8px; }
+    .rest-page .swagger-ui .responses-table .response-col_status {
+        min-width: 5ch;
+        width: 5ch;
+    }
+    .rest-page .swagger-ui .responses-table .response-col_links {
+        min-width: 7ch;
+        width: 7ch;
+        padding-left: 6px;
+        overflow-wrap: anywhere;
+    }
+    .rest-page .swagger-ui .live-responses-table { table-layout: fixed; }
+
+    #graphiql .graphiql-editors:has(.graphiql-editor-tools button.active) {
+        min-height: 330px;
+    }
+    #graphiql .graphiql-query-editor {
+        flex-direction: column;
+        padding: 8px;
+        gap: 4px;
+    }
+    #graphiql .graphiql-query-editor > .graphiql-editor {
+        flex: 1;
+        min-height: 0;
+        width: 100%;
+    }
+    #graphiql .graphiql-query-editor > .graphiql-toolbar {
+        display: flex;
+        flex: 0 0 auto;
+        width: 100%;
+        align-items: center;
+        gap: 4px;
+    }
+    #graphiql .graphiql-toolbar > button { margin: 0; }
+}

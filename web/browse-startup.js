@@ -67,10 +67,10 @@
         byId("bundle-version-field").hidden = tab === "apps";
         document.querySelector(".filter-row").classList.toggle("apps-filters", tab === "apps");
         byId("apps-note").hidden = tab !== "apps";
-        byId("status").textContent = changelogs ? "Loading changelogs..." :
+        byId("browse-status").textContent = changelogs ? "Loading changelogs..." :
             tab === "apps" ? "Loading apps..." : "Loading bundles...";
         byId("catalog-app").addEventListener?.("error", () => {
-            byId("status").textContent = "The catalog interface could not start.";
+            byId("browse-status").textContent = "The catalog interface could not start.";
             byId("catalog-stats").textContent = "Catalog statistics unavailable";
             byId("catalog-retry").hidden = false;
             byId("catalog-retry").addEventListener("click", () => location.reload());

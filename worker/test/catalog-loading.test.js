@@ -114,7 +114,7 @@ test("Browse includes Reseam internal patches found by readable-name search alia
   const calls=[];
   const env={currentTab:"bundles",currentSearchQuery:"feed filter",currentPackageFilter:"",
     currentSourceUrl:"",currentBundleType:"",currentBundleVersion:"",currentFilter:"latest",
-    allBundles:[bundle],filteredBundles:[],searchSequence:0,status:{textContent:""},resetFilters:{hidden:true},
+    allBundles:[bundle],filteredBundles:[],searchSequence:0,status:{textContent:""},historyWarning:{textContent:""},resetFilters:{hidden:true},searchRetry:{hidden:true},
     resetResultsScroll(){},saveBrowsePreferences(){},setupVirtualizer(){},updateStatus(){},
     matchesReleaseFilter(){return true;},reseamInternalSearchAlias,patchDisplayName,
     transformPatch:patch=>({...patch,compatiblePackages:[]}),
@@ -159,6 +159,18 @@ test("Browse includes Reseam internal patches found by readable-name search alia
   await mixed.runBrowse();
   assert.deepEqual(mixed.filteredBundles.map(item=>item.id),[bundle.id,otherBundle.id]);
   assert.equal(mixed.filteredBundles[0].patches.length,1);
+
+  let cleared = false;
+  const failed = {...env, filteredBundles:[bundle], recoverGeneration:async()=>false,
+    clearVirtualizer(){ cleared = true; },
+    catalog:{async patchRows(){ throw new Error("Temporary failure"); }}};
+  runInNewContext(code+"\nthis.runBrowse=renderFilteredBundles;",failed);
+  await failed.runBrowse();
+  assert.equal(failed.filteredBundles.length,0);
+  assert.equal(cleared,true);
+  assert.equal(failed.status.textContent,"Search failed: Temporary failure");
+  assert.equal(failed.searchRetry.hidden,false);
+  assert.equal(failed.resetFilters.hidden,false);
 
   const spaced={...env,searchSequence:0,filteredBundles:[],currentSearchQuery:"feed  filter"};
   runInNewContext(code+"\nthis.runBrowse=renderFilteredBundles;",spaced);

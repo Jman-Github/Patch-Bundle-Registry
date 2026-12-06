@@ -36,8 +36,11 @@ const CHANGELOG_DAYS_PER_PAGE = 14;
 let releaseFeedLimit = CHANGELOG_DAYS_PER_PAGE;
 let displayedChangelogFilters, repaintChangelogs;
 const changelogCalendarState = { month: "", day: "" };
-const status = document.getElementById("status");
+const status = document.getElementById("browse-status");
+const historyWarning = document.getElementById("history-warning");
+const historyRetry = document.getElementById("history-retry");
 const retry = document.getElementById("catalog-retry");
+const searchRetry = document.getElementById("search-retry");
 const resetFilters = document.getElementById("reset-filters");
 const statsPanel = document.getElementById("catalog-stats");
 const viewToggle = document.getElementById("view-toggle");
@@ -234,7 +237,6 @@ const versionPicker = createFilterPicker({
 const typePicker = createFilterPicker({
     button: document.getElementById("bundle-type-picker"), select: bundleTypeFilter, label: "Choose a bundle type"
 });
-const renderAfterInput = debounce(() => { void renderFilteredBundles(); }, 150);
 adminAccess.textContent = "Manage sources";
 adminAccess.addEventListener("click", () => {
     window.open("https://github.com/" + (siteConfig?.repository || "Jman-Github/Patch-Bundle-Registry") +
@@ -258,10 +260,9 @@ function writeNavigation(changes = {}, { replace = false, userAction = false } =
     if (changed && userAction) navigationRevision++;
 }
 async function recoverRoute(error, sequence, route) {
-    if (sequence !== navigationRevision) return true;
+    if (sequence !== navigationRevision) return false;
     const recovered = await recoverGeneration(error);
-    if (sequence !== navigationRevision) return true;
-    if (recovered) await restoreNavigation(navigation.read() ?? route);
+    if (recovered && sequence === navigationRevision) await restoreNavigation(navigation.read() ?? route);
     return recovered;
 }
 
@@ -269,8 +270,15 @@ function mergeBundles(current, additional) {
     return [...new Map([...current, ...additional].map(bundle => [bundle.id, bundle])).values()];
 }
 
-function showHistoryWarning(retry) {
-    status.textContent += " · Older versions could not be loaded. " + retry;
+function mergeSourceHistory(history) {
+    const newSource = history.length > 0 && !summaries.some(row => row.source.url === history[0].source.url);
+    summaries = mergeBundles(summaries, history);
+    if (newSource) populateSourceOptions();
+}
+
+function showHistoryWarning() {
+    historyWarning.textContent = "Older versions could not be loaded.";
+    historyRetry.hidden = false;
 }
 
 async function restoreNavigation(route) {
@@ -291,25 +299,24 @@ async function restoreNavigation(route) {
         // for an explicit browse filter or if the linked ID is no longer available.
         const sources = new Set([route.browse.source, openBeforeHistory ? "" : detail?.source].filter(Boolean));
         if (route.browse.source && catalog.historyBundles) status.textContent = "Loading source versions...";
-        let historyUnavailable = false;
+        const unavailableSources = new Set();
         for (const source of sources) {
             if (!catalog.historyBundles) continue;
             try {
                 const history = await catalog.historyBundles(source);
                 if (selection !== sourceSelection) return;
-                summaries = mergeBundles(summaries, history);
+                mergeSourceHistory(history);
             } catch (error) {
                 if (selection !== sourceSelection) return;
-                if (sequence === navigationRevision && await recoverRoute(error, sequence, route)) return;
-                historyUnavailable = true;
+                if (await recoverRoute(error, sequence, route) || selection !== sourceSelection) return;
+                unavailableSources.add(source);
             }
         }
         if (selection !== sourceSelection) return;
-        restoreBrowsePreferences();
-        const restoredSelection = sourceSelection;
-        await renderFilteredBundles({ updateUrl: false });
-        if (historyUnavailable && restoredSelection === sourceSelection)
-            showHistoryWarning("Reload this link to retry.");
+        const historyUnavailable = unavailableSources.has(route.browse.source);
+        const filtersChanged = restoreBrowsePreferences({ historyUnavailable });
+        if (historyUnavailable) showHistoryWarning();
+        await renderFilteredBundles({ updateUrl: filtersChanged });
     };
     const openDetail = async () => {
         if (sequence !== navigationRevision) return;
@@ -353,7 +360,7 @@ async function restoreNavigation(route) {
             await openDetail();
         }
     } catch (error) {
-        if (await recoverRoute(error, sequence, route)) return;
+        if (await recoverRoute(error, sequence, route) || sequence !== navigationRevision) return;
         if (openBeforeHistory) await Promise.allSettled([browse]);
         if (sequence !== navigationRevision) return;
         status.textContent = "Unable to open shared link: " + error.message;
@@ -367,8 +374,42 @@ function updateReleaseControls() {
     }
 }
 
-function restoreBrowsePreferences(historyPending = false) {
-    sourceSelection++;
+let inputRenderTimer;
+function renderAfterInput() {
+    const sequence = ++searchSequence;
+    clearTimeout(inputRenderTimer);
+    inputRenderTimer = setTimeout(() => {
+        if (sequence === searchSequence) void renderFilteredBundles();
+    }, 150);
+}
+
+function beginSourceSelection() {
+    historyWarning.textContent = "";
+    historyRetry.hidden = true;
+    // A previous patch search may finish while the new source history is loading.
+    searchSequence++;
+    searchRetry.hidden = true;
+    resetFilters.hidden = true;
+    return ++sourceSelection;
+}
+
+let unlistedSourceOption;
+function syncSourceFilter(value) {
+    if (unlistedSourceOption && unlistedSourceOption.value !== value) {
+        unlistedSourceOption.remove();
+        unlistedSourceOption = null;
+    }
+    sourceFilter.value = value;
+    if (value && !sourceFilter.value) {
+        // Keep a linked source visible while its history is the only way to confirm it.
+        unlistedSourceOption = new Option(value, value, false, true);
+        sourceFilter.add(unlistedSourceOption);
+    }
+    sourcePicker.sync();
+}
+
+function restoreBrowsePreferences({ historyPending = false, historyUnavailable = false } = {}) {
+    beginSourceSelection();
     const saved = browsePreferences.read(currentTab);
     input.value = saved.search;
     packageFilter.value = saved.package;
@@ -384,20 +425,20 @@ function restoreBrowsePreferences(historyPending = false) {
     viewToggle.setAttribute("aria-pressed", String(saved.grid));
     sourceVersions = summaries.filter(bundle => bundle.source.url === currentSourceUrl).sort(compareReleaseDates);
     if (catalog) {
-        reconcileSourceSelection();
-        historyPending &&= Boolean(currentSourceUrl);
-        populateBundleTypeOptions(historyPending);
-        populateVersionOptions(historyPending);
+        const preserveSelection = Boolean(currentSourceUrl) && (historyPending || historyUnavailable);
+        if (!preserveSelection) reconcileSourceSelection();
+        populateBundleTypeOptions(preserveSelection);
+        populateVersionOptions(preserveSelection);
         // Removed releases or changed filters must not restore an invisible selection.
         if (![...bundleVersionFilter.options].some(option => option.value === currentBundleVersion))
             currentBundleVersion = "";
         bundleVersionFilter.value = currentBundleVersion;
     }
-    sourceFilter.value = currentSourceUrl;
-    sourcePicker.sync();
+    syncSourceFilter(currentSourceUrl);
     setVersionControlsEnabled(Boolean(currentSourceUrl) && !historyPending);
     allBundles = currentBundleVersion
         ? sourceVersions.filter(bundle => bundle.version === currentBundleVersion).map(transformBundle) : latestBundles;
+    return saved.source !== currentSourceUrl || saved.version !== currentBundleVersion || saved.type !== currentBundleType;
 }
 const catalogTabs = [...document.querySelectorAll(".catalog-tab")];
 function selectTab(tab, { render = true, initial = false, updateUrl = true, historyPending = false } = {}) {
@@ -408,7 +449,7 @@ function selectTab(tab, { render = true, initial = false, updateUrl = true, hist
     const previousSource = currentSourceUrl;
     currentTab = tab;
     browsePreferences.activate(tab);
-    restoreBrowsePreferences(historyPending);
+    restoreBrowsePreferences({ historyPending });
     catalogTabs.forEach(button => {
         const selected = button.id === tab + "-tab";
         button.classList.toggle("active", selected);
@@ -500,8 +541,7 @@ viewToggle.addEventListener("click", () => {
     viewToggle.setAttribute("aria-pressed", String(gridEnabled));
     saveBrowsePreferences({ userAction: true });
     // Rebuild the row grouping while keeping the first visible bundle anchored.
-    setupVirtualizer(anchorBundleIndex);
-    updateStatus();
+    if (virtualizer) setupVirtualizer(anchorBundleIndex);
 });
 
 calendarToggle.addEventListener("click", () => {
@@ -539,6 +579,17 @@ retry.addEventListener("click", async () => {
     if (document.activeElement === document.body) (loaded ? input : retry).focus();
 });
 
+historyRetry.addEventListener("click", () => {
+    const control = sourceFilter.hidden ? document.getElementById("source-picker") : sourceFilter;
+    control.focus({ preventScroll: true });
+    void selectSource(currentSourceUrl);
+});
+
+searchRetry.addEventListener("click", () => {
+    input.focus({ preventScroll: true });
+    void renderFilteredBundles();
+});
+
 resetFilters.addEventListener("click", () => {
     browsePreferences.save(currentTab, { grid: results.classList.contains("grid-view") });
     restoreBrowsePreferences();
@@ -559,15 +610,16 @@ async function loadBundles(refreshedCatalog = null) {
         siteConfig = await configuration.json();
         const nextCatalog = refreshedCatalog ||
             await openCatalog();
-        const sources = [...new Set(["bundles", "apps", currentTab].map(tab => browsePreferences.read(tab).source).filter(Boolean))];
         const [latest, nextApplications] = await Promise.all([
             nextCatalog.bundles(), nextCatalog.apps()
         ]);
         const initialRoute = !navigationReady && navigation.read();
-        const openChangelog = initialRoute?.tab === "changelogs" && initialRoute.detail?.kind === "bundle";
         let nextSummaries = latest;
         const missingHistory = new Set();
-        if (nextCatalog.historyBundles && !openChangelog) {
+        // Shared links load their source history in restoreNavigation.
+        if (nextCatalog.historyBundles && !initialRoute) {
+            const tabs = refreshedCatalog ? ["bundles", "apps", currentTab] : [currentTab];
+            const sources = [...new Set(tabs.map(tab => browsePreferences.read(tab).source).filter(Boolean))];
             const histories = await Promise.allSettled(sources.map(source => nextCatalog.historyBundles(source)));
             histories.forEach((history, index) => {
                 if (history.status === "fulfilled") nextSummaries = mergeBundles(nextSummaries, history.value);
@@ -586,16 +638,17 @@ async function loadBundles(refreshedCatalog = null) {
             .sort((a, b) => (b.repoStars ?? -1) - (a.repoStars ?? -1) ||
                 a.sourceUrl.localeCompare(b.sourceUrl));
         populateSourceOptions();
-        restoreBrowsePreferences();
-        if (openChangelog) {
-            // Restore the selected source behind the shared detail. Other tabs
-            // restore their source history when they are selected.
+        const route = !navigationReady && navigation.read();
+        if (route) {
+            // Restoring the URL renders the filtered view, including any patch search.
             navigationReady = true;
-            await restoreNavigation(initialRoute);
+            await restoreNavigation(route);
             return true;
         }
+        const historyUnavailable = missingHistory.has(browsePreferences.read(currentTab).source);
+        restoreBrowsePreferences({ historyUnavailable });
+        if (historyUnavailable) showHistoryWarning();
         await renderFilteredBundles({ resetScroll: !refreshedCatalog });
-        if (missingHistory.has(currentSourceUrl)) showHistoryWarning("Select the source again to retry.");
         if (!navigationReady) {
             navigationReady = true;
             const route = navigation.read();
@@ -647,12 +700,13 @@ async function recoverGeneration(error, waitActive = false) {
 }
 
 async function selectSource(sourceUrl) {
-    const selection = ++sourceSelection;
-    resetBundleSelection();
-    sourceFilter.value = sourceUrl;
-    sourcePicker.sync();
+    const selection = beginSourceSelection();
+    syncSourceFilter(sourceUrl);
     if (sourceUrl !== currentSourceUrl) {
+        resetBundleSelection();
         sourceVersions = [];
+        filteredBundles = [];
+        clearVirtualizer();
         if (currentTab === "changelogs") {
             releaseFeed.replaceChildren();
             repaintChangelogs = undefined;
@@ -668,7 +722,7 @@ async function selectSource(sourceUrl) {
         try {
             const history = await catalog.historyBundles(sourceUrl);
             if (selection !== sourceSelection) return;
-            summaries = mergeBundles(summaries, history);
+            mergeSourceHistory(history);
         } catch (error) {
             if (selection !== sourceSelection) return;
             if (await recoverGeneration(error)) return;
@@ -676,16 +730,9 @@ async function selectSource(sourceUrl) {
             historyUnavailable = true;
         }
     }
-    sourceVersions = summaries.filter(bundle => bundle.source.url === sourceUrl)
-        .sort(compareReleaseDates);
-    resetBundleSelection();
-    setVersionControlsEnabled(Boolean(sourceUrl));
-    populateBundleTypeOptions();
-    populateVersionOptions();
+    restoreBrowsePreferences({ historyUnavailable });
+    if (historyUnavailable) showHistoryWarning();
     await renderFilteredBundles();
-    if (historyUnavailable && selection === sourceSelection) {
-        showHistoryWarning("Select the source again to retry.");
-    }
 }
 
 async function selectBundleVersion(version) {
@@ -829,7 +876,8 @@ function populateSourceOptions() {
             options.push(new Option(label, url));
         });
     sourceFilter.replaceChildren(...options);
-    sourcePicker.sync();
+    unlistedSourceOption = null;
+    syncSourceFilter(currentSourceUrl);
 }
 
 function reconcileSourceSelection() {
@@ -840,8 +888,6 @@ function reconcileSourceSelection() {
         setVersionControlsEnabled(false);
         populateVersionOptions();
     }
-    sourceFilter.value = currentSourceUrl;
-    sourcePicker.sync();
 }
 
 function populateBundleTypeOptions(preserveSelection = false) {
@@ -1153,10 +1199,11 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
     saveBrowsePreferences({ updateUrl, userAction });
     if (!catalog) return;
     resetFilters.hidden = true;
+    searchRetry.hidden = true;
     const sequence = ++searchSequence;
+    if (currentSourceUrl && bundleVersionFilter.disabled) return;
     if (currentTab === "changelogs") {
         if (resetScroll) releaseFeedLimit = CHANGELOG_DAYS_PER_PAGE;
-        if (currentSourceUrl && bundleVersionFilter.disabled) return;
         if (!releaseFeed.hasChildNodes()) status.textContent = "Loading changelog history...";
         await renderReleaseFeed(sequence);
         if (resetScroll && sequence === searchSequence) resetResultsScroll();
@@ -1206,12 +1253,23 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                         if (!patchMatches.has(patch.bundle_id)) patchMatches.set(patch.bundle_id, []);
                         patchMatches.get(patch.bundle_id).push(transformed);
                     }
-                    cursor = page.next_cursor;
+                    const next = page.next_cursor, total = page.candidate_pages;
+                    if (next !== null && total > 0 &&
+                        (cursor === 0 || Math.floor(next * 10 / total) > Math.floor(cursor * 10 / total))) {
+                        const label = request.alias ? "Searching alternative patch names" : "Searching patches";
+                        status.textContent = label + "... " + next + " of " + total + " index pages checked.";
+                    }
+                    cursor = next;
                 } while (cursor !== null);
             }
         } catch (error) {
-            if (sequence === searchSequence && await recoverGeneration(error)) return;
-            if (sequence === searchSequence) status.textContent = "Search failed: " + error.message;
+            if (sequence !== searchSequence) return;
+            if (await recoverGeneration(error) || sequence !== searchSequence) return;
+            filteredBundles = [];
+            clearVirtualizer();
+            status.textContent = "Search failed: " + error.message;
+            searchRetry.hidden = false;
+            resetFilters.hidden = false;
             return;
         }
     }
@@ -1233,7 +1291,7 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         { ...bundle, patches: patchMatches.get(bundle.id), filteredPatches: true } : bundle);
     if (!filteredBundles.length) {
         clearVirtualizer();
-        status.textContent = "No bundles match the selected filters.";
+        status.textContent = historyWarning.textContent ? "" : "No bundles match the selected filters.";
         resetFilters.hidden = false;
         return;
     }
@@ -1264,7 +1322,7 @@ function renderFilteredApps(resetScroll) {
     });
     if (!filteredBundles.length) {
         clearVirtualizer();
-        status.textContent = "No apps match the selected filters.";
+        status.textContent = historyWarning.textContent ? "" : "No apps match the selected filters.";
         resetFilters.hidden = false;
         return;
     }
@@ -1616,14 +1674,6 @@ function releaseTagUrl(bundle) {
     }
 
     return null;
-}
-
-function debounce(callback, delay) {
-    let timeout;
-    return () => {
-        clearTimeout(timeout);
-        timeout = setTimeout(callback, delay);
-    };
 }
 
 function escapeHtml(text) {

@@ -94,16 +94,17 @@ async function frontend(prefs, suppliedSummaries) {
         bundleType:b.bundle_type, isLatest:b.is_latest, isPrerelease:Boolean(b.is_prerelease)});
     const context = {document:{querySelectorAll:()=>tabs,querySelector:()=>node(),
         getElementById:id=>fields[id]??=node(id)},results:node(),container:node(),viewToggle:node(),
-        input:node(),packageFilter:node(),sourceFilter:node(),bundleVersionFilter:node(),bundleTypeFilter:node(),status:node(),
+        input:node(),packageFilter:node(),sourceFilter:node(),bundleVersionFilter:node(),bundleTypeFilter:node(),status:node(),historyWarning:node(),historyRetry:node(),
         track:node(),releaseFeed:node(),calendarToggle:node(),versionPicker:{sync(){}},typePicker:{sync(){}},
         filterButtons:["all","latest","release","prerelease"].map(filter=>Object.assign(node(),{dataset:{filter}})),
         navigationReady:true,navigationRevision:0,navigation:{read:()=>null,write(){return true;}},
         detailsBrowser:{close(){},openApp(){},async openBundle(){}},
+        searchSequence:0,searchRetry:node(),resetFilters:node(),
         sourceSelection:0,sourcePicker:{sync(){}}, browsePreferences:prefs,currentTab:prefs.activeTab,currentSourceUrl:"",
         summaries,latestBundles:[transformBundle(summaries[0])],sourceVersions:[],allBundles:[],catalog:{},
         transformBundle,compareReleaseDates,matchesReleaseFilter,bundleTypeLabel:x=>x,
         Option: function(label,value) { this.label=label; this.value=value; },
-        clearVirtualizer(){},renderFilteredBundles(options={}){context.saveBrowsePreferences({updateUrl:options.updateUrl !== false,userAction:options.userAction === true});}};
+        populateSourceOptions(){},clearVirtualizer(){},renderFilteredBundles(options={}){context.saveBrowsePreferences({updateUrl:options.updateUrl !== false,userAction:options.userAction === true});}};
     runInNewContext(source.slice(source.indexOf("async function selectSource("),
         source.indexOf("\nfunction transformPatch(")), context);
     // Exercise the production selection/reconciliation functions, not a parallel implementation.
@@ -156,6 +157,29 @@ test("Changing the changelog source clears old rows before the new history resol
     await selection;
     assert.equal(c.sourceVersions[0].id, "other");
     assert.equal(c.bundleVersionFilter.disabled, false);
+});
+
+test("A queued search cannot render old cards during a source change", async () => {
+    const {context: c} = await frontend(createBrowsePreferences(() => storage()));
+    let runTimer, finishHistory;
+    let renders = 0, clears = 0;
+    c.setTimeout = callback => { runTimer = callback; };
+    c.clearTimeout = () => {};
+    c.renderFilteredBundles = () => { renders++; };
+    c.clearVirtualizer = () => { clears++; };
+    c.filteredBundles = c.allBundles.slice();
+    c.catalog.historyBundles = () => new Promise(resolve => { finishHistory = resolve; });
+
+    c.renderAfterInput();
+    const selection = c.selectSource("https://github.com/a/b");
+    runTimer();
+    assert.equal(renders, 0);
+    assert.equal(clears, 1);
+    assert.equal(c.filteredBundles.length, 0);
+    assert.equal(c.status.textContent, "Loading source versions...");
+    finishHistory([]);
+    await selection;
+    assert.equal(renders, 1);
 });
 
 test("Removed sources, versions and bundle types do not restore hidden active filters", async () => {
@@ -231,7 +255,7 @@ test("Failed source history keeps the latest source release selectable", async (
     assert.equal(c.currentSourceUrl, "https://github.com/a/b");
     assert.equal(c.bundleVersionFilter.disabled, false);
     assert(c.bundleVersionFilter.options.some(option => option.value === "v2"));
-    assert.match(c.status.textContent, /Older versions could not be loaded/);
+    assert.match(c.historyWarning.textContent, /Older versions could not be loaded/);
 });
 
 test("A source error awaiting generation recovery cannot overwrite a newer view",async()=>{
@@ -251,6 +275,37 @@ test("A source error awaiting generation recovery cannot overwrite a newer view"
     finishRecovery(false);
     await pending;
     assert.equal(c.status.textContent,"Current view");
+    assert.equal(c.historyWarning.textContent, "");
+});
+
+test("Startup only requests history for the visible source and reports a failure once", async () => {
+    const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+    const startup = source.slice(source.indexOf("async function loadBundles("),
+        source.indexOf("\nlet catalogRefreshTimer;"));
+    const url = "https://github.com/a/b";
+    for (const shared of [false, true]) {
+        const prefs = createBrowsePreferences(() => storage());
+        prefs.save("apps", {source:"https://github.com/inactive/app"});
+        if (shared) prefs.save("bundles", {source:url});
+        const {context: c} = await frontend(prefs);
+        const requested = [];
+        const api = {
+            bundles: async () => c.summaries,
+            apps: async () => [],
+            async historyBundles(selected) { requested.push(selected); throw new Error("Busy"); }
+        };
+        Object.assign(c, {
+            navigationReady:false, retry:node(), fetch:async () => ({ok:true, json:async () => ({})}),
+            openCatalog:async () => api, scheduleCatalogRefresh(){}, latestReleaseIds:() => new Set(),
+            renderStats(){}, renderCache:new Map(), bundlePatches(){}, populateSourceOptions(){},
+            recoverGeneration:async () => false
+        });
+        c.navigation.read = () => shared ? {tab:"bundles", browse:{source:url}, detail:null} : null;
+        runInNewContext(startup, c);
+        assert.equal(await c.loadBundles(), true);
+        assert.deepEqual(requested, shared ? [url] : []);
+        if (shared) assert.match(c.historyWarning.textContent, /Older versions could not be loaded/);
+    }
 });
 
 test("A shared source link shows known releases when its history is unavailable", async () => {
@@ -261,7 +316,96 @@ test("A shared source link shows known releases when its history is unavailable"
     await c.restoreNavigation({ tab: "bundles", browse: { source: url, version: "v1", release: "all" } });
     assert.equal(c.currentSourceUrl, url);
     assert.equal(c.currentBundleVersion, "v1");
-    assert.match(c.status.textContent, /Older versions could not be loaded/);
+    assert.match(c.historyWarning.textContent, /Older versions could not be loaded/);
+});
+
+test("Unavailable history preserves a shared release filter until it can be validated", async () => {
+    const prefs = createBrowsePreferences(() => storage());
+    const {context: c} = await frontend(prefs);
+    const source = "https://github.com/history/only";
+    const route = {tab:"bundles", browse:{source, version:"v0", release:"all"}};
+    c.catalog = {async historyBundles() { throw new Error("Rate limited"); }};
+    c.recoverGeneration = async () => false;
+    await c.restoreNavigation(route);
+    assert.equal(c.currentSourceUrl, source);
+    assert.equal(c.currentBundleVersion, "v0");
+    assert.equal(c.bundleVersionFilter.disabled, false);
+    assert.equal(c.allBundles.length, 0);
+    assert.equal(prefs.read("bundles").version, "v0");
+
+    const app = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+    const render = app.slice(app.indexOf("async function renderFilteredBundles("),
+        app.indexOf("\nfunction renderFilteredApps("));
+    await runInNewContext(render + "\nrenderFilteredBundles();", {
+        ...c, currentSearchQuery: "older release", filteredBundles: []
+    });
+    assert.match(c.historyWarning.textContent, /Older versions could not be loaded/);
+    assert.equal(c.historyRetry.hidden, false);
+    assert.equal(c.status.textContent, "");
+    assert.equal(c.resetFilters.hidden, false);
+
+    c.catalog.historyBundles = async () => [];
+    await c.restoreNavigation(route);
+    assert.equal(c.historyWarning.textContent, "");
+    assert.equal(c.currentSourceUrl, "");
+    assert.equal(c.currentBundleVersion, "");
+});
+
+test("Restoring a removed version replaces the URL while keeping the linked detail", async () => {
+    const {context: c} = await frontend(createBrowsePreferences(() => storage()));
+    const source = "https://github.com/a/b";
+    const detail = {kind:"bundle", id:"old", source, version:"v1"};
+    const route = {tab:"bundles", browse:{source, version:"retired", release:"all"}, detail};
+    const writes = [];
+    c.navigation = {read: () => route, write: (next, options) => writes.push({next, options})};
+    c.catalog.historyBundles = async () => c.summaries;
+    await c.restoreNavigation(route);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].options.replace, true);
+    assert.equal(writes[0].next.browse.source, source);
+    assert.equal(writes[0].next.browse.version, "");
+    assert.equal(writes[0].next.detail, detail);
+});
+
+test("Editing the search during a failed catalog recovery unlocks the source filter", async () => {
+    const {context: c} = await frontend(createBrowsePreferences(() => storage()));
+    const url = "https://github.com/a/b";
+    let start, finish;
+    const started = new Promise(resolve => { start = resolve; });
+    c.catalog.historyBundles = async () => { throw new Error("Catalog changed"); };
+    c.recoverGeneration = () => { start(); return new Promise(resolve => { finish = resolve; }); };
+    const pending = c.restoreNavigation({tab:"bundles", browse:{source:url, version:"v0", release:"all"}});
+    await started;
+    c.input.value = "new search";
+    c.saveBrowsePreferences({userAction:true});
+    finish(false);
+    await pending;
+    assert.equal(c.bundleVersionFilter.disabled, false);
+    assert.equal(c.historyRetry.hidden, false);
+    assert.equal(c.currentBundleVersion, "v0");
+    assert.equal(c.input.value, "new search");
+});
+
+test("Reselecting a source retries history without losing the requested release", async () => {
+    const url = "https://github.com/a/b";
+    const prefs = createBrowsePreferences(() => storage());
+    const {context: c} = await frontend(prefs);
+    c.catalog = {async historyBundles() { throw new Error("Busy"); }};
+    c.recoverGeneration = async () => false;
+    await c.restoreNavigation({tab:"bundles", browse:{source:url, version:"v0", release:"all"}});
+    await c.selectSource(url);
+    assert.equal(prefs.read("bundles").version, "v0");
+    assert.equal(c.allBundles.length, 0);
+
+    c.catalog.historyBundles = async () => [
+        {id:"older", version:"v0", source:{url}, bundle_type:"Morphe:V1", is_latest:false}
+    ];
+    await c.selectSource(url);
+    assert.equal(c.bundleVersionFilter.value, "v0");
+    assert.equal(c.historyWarning.textContent, "");
+    assert.equal(c.historyRetry.hidden, true);
+    assert.deepEqual(Array.from(c.allBundles, bundle => bundle.id), ["older"]);
+    assert.equal(prefs.read("bundles").version, "v0");
 });
 
 test("A shared historical bundle loads source history before opening the selected section", async () => {

@@ -352,7 +352,7 @@ h1 {
     font-size: 14px;
 }
 
-#catalog-retry, #reset-filters { margin-bottom: 12px; }
+#catalog-retry, #history-retry, #search-retry, #reset-filters { margin-bottom: 12px; }
 .catalog-no-script { margin: 12px auto; max-width: 900px; }
 
 .container.grid-view-enabled {

@@ -129,8 +129,13 @@ Changes: GitHub source management, header links, theme controls, application-ver
                 <button class="filter-btn" type="button" data-filter="prerelease" aria-pressed="false">Prerelease</button>
             </div>
         </div>
-        <div id="status" role="status">Loading bundles...</div>
+        <div id="status" role="status">
+            <div id="browse-status">Loading bundles...</div>
+            <div id="history-warning"></div>
+        </div>
         <button id="catalog-retry" class="admin-access" type="button" hidden>Retry loading catalog</button>
+        <button id="history-retry" class="admin-access" type="button" hidden>Retry source history</button>
+        <button id="search-retry" class="admin-access" type="button" hidden>Retry search</button>
         <button id="reset-filters" class="admin-access" type="button" hidden>Reset filters</button>
         </div>
         <div class="visually-hidden" role="status" data-copy-status></div>

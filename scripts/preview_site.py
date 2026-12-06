@@ -100,7 +100,11 @@ def preview_handler(root, preview=None, *, live=False):
                 )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Expose-Headers", "ETag, X-Catalog-Generation")
+                self.send_header(
+                    "Access-Control-Expose-Headers", "ETag, X-Catalog-Generation, Retry-After"
+                )
+                if retry_after := err.headers.get("Retry-After"):
+                    self.send_header("Retry-After", retry_after)
                 if gen := err.headers.get("X-Catalog-Generation"):
                     self.send_header("X-Catalog-Generation", gen)
                 if etag := err.headers.get("ETag"):
@@ -113,7 +117,9 @@ def preview_handler(root, preview=None, *, live=False):
         def do_OPTIONS(self):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            graphql = urlsplit(self.path).path in graphql_paths
+            methods = "GET, POST, OPTIONS" if graphql else "GET, OPTIONS"
+            self.send_header("Access-Control-Allow-Methods", methods)
             self.send_header("Access-Control-Allow-Headers", "*")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Catalog-Generation")
             self.end_headers()
@@ -133,7 +139,14 @@ def preview_handler(root, preview=None, *, live=False):
             self.proxy(api_base + self.path, self.rfile.read(length))
 
         def do_GET(self):
-            name = unquote(urlsplit(self.path).path).lstrip("/")
+            request = urlsplit(self.path)
+            if request.path in ("/api-docs", "/graphiql"):
+                location = request.path + "/" + ("?" + request.query if request.query else "")
+                self.send_response(301)
+                self.send_header("Location", location)
+                self.end_headers()
+                return
+            name = unquote(request.path).lstrip("/")
             if name == "config.json":
                 config = dict(site_config)
                 host = self.headers.get("Host") or f"localhost:{self.server.server_port}"
@@ -158,6 +171,7 @@ def preview_handler(root, preview=None, *, live=False):
                     "apps",
                     "availability",
                     "refresh-jobs",
+                    "history",
                     "health",
                     "api.json",
                     "openapi.json",
