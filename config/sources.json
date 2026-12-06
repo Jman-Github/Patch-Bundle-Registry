@@ -5194,5 +5194,15 @@
     "patches": "https://github.com/k4z3x0r/kazexor-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-instaprime": {
+    "patches": "https://github.com/2738720/morphe-instaprime",
+    "integrations": false,
+    "disabled": false
+  },
+  "appkiller-patches": {
+    "patches": "https://github.com/Delroy09/appkiller-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
