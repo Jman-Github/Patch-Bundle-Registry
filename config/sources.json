@@ -1795,6 +1795,16 @@
     "integrations": false,
     "disabled": false
   },
+  "identity-crisis": {
+    "patches": "https://git.reseam.app/reseam-community/identity-crisis",
+    "integrations": false,
+    "disabled": false
+  },
+  "cossale-patches": {
+    "patches": "https://git.reseam.app/reseam-community/cossale-patches",
+    "integrations": false,
+    "disabled": false
+  },
   "madkarma-reseam": {
     "patches": "https://github.com/madkarmaa/reseam-patches",
     "integrations": false,
