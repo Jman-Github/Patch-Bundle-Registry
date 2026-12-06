@@ -2075,11 +2075,6 @@
     "integrations": false,
     "disabled": false
   },
-  "sudeepcapri-morphe": {
-    "patches": "https://github.com/sudeepcapri/morphe_patch",
-    "integrations": false,
-    "disabled": false
-  },
   "vk-zen": {
     "patches": "https://github.com/PerfLite/VK-Zen",
     "integrations": false,
