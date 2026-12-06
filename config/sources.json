@@ -5105,11 +5105,6 @@
     "integrations": false,
     "disabled": false
   },
-  "instaprime-patches": {
-    "patches": "https://github.com/2738720/InstaPrime-Patches",
-    "integrations": false,
-    "disabled": false
-  },
   "nitches": {
     "patches": "https://github.com/nivalox/nitches",
     "integrations": false,
