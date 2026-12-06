@@ -5189,5 +5189,15 @@
     "patches": "https://github.com/deernet/Patched_APKs_by_Claude",
     "integrations": false,
     "disabled": false
+  },
+  "zen-morphe-patches": {
+    "patches": "https://github.com/gomelbelarus/zen-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "kazexor-patches": {
+    "patches": "https://github.com/k4z3x0r/kazexor-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
