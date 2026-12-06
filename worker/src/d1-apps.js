@@ -80,14 +80,16 @@ export async function browseApps(catalog, params, args, packageName = null, bund
       patch_count:row.references.some(r=>r.compatibility_unknown)?null:row.references.reduce((n,r)=>n+r.patch_count,0),
       versions:[...new Set(row.references.flatMap(r=>r.versions))].sort(), unrestricted:row.references.some(r=>r.unrestricted)}));
   } else {
-    // Collapse large historical relationship arrays inside SQLite before returning rows.
+    // Expand each reference's versions once. The first element (or the empty
+    // LEFT JOIN row) contributes the bundle and patch counts exactly once.
+    const oncePerBundle = " FILTER (WHERE v.key=0 OR v.key IS NULL)";
     const sql="WITH links AS ("+links+") SELECT app_key,package_name,app_name,icon_url,metadata_source,"+
-      "COUNT(*) AS bundle_count,COUNT(DISTINCT source_id) AS source_count,"+
-      "CASE WHEN MAX(COALESCE(json_extract(reference,'$.compatibility_unknown'),0)) THEN NULL "+
-      "ELSE SUM(json_extract(reference,'$.patch_count')) END AS patch_count,"+
-      "MAX(COALESCE(json_extract(reference,'$.unrestricted'),0)) AS unrestricted,"+
-      "(SELECT json_group_array(value) FROM (SELECT DISTINCT v.value FROM links l,json_each(l.reference,'$.versions') v "+
-      "WHERE l.app_key=links.app_key)) AS versions FROM links GROUP BY app_key";
+      "COUNT(*)"+oncePerBundle+" AS bundle_count,COUNT(DISTINCT source_id)"+oncePerBundle+" AS source_count,"+
+      "CASE WHEN MAX(COALESCE(json_extract(reference,'$.compatibility_unknown'),0))"+oncePerBundle+" THEN NULL "+
+      "ELSE SUM(json_extract(reference,'$.patch_count'))"+oncePerBundle+" END AS patch_count,"+
+      "MAX(COALESCE(json_extract(reference,'$.unrestricted'),0))"+oncePerBundle+" AS unrestricted,"+
+      "json_group_array(DISTINCT v.value) FILTER (WHERE v.type IS NOT NULL) AS versions "+
+      "FROM links LEFT JOIN json_each(reference,'$.versions') v ON TRUE GROUP BY app_key";
     summaries=(await catalog.db.prepare(sql).bind(...bindings).all()).results.map(row=>({...row,versions:JSON.parse(row.versions).sort(),unrestricted:Boolean(row.unrestricted)}));
   }
   summaries=summaries.filter(row=>/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(row.package_name) &&

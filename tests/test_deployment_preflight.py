@@ -1,3 +1,4 @@
+import re
 import shlex
 from pathlib import Path
 
@@ -8,6 +9,18 @@ from scripts import cloudflare_catalog as cloud
 from scripts.refresh_issues import record_issue
 from scripts.release_archive import reconcile_archive
 from scripts.source_policy import save_availability
+
+
+def test_readiness_timeout_allows_d1_overload_recovery():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/catalog-worker.yml"
+    steps = workflow.read_text(encoding="utf-8")
+    _, readiness = steps.split("- name: Check production catalog readiness", 1)
+    readiness = readiness.split("- name:", 1)[0]
+    timeout = re.search(r"timeout-minutes:\s*(\d+)", readiness)
+    assert timeout
+    # One minute for each slow response plus a one-minute Retry-After between attempts.
+    attempts = cloud.D1_OVERLOAD_ATTEMPTS
+    assert int(timeout[1]) > attempts + (attempts - 1)
 
 
 @pytest.fixture

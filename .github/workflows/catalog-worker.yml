@@ -63,12 +63,17 @@ jobs:
       - run: npm run build:worker
       - run: npm run test:runtime
       - run: npm run test:runtime:d1
-      - name: Check production catalog readiness
+      - name: Prepare production catalog verification
         if: inputs.target == 'production' && inputs.backend == 'd1'
         timeout-minutes: 5
         run: |
           test "$CONFIRMATION" = ACTIVATE
           python -m pip install -r requirements-cloudflare.txt
+      - name: Check production catalog readiness
+        if: inputs.target == 'production' && inputs.backend == 'd1'
+        # Allow the D1 overload retries to finish before Actions cancels verification.
+        timeout-minutes: 20
+        run: |
           # Refresh can mark a generation ready with recorded upstream failures.
           # Deploy against the verified active generation even if backfill is incomplete.
           python -m scripts.cloudflare_catalog verify --metadata-only

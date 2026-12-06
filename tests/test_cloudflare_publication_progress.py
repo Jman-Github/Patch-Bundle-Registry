@@ -113,9 +113,22 @@ def test_publication_records_phase_timings_and_verifies_before_activation(
     memory = MemoryCloud(tmp_path)
     monkeypatch.setattr(cloud, "ROOT", tmp_path)
     catalog(tmp_path)
+    sql = memory.sql
+
+    def metered(statement, params=()):
+        memory.transfers().add("d1_requests")
+        return sql(statement, params)
+
+    monkeypatch.setattr(memory, "sql", metered)
     memory.publish()
     active = memory.active()
     timings = memory.publication_metrics["publication_phases"]
+    blocks = next(phase for phase in timings if phase["phase"] == "upload_record_blocks")
+    previous = next(phase for phase in timings if phase["phase"] == "read_previous_generation")
+    assert previous["metrics"]["d1_requests"] == 2  # Active pointer and generation metadata.
+    assert blocks["metrics"].get("d1_requests", 0) == 0
+    staging = next(phase for phase in timings if phase["phase"] == "recover_staging")
+    assert staging["metrics"].get("d1_requests", 0) == 0
     assert {
         "upload_snapshot",
         "insert_d1_records",

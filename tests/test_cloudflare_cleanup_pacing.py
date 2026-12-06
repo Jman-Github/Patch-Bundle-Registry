@@ -95,14 +95,21 @@ def test_d1_overload_backoff_is_bounded_and_honors_retry_after(monkeypatch, hint
     response = httpx.Response(429, headers={"Retry-After": hint}, json={
         "errors": [{"code": 7429}]
     })
-    instance = api_cloud(monkeypatch, [response] * 5)
+    instance = api_cloud(monkeypatch, [response] * cloud.D1_OVERLOAD_ATTEMPTS)
     delays = []
     monkeypatch.setattr(cloud.time, "sleep", delays.append)
     monkeypatch.setattr(cloud.random, "uniform", lambda low, high: .5)
     with pytest.raises(RuntimeError, match="7429"):
         instance.api("POST", "/d1/database/offline/query", retry_safe=True)
-    assert delays == expected
-    assert instance.http.calls == 5
+    assert delays == expected + [60] * (cloud.D1_OVERLOAD_ATTEMPTS - 5)
+    assert instance.http.calls == cloud.D1_OVERLOAD_ATTEMPTS
+
+
+def test_safe_lookup_recovers_after_five_d1_overload_responses(monkeypatch):
+    overloaded = httpx.Response(429, json={"errors": [{"code": 7429}]})
+    instance = api_cloud(monkeypatch, [overloaded] * 5 + [success()])
+    assert instance.api("POST", "/d1/database/offline/query", retry_safe=True) == []
+    assert instance.http.calls == 6
 
 
 @pytest.mark.parametrize("response", [

@@ -51,7 +51,7 @@ def test_cli_reports_live_generation_when_source_purge_fails(tmp_path, monkeypat
         assert memory.active()["seq"] == sequence
         raise RuntimeError("D1 overloaded during purge")
 
-    monkeypatch.setattr(memory, "clear_future_boundaries", fail)
+    monkeypatch.setattr(memory, "purge_record_versions", fail)
     with pytest.raises(RuntimeError, match="D1 overloaded"):
         module.main()
     outcome = memory.publication_metrics["publication_outcome"]

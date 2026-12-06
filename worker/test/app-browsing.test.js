@@ -129,6 +129,31 @@ test("D1 app relationships use keyed lookups after expanding bundle references",
     assert.ok(references>=0 && keyedBundle>references,JSON.stringify(plan));
     assert.ok(plan.filter(detail=>detail.startsWith("SEARCH b ")).every(detail=>detail.includes("record_key=")),
       "App browsing must not scan every bundle for each application");
+    assert.equal(plan.filter(detail=>detail.startsWith("SEARCH b ")).length,1,JSON.stringify(plan));
     assert.equal(page.data[0].bundle_count,1);
+  } finally {f.sqlite.close();}
+});
+
+test("D1 summaries count each bundle once across overlapping and empty version lists",async()=>{
+  const f=d1Fixture();
+  try {
+    const add=(name,bundles)=>f.add("app",name,{package_name:name,app_name:name,bundles});
+    const ref=(bundle,count,versions)=>({bundle_id:bundle.id,patch_count:count,versions});
+    add("com.mixed",[
+      ref(f.old.bundle,4,["2","1","2"]),
+      {...ref(f.old.dev,3,[]),unrestricted:true}
+    ]);
+    add("com.empty",[{...ref(f.old.bundle,4,[]),compatibility_unknown:true}]);
+    const {data}=await f.request("/apps?include_unverified=true");
+    const mixed=data.find(row=>row.package_name==="com.mixed");
+    assert.deepEqual(mixed.versions,["1","2"]);
+    assert.equal(mixed.bundle_count,2);
+    assert.equal(mixed.patch_count,7);
+    assert.equal(mixed.source_count,1);
+    assert.equal(mixed.unrestricted,true);
+    const empty=data.find(row=>row.package_name==="com.empty");
+    assert.deepEqual(empty.versions,[]);
+    assert.equal(empty.bundle_count,1);
+    assert.equal(empty.patch_count,null);
   } finally {f.sqlite.close();}
 });
