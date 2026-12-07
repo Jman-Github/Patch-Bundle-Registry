@@ -5189,5 +5189,10 @@
     "patches": "https://github.com/Delroy09/appkiller-patches",
     "integrations": false,
     "disabled": false
+  },
+  "artur-morphe": {
+    "patches": "https://github.com/artur9010/artur-morphe",
+    "integrations": false,
+    "disabled": false
   }
 }
