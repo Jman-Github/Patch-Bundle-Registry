@@ -5160,11 +5160,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-39": {
-    "patches": "https://github.com/sonnytf/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "facebook-patches": {
     "patches": "https://github.com/Prophet1218/Facebook-patches",
     "integrations": false,
