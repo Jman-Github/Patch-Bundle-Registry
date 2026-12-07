@@ -4280,11 +4280,6 @@
     "integrations": false,
     "disabled": false
   },
-  "revanced-patches-archive": {
-    "patches": "https://github.com/AmpleReVanced/revanced-patches-archive",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-patch-siagatani": {
     "patches": "https://github.com/EryrizalH/Morphe-patch-Siagatani",
     "integrations": false,
