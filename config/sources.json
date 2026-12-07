@@ -3030,11 +3030,6 @@
     "integrations": false,
     "disabled": false
   },
-  "kagebili": {
-    "patches": "https://github.com/Ikuradachi/Kagebili",
-    "integrations": false,
-    "disabled": false
-  },
   "vk-video-revanced-patches": {
     "patches": "https://github.com/byDimasik/vk-video-revanced-patches",
     "integrations": false,
