@@ -4960,11 +4960,6 @@
     "integrations": false,
     "disabled": false
   },
-  "universalcustompatches": {
-    "patches": "https://github.com/likith007/UniversalCustomPatches",
-    "integrations": false,
-    "disabled": false
-  },
   "btraas-morphe-patches": {
     "patches": "https://github.com/btraas/btraas-morphe-patches",
     "integrations": false,
