@@ -5189,5 +5189,160 @@
     "patches": "https://github.com/artur9010/artur-morphe",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-39": {
+    "patches": "https://github.com/Bensonheimer992/Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-40": {
+    "patches": "https://github.com/Ch4s3r/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "ginarena-patch-2": {
+    "patches": "https://github.com/ginDoki19/GinArena-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "sofascore-morphe-patches": {
+    "patches": "https://github.com/johannes000/sofascore-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "panta-morphe": {
+    "patches": "https://github.com/nanbeimerco/Panta-Morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-music": {
+    "patches": "https://gitlab.com/Lalaggi/morphe-music",
+    "integrations": false,
+    "disabled": false
+  },
+  "millie-on-kitkat": {
+    "patches": "https://github.com/hegelty/millie-on-kitkat",
+    "integrations": false,
+    "disabled": false
+  },
+  "piko-ja-units": {
+    "patches": "https://github.com/tgw314/piko-ja-units",
+    "integrations": false,
+    "disabled": false
+  },
+  "oto-patches": {
+    "patches": "https://github.com/SimpleDevPerson/oto-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-41": {
+    "patches": "https://github.com/ShreeyansB/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "nicoid-re-extra-patches": {
+    "patches": "https://github.com/rikunode/nicoid-re-extra-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboardcustomization": {
+    "patches": "https://github.com/leverageinventions/GboardCustomization",
+    "integrations": false,
+    "disabled": false
+  },
+  "jellyfinsta-morphe": {
+    "patches": "https://github.com/Sayan201/jellyfinsta-morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "byd-app-morphe-patches": {
+    "patches": "https://github.com/darkfakinaway69/byd-app-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboard-voicefirst": {
+    "patches": "https://github.com/eggmasonvalue/gboard-voicefirst",
+    "integrations": false,
+    "disabled": false
+  },
+  "headuck-patches": {
+    "patches": "https://github.com/hkopenclaw/headuck-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "funprint-patches": {
+    "patches": "https://github.com/quetzalcoatl82/funprint-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "kltv-patches": {
+    "patches": "https://github.com/whylegit/KLTV-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-42": {
+    "patches": "https://github.com/Wouter0100/Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patchess": {
+    "patches": "https://github.com/bensmithgb53/Morphe-patchess",
+    "integrations": false,
+    "disabled": false
+  },
+  "patches-2": {
+    "patches": "https://github.com/sonnytf/patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "lithium-patches": {
+    "patches": "https://github.com/PionicLithium/lithium-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "revanced-tiktok-patches": {
+    "patches": "https://github.com/kroune/revanced-tiktok-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "messenger-morphe-patches": {
+    "patches": "https://github.com/Just-a-lurker/messenger-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "belanje-morphe-patches": {
+    "patches": "https://github.com/nityanantan23/belanje-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gphotos-ultimate": {
+    "patches": "https://github.com/mjyoke1111/gphotos-ultimate",
+    "integrations": false,
+    "disabled": false
+  },
+  "enhanced-morphe-patches": {
+    "patches": "https://github.com/better-patched/enhanced-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "youtube-density-omoda": {
+    "patches": "https://github.com/otonieru/youtube-density-omoda",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-zalo": {
+    "patches": "https://github.com/segfawlt/morphe-patches-zalo",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-43": {
+    "patches": "https://github.com/nibih/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gin-patches": {
+    "patches": "https://gitlab.com/ginDoki19/gin-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
