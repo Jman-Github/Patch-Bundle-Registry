@@ -22,6 +22,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.APPROVED_IMPORT_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      MISSING_APPROVALS_CACHE_KEY: missing-approved-sources-v1-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -42,9 +44,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.sources-token.outputs.token }}
         run: python -m scripts.update_patch_sources
+      # The scraper owns the approval feed. Remember confirmed repository 404s
+      # between runs without changing approvals upstream or committing cache state.
+      # Cache failures must not stop imports or hide verification results.
+      - name: Restore missing approval cache
+        continue-on-error: true
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/missing-approved-sources.json
+          key: ${{ env.MISSING_APPROVALS_CACHE_KEY }}
+          restore-keys: missing-approved-sources-v1-
       - name: Import approved public sources
         id: import_sources
         env:
+          MISSING_APPROVALS_CACHE: ${{ runner.temp }}/missing-approved-sources.json
           APPROVED_SOURCES_URL: ${{ vars.APPROVED_SOURCES_URL }}
           IMPORT_ACCESS_CLIENT_ID: ${{ secrets.IMPORT_ACCESS_CLIENT_ID }}
           IMPORT_ACCESS_CLIENT_SECRET: ${{ secrets.IMPORT_ACCESS_CLIENT_SECRET }}
@@ -78,6 +91,13 @@ jobs:
           # The GitHub App token lets this push trigger catalog validation.
           gh auth setup-git --hostname github.com --force
           git push origin HEAD:refs/heads/bundles
+      - name: Save missing approval cache
+        continue-on-error: true
+        if: inputs.dry_run != true && steps.import_sources.outputs.missing_cache_changed == 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/missing-approved-sources.json
+          key: ${{ env.MISSING_APPROVALS_CACHE_KEY }}
       - name: Report incomplete verification
         if: steps.import_sources.outputs.verification_deferred == 'true'
         run: |

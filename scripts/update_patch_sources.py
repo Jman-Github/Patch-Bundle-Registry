@@ -52,6 +52,11 @@ def discover(client, root):
     return sources
 
 
+def public_repository_request(client, url):
+    # Check without the API token or redirects; a rename is not a missing repo.
+    return client.stream("GET", url, follow_redirects=False)
+
+
 def repository_is_missing(client, url, root, token):
     api = endpoint(url, releases=False, root=root)
     headers = (
@@ -60,12 +65,10 @@ def repository_is_missing(client, url, root, token):
         else {}
     )
     try:
-        with client.stream("GET", api, headers=headers) as response:
+        with client.stream("GET", api, headers=headers, follow_redirects=False) as response:
             if response.status_code != 404:
                 return False
-        # Confirm through the public repository URL. Scoped API credentials can
-        # produce a 404 for a repo that still exists, and redirects may be renames.
-        with client.stream("GET", url) as response:
+        with public_repository_request(client, url) as response:
             return response.status_code == 404
     except httpx.RequestError:
         return False

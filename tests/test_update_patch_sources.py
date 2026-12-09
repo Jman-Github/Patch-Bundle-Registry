@@ -13,7 +13,8 @@ def test_updates_sources_and_prunes_only_confirmed_404(tmp_path):
     inventory = {
         name: {"patches": f"https://github.com/owner/{name}", "disabled": name == "403"}
         for name in (
-            "404", "403", "429", "500", "timeout", "moved", "api-only-404", "renamed", "existing"
+            "404", "403", "429", "500", "timeout", "moved", "api-only-404", "renamed", "existing",
+            "public-timeout", "public-unavailable",
         )
     }
     inventory["existing"]["integrations"] = True
@@ -48,9 +49,15 @@ def test_updates_sources_and_prunes_only_confirmed_404(tmp_path):
                 "moved": 301,
                 "api-only-404": 404,
                 "renamed": 404,
+                "public-timeout": 404,
+                "public-unavailable": 404,
             }
             return httpx.Response(codes.get(repo, 200))
         assert "authorization" not in request.headers
+        if request.url.path == "/owner/public-timeout":
+            raise httpx.ReadTimeout("public check timed out", request=request)
+        if request.url.path == "/owner/public-unavailable":
+            return httpx.Response(503)
         if request.url.path == "/owner/renamed":
             return httpx.Response(301, headers={"Location": "/owner/new-name"})
         return httpx.Response(404 if request.url.path == "/owner/404" else 200)

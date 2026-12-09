@@ -4,9 +4,12 @@ import argparse
 import json
 import os
 import re
+import sys
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import time
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
@@ -15,11 +18,18 @@ import httpx
 from scripts.git_hosts import ROOT, endpoint, normalize_source
 from scripts.release_assets import BUNDLE_TYPES, asset_extension, auxiliary_bundle, release_assets
 from scripts.source_policy import source_channels
-from scripts.update_patch_sources import repository_key, unique_object
+from scripts.update_patch_sources import public_repository_request, repository_key, unique_object
 
 HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
 CURSOR = re.compile(r"(?:github|gitlab):[1-9][0-9]*")
 PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
+MISSING_RETRY_SECONDS = 24 * 60 * 60
+# The feed allows at most 5,000 approvals; their hash/expiry pairs fit well below 1 MiB.
+MAX_MISSING_CACHE_BYTES = 1024 * 1024
+
+
+class MissingRepository(ValueError):
+    """Both the forge API and the public repository URL returned 404."""
 
 
 def approved_sources(client, url, headers):
@@ -93,7 +103,13 @@ def verify_release(client, approval, root, token):
     if forge == "github" and token:
         headers.update({"Authorization": "Bearer " + token, "X-GitHub-Api-Version": "2026-03-10"})
     api = endpoint(repository, releases=False, root=root)
-    result = client.get(api, headers=headers)
+    result = client.get(api, headers=headers, follow_redirects=False)
+    if result.status_code == 404:
+        with public_repository_request(client, repository) as public:
+            if public.status_code == 404:
+                raise MissingRepository("Repository API and public URL both returned HTTP 404.")
+            if transient_status(public.status_code):
+                public.raise_for_status()
     result.raise_for_status()
     project = result.json()
     if not isinstance(project, dict) or project.get("id") != project_id:
@@ -130,18 +146,22 @@ class ImportIssue(NamedTuple):
     repository: str
     message: str
     deferred: bool
+    missing: bool = False
+
+
+def transient_status(status):
+    return status in {401, 403, 408, 429} or status >= 500
 
 
 def verification_deferred(error):
     if isinstance(error, httpx.RequestError):
         return True
     if isinstance(error, httpx.HTTPStatusError):
-        status = error.response.status_code
-        return status in {401, 403, 408, 429} or status >= 500
+        return transient_status(error.response.status_code)
     return False
 
 
-def add_approved_sources(root, client, feed, *, token=None, dry_run=False):
+def add_approved_sources(root, client, feed, *, token=None, dry_run=False, missing_approvals=None):
     path = root / "config/sources.json"
     before = path.read_bytes()
     inventory = json.loads(before, object_pairs_hook=unique_object)
@@ -154,6 +174,8 @@ def add_approved_sources(root, client, feed, *, token=None, dry_run=False):
     channels = set(source_channels(inventory, root))
     added = []
     issues = []
+    backoff = missing_approvals if missing_approvals is not None else {}
+    still_missing = {}
     for source in feed:
         repository = "Invalid approval"
         try:
@@ -162,7 +184,23 @@ def add_approved_sources(root, client, feed, *, token=None, dry_run=False):
             key = repository_key(repository)
             if key in existing:
                 continue
+            # Scope to the path and project ID without storing either in Actions cache.
+            identity = sha256(f"{key}:{approval[2]}".encode()).hexdigest()
+            retry_at = still_missing.get(identity, backoff.get(identity, 0))
+            now = int(time())
+            if now < retry_at <= now + MISSING_RETRY_SECONDS:
+                if dry_run and identity not in still_missing:
+                    issues.append(ImportIssue(
+                        repository, "Not rechecked: cached 404 is still within its retry delay.",
+                        deferred=False, missing=True,
+                    ))
+                still_missing[identity] = retry_at
+                continue
             verify_release(client, approval, root, token)
+        except MissingRepository as error:
+            still_missing[identity] = int(time()) + MISSING_RETRY_SECONDS
+            issues.append(ImportIssue(repository, str(error), deferred=False, missing=True))
+            continue
         except (httpx.HTTPError, ValueError, TypeError) as error:
             issues.append(ImportIssue(repository, str(error), verification_deferred(error)))
             continue
@@ -196,7 +234,30 @@ def add_approved_sources(root, client, feed, *, token=None, dry_run=False):
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+    if missing_approvals is not None and not dry_run:
+        missing_approvals.clear()
+        missing_approvals.update(still_missing)
     return added, issues
+
+
+def read_missing_approvals(path):
+    if path is None:
+        return {}
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_MISSING_CACHE_BYTES + 1)
+        if len(raw) > MAX_MISSING_CACHE_BYTES:
+            print("Warning: ignoring oversized missing approval cache.", file=sys.stderr)
+            return {}
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    except OSError as error:
+        print(f"Warning: could not read missing approval cache: {error}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: expires for key, expires in data.items() if type(expires) is int}
 
 
 def required(name):
@@ -217,27 +278,46 @@ def main():
             "CF-Access-Client-Id": required("IMPORT_ACCESS_CLIENT_ID"),
             "CF-Access-Client-Secret": required("IMPORT_ACCESS_CLIENT_SECRET"),
         }
+        cache_path = Path(value) if (value := os.environ.get("MISSING_APPROVALS_CACHE")) else None
+        previous_missing = read_missing_approvals(cache_path)
+        missing_approvals = previous_missing.copy()
         with httpx.Client(
             timeout=12, follow_redirects=False, headers={"User-Agent": "Patch-Bundle-Registry"}
         ) as client:
             feed = approved_sources(client, required("APPROVED_SOURCES_URL"), headers)
             added, issues = add_approved_sources(
                 ROOT, client, feed, token=os.environ.get("GITHUB_TOKEN"), dry_run=args.dry_run,
+                missing_approvals=missing_approvals,
             )
+        cache_changed = False
+        cache_available = cache_path is not None and not args.dry_run
+        if cache_available and missing_approvals != previous_missing:
+            try:
+                cache_path.write_text(
+                    json.dumps(missing_approvals, sort_keys=True) + "\n", encoding="utf-8"
+                )
+            except OSError as error:
+                print(f"Warning: could not write missing approval cache: {error}", file=sys.stderr)
+                cache_available = False
+            else:
+                cache_changed = True
         if output_path := os.environ.get("GITHUB_OUTPUT"):
             with open(output_path, "a", encoding="utf-8") as output:
                 deferred = any(issue.deferred for issue in issues)
                 output.write(f"verification_deferred={str(deferred).lower()}\n")
+                output.write(f"missing_cache_changed={str(cache_changed).lower()}\n")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, httpx.HTTPError) as error:
         raise SystemExit(f"Approved source import stopped: {error}") from None
     for issue in issues:
-        action = "Deferred" if issue.deferred else "Skipped"
+        action = "Missing" if issue.missing else "Deferred" if issue.deferred else "Skipped"
         print(f"{action} {issue.repository}: {issue.message}")
     action = "Would add" if args.dry_run else "Added"
     print(f"{action} {len(added)} source(s): {', '.join(added) or 'none'}")
-    if issues:
+    if cache_available and missing_approvals:
+        print(f"{len(missing_approvals)} confirmed missing approval(s) on a 24-hour retry delay.")
+    if other_issues := sum(not issue.missing for issue in issues):
         print(
-            f"{len(issues)} approval(s) could not be verified. "
+            f"{other_issues} other approval(s) could not be verified. "
             "They will be checked again on the next run."
         )
 
