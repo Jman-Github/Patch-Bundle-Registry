@@ -797,11 +797,13 @@ class Cloud:
                 encode([manifest["generation"], record_digest, identity_digest])
             ).hexdigest()[:24]
         if active and active["generation"] == generation:
+            del previous_data, records
             self.finish_publication(active_document)
             print("Catalog unchanged; no D1 writes or repeated full verification")
             return
         existing = next((row for row in ready if row["generation"] == generation), None)
         if existing:
+            del previous_data, records
             with self.phase("verify_existing_generation"):
                 document = self.document(existing)
                 self.verify_document(document)
@@ -834,6 +836,43 @@ class Cloud:
                     ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq=?", [abandoned]),
                 ])
                 self.sql("DELETE FROM catalog_generations WHERE seq=?", [abandoned])
+        # Drop both record maps before snapshot upload and archive compression.
+        history_records = [
+            {"kind": kind, "key": key, "data": row}
+            for (kind, key), row in records.items()
+            if kind in ("history_release", "history_source")
+        ]
+        with self.phase("diff_d1_records"):
+            pending_rows = []
+            expired = sorted(key for key in previous_data if key not in records)
+            record_count = len(records)
+            writes = 0
+            changed_kinds, metadata_only = Counter(), Counter()
+            volatile = {
+                "checked_at",
+                "verified_at",
+                "last_verified_at",
+                "patch_refresh_attempted_at",
+            }
+            # Release both row objects as queued writes grow. The archive holds its own
+            # references to the history rows it needs after this loop.
+            for kind, key in sorted(records):
+                row = records.pop((kind, key))
+                old = previous_data.pop((kind, key), None)
+                digest = record_hash(row)
+                if old is not None and record_hash(old) == digest:
+                    continue
+                body = self.storage_row(kind, row, known)
+                if len(body.encode()) > 1_900_000:
+                    raise ValueError("Record exceeds D1 row budget; publication refused")
+                pending_rows.append((kind, key, seq, body, digest))
+                writes += 1
+                changed_kinds[kind] += 1
+                if old is not None and {k: v for k, v in old.items() if k not in volatile} == {
+                    k: v for k, v in row.items() if k not in volatile
+                }:
+                    metadata_only[kind] += 1
+            del previous_data, records
         base = ROOT / "database" / manifest["snapshot"]
         names = set(manifest["files"]) | {"history.json"}
         paths = {name: base / name for name in sorted(names)}
@@ -842,11 +881,6 @@ class Cloud:
         with self.phase("upload_generation_manifest"):
             manifest = {**manifest, "generation": generation, "snapshot": "snapshots/" + generation}
             manifest.pop("snapshot_ref", None)
-            history_records = [
-                {"kind": kind, "key": key, "data": row}
-                for (kind, key), row in records.items()
-                if kind in ("history_release", "history_source")
-            ]
             document = {
                 "manifest": manifest,
                 "base_generation": base_generation,
@@ -870,7 +904,7 @@ class Cloud:
                 "source_purge_pending": bool(removed)
                 or (ROOT / "internal/cache/source-removals.json").exists()
                 or bool(previous and previous.get("source_purge_pending")),
-                "record_count": len(records),
+                "record_count": record_count,
             }
             document["refresh_inputs"] = self.blob(
                 self.refresh_archive(document, base, history_records), known
@@ -883,36 +917,6 @@ class Cloud:
                 " VALUES(?,?,?,'staging') ON CONFLICT DO NOTHING",
                 [seq, generation, manifest_key],
             )
-        with self.phase("diff_d1_records"):
-            pending_rows = []
-            expired = sorted(key for key in previous_data if key not in records)
-            record_count = len(records)
-            writes = 0
-            changed_kinds, metadata_only = Counter(), Counter()
-            volatile = {
-                "checked_at",
-                "verified_at",
-                "last_verified_at",
-                "patch_refresh_attempted_at",
-            }
-            # Drop the old rows as they are compared, before the fresh R2 audit.
-            for kind, key in sorted(records):
-                row = records[kind, key]
-                old = previous_data.pop((kind, key), None)
-                digest = record_hash(row)
-                if old is not None and record_hash(old) == digest:
-                    continue
-                body = self.storage_row(kind, row, known)
-                if len(body.encode()) > 1_900_000:
-                    raise ValueError("Record exceeds D1 row budget; publication refused")
-                pending_rows.append((kind, key, seq, body, digest))
-                writes += 1
-                changed_kinds[kind] += 1
-                if old is not None and {k: v for k, v in old.items() if k not in volatile} == {
-                    k: v for k, v in row.items() if k not in volatile
-                }:
-                    metadata_only[kind] += 1
-            del previous_data, records
         # JSON input uses one binding; each inserted row still runs the version-closing trigger.
         with self.phase("insert_d1_records"):
             if resume:

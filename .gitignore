@@ -29,4 +29,5 @@ worker/.dev.vars
 worker/.dev.vars.*
 
 /internal/
+/database/snapshots/.staging-*/
 .vscode

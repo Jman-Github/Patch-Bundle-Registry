@@ -436,6 +436,59 @@ def test_unicode_postings_do_not_copy_long_patch_descriptions(tmp_path):
     assert "ééé" in db.read_json(path / "search-unicode-v2/9-9.json")
 
 
+def test_staged_snapshot_preserves_exact_bytes_and_repairs_same_generation(tmp_path):
+    row = {"z": "caf\u00e9", "a": [1, 2]}
+    files = dict.fromkeys(("history.json", "bundles.json", "search-v2/0-0.json"), row)
+    expected = {
+        "history.json": db.encoded(row, sort_keys=False),
+        "bundles.json": db.encoded(row),
+        "search-v2/0-0.json": '{"a":[1,2],"z":"caf\u00e9"}\n'.encode(),
+    }
+    generation, metadata = db.write_snapshot(tmp_path, files)
+    assert generation == db.digest(db.encoded({k: db.digest(v) for k, v in expected.items()}))[:24]
+    assert metadata == {
+        k: {"sha256": db.digest(v), "bytes": len(v)} for k, v in expected.items()
+        if k != "history.json"
+    }
+    target = tmp_path / "snapshots" / generation
+    for name, body in expected.items():
+        assert (target / name).read_bytes() == body
+    (target / "bundles.json").write_bytes(b"x" * len(expected["bundles.json"]))
+    (target / "history.json").unlink()
+    assert db.write_snapshot(tmp_path, files) == (generation, metadata)
+    assert all((target / name).read_bytes() == body for name, body in expected.items())
+
+
+def test_failed_snapshot_staging_preserves_previous_generation(tmp_path):
+    generation, _ = db.write_snapshot(tmp_path, {"history.json": {"version": 1}})
+    snapshots = tmp_path / "snapshots"
+    previous = snapshots / generation
+    history = (previous / "history.json").read_bytes()
+    with pytest.raises(TypeError, match="JSON serializable"):
+        db.write_snapshot(tmp_path, {"history.json": {"version": 2}, "bad.json": object()})
+    assert list(snapshots.iterdir()) == [previous]
+    assert (previous / "history.json").read_bytes() == history
+
+
+@pytest.mark.parametrize("redirect_file", [False, True], ids=["generation", "file"])
+def test_snapshot_repair_requires_exact_destination(tmp_path, monkeypatch, redirect_file):
+    files = {"history.json": {}, "shards/one.json": [1]}
+    generation, _ = db.write_snapshot(tmp_path, files)
+    target = (tmp_path / "snapshots" / generation).resolve()
+    checked = target / "shards/one.json" if redirect_file else target
+    original = Path.resolve
+
+    # Model a redirected destination without requiring junction or symlink privileges.
+    def resolve(path, *args, **kwargs):
+        if path == checked:
+            return checked.with_name("other")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(ValueError, match="different destination"):
+        db.write_snapshot(tmp_path, files)
+
+
 def test_generation_is_deterministic_and_old_snapshots_survive(tmp_path):
     folder = fixture(tmp_path)
     first = db.build_database(tmp_path)

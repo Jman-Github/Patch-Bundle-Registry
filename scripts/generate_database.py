@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from functools import cache
 from operator import itemgetter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlencode, urlparse
 
 try:
@@ -435,6 +436,61 @@ def stable_refresh_attempts(output, previous_path, bundles, summaries):
             if field in old:
                 summary_rows[key][field] = old[field]
     return result
+
+
+def write_snapshot(output, files):
+    """Stage each JSON file without keeping a second, serialized catalog in memory."""
+    snapshots = (output / "snapshots").resolve()
+    if not snapshots.is_relative_to(output.resolve()):
+        raise ValueError("Snapshot directory escaped database output")
+    snapshots.mkdir(parents=True, exist_ok=True)
+    metadata = {}
+    # Same filesystem as the destination for atomic rename; Git ignores interrupted builds.
+    with TemporaryDirectory(dir=snapshots, prefix=".staging-") as folder:
+        staged = Path(folder) / "snapshot"
+        for name, value in files.items():
+            relative = Path(name)
+            if relative.anchor or ".." in relative.parts:
+                raise ValueError("Expected a relative snapshot file name")
+            path = staged / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            compact = name.startswith((
+                "graphql-", "changelogs.json", "search-v2/", "search-short/",
+                "search-unicode-v2/", "search-unicode-short/", "patch-bundle-index.json",
+                "patch-package-counts.json", "patch-name-ids.json",
+            ))
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                json.dump(
+                    value, stream, ensure_ascii=False, sort_keys=name != "history.json",
+                    indent=None if compact else 2, separators=(",", ":") if compact else None,
+                )
+                stream.write("\n")
+            with path.open("rb") as stream:
+                metadata[name] = {
+                    "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+                    "bytes": path.stat().st_size,
+                }
+        hashes = {name: row["sha256"] for name, row in metadata.items()}
+        generation = digest(encoded(hashes))[:24]
+        target = snapshots / generation
+        if target.resolve() != target:
+            raise ValueError("Snapshot generation resolves to a different destination")
+        if not target.exists():
+            staged.rename(target)
+        else:
+            # Rebuilds also repair incomplete or corrupt snapshots of the same generation.
+            for name, row in metadata.items():
+                path = target / name
+                if path.resolve() != path:
+                    raise ValueError("Snapshot file resolves to a different destination")
+                if path.is_file() and path.stat().st_size == row["bytes"]:
+                    with path.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"]:
+                            continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (staged / name).replace(path)
+    del metadata["history.json"]  # Private history affects the generation, not the public index.
+    return generation, metadata
 
 
 def build_database(root=ROOT, *, restore=True):
@@ -1480,47 +1536,13 @@ def build_database(root=ROOT, *, restore=True):
         for key, bundle in sorted(bundles.items())
     }
     files["availability.json"] = {"missing": missing, "retired_history": retired}
-    payloads = {
-        name: (
-            (
-                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
-            ).encode("utf-8")
-            if name.startswith(
-                (
-                    "graphql-",
-                    "changelogs.json",
-                    "search-v2/",
-                    "search-short/",
-                    "search-unicode-v2/",
-                    "search-unicode-short/",
-                    "patch-bundle-index.json",
-                    "patch-package-counts.json",
-                    "patch-name-ids.json",
-                )
-            )
-            else encoded(value, sort_keys=name != "history.json")
-        )
-        for name, value in files.items()
-    }
-    payload_hashes = {name: digest(value) for name, value in payloads.items()}
-    generation = digest(encoded(payload_hashes))[:24]
+    generation, snapshot_files = write_snapshot(output, files)
     snapshot = f"snapshots/{generation}"
-    target = output / snapshot
-    target.mkdir(parents=True, exist_ok=True)
-    for name, value in payloads.items():
-        destination = target / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.exists() or destination.read_bytes() != value:
-            destination.write_bytes(value)
     manifest = {
         "schema_version": 1,
         "generation": generation,
         "snapshot": snapshot,
-        "files": {
-            name: {"sha256": payload_hashes[name], "bytes": len(value)}
-            for name, value in payloads.items()
-            if name != "history.json"
-        },
+        "files": snapshot_files,
         "counts": {"sources": len(sources), "bundles": len(bundles), "patches": len(rows)},
     }
     # Retain the immutable Git anchor when a rebuild produces the same files.
