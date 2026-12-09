@@ -4440,11 +4440,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-youtube-patches": {
-    "patches": "https://github.com/stivencop-lab/Morphe-YouTube-Patches",
-    "integrations": false,
-    "disabled": false
-  },
   "carservice-patches": {
     "patches": "https://github.com/kangrio/CarService-patches",
     "integrations": false,
@@ -5290,11 +5285,6 @@
     "integrations": false,
     "disabled": false
   },
-  "patches-2": {
-    "patches": "https://github.com/sonnytf/patches",
-    "integrations": false,
-    "disabled": false
-  },
   "lithium-patches": {
     "patches": "https://github.com/PionicLithium/lithium-patches",
     "integrations": false,
@@ -5342,6 +5332,66 @@
   },
   "gin-patches": {
     "patches": "https://gitlab.com/ginDoki19/gin-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "aqua-patches": {
+    "patches": "https://github.com/anhtuan1402/aqua-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "xuxy-browser-patches": {
+    "patches": "https://github.com/ByXuXy88/xuxy-browser-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-transocks-patches": {
+    "patches": "https://github.com/ghostknow/morphe-transocks-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "expedia-patches": {
+    "patches": "https://github.com/JC3901/expedia-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboardtweaks": {
+    "patches": "https://github.com/leverageinventions/GboardTweaks",
+    "integrations": false,
+    "disabled": false
+  },
+  "betteronenote": {
+    "patches": "https://github.com/MintOcha/BetterOneNote",
+    "integrations": false,
+    "disabled": false
+  },
+  "nity-mods": {
+    "patches": "https://github.com/nityanantan23/nity-mods",
+    "integrations": false,
+    "disabled": false
+  },
+  "qq-english-patches": {
+    "patches": "https://github.com/paparei/qq-english-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-44": {
+    "patches": "https://github.com/sjshb57/Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-45": {
+    "patches": "https://github.com/sunbird-tools/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "blinkit-morphe-patches": {
+    "patches": "https://github.com/Vtsalparmar/blinkit-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "zax-morphe-patches": {
+    "patches": "https://github.com/zax4r0/zax-morphe-patches",
     "integrations": false,
     "disabled": false
   }
