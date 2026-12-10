@@ -4615,11 +4615,6 @@
     "integrations": false,
     "disabled": false
   },
-  "lopikss-patches-2": {
-    "patches": "https://github.com/REP-Julian/lopikss-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "violatv-morphe-patches": {
     "patches": "https://github.com/sabopura/violatv-morphe-patches",
     "integrations": false,
