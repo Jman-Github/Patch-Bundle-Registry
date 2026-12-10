@@ -1060,11 +1060,6 @@
     "integrations": false,
     "disabled": false
   },
-  "nullwaypoint": {
-    "patches": "https://github.com/NullWaypoint/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "iptv": {
     "patches": "https://github.com/Okazakee/iptv-morphe-patches",
     "integrations": false,
