@@ -5384,5 +5384,20 @@
     "patches": "https://github.com/zax4r0/zax-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "hulu-tv-adblock-patch": {
+    "patches": "https://github.com/gittermaster/hulu-tv-adblock-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-46": {
+    "patches": "https://github.com/gunhol/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "umo84-patches": {
+    "patches": "https://github.com/umo84/umo84-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
