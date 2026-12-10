@@ -553,6 +553,25 @@
       "fallback": true
     },
     {
+      "id": "reseam-v1-4-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.4.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.4.1/reseam-windows-x64.exe",
+          "sha256": "5a4d05e98ea8ba7a185f21764e2ce71f281a374f62ee07a897be7250fe854bb7"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.4.1/reseam-linux-x64",
+          "sha256": "5c41971eb1a3fe9abdab2dfac3de2fa90d19756bfe0899f0f8749771835a2af0"
+        }
+      }
+    },
+    {
       "id": "reseam-v1-4-0",
       "family": "Reseam",
       "loader": "reseam",
