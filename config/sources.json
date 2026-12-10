@@ -5399,5 +5399,20 @@
     "patches": "https://github.com/TabbyEgg/tabby-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-47": {
+    "patches": "https://github.com/NoPro200/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "redditpatch": {
+    "patches": "https://github.com/nullfieldloop/redditpatch",
+    "integrations": false,
+    "disabled": false
+  },
+  "duoauto-patches": {
+    "patches": "https://github.com/svenit/duoauto-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
