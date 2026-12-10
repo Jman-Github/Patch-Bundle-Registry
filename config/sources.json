@@ -3180,11 +3180,6 @@
     "integrations": false,
     "disabled": false
   },
-  "transit-patches": {
-    "patches": "https://github.com/oliver-leung/transit-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "globberry-morphe-patches": {
     "patches": "https://github.com/Globberry/morphe-patches",
     "integrations": false,
