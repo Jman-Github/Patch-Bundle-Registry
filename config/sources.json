@@ -5409,5 +5409,10 @@
     "patches": "https://github.com/svenit/duoauto-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-48": {
+    "patches": "https://github.com/ghostknow/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
