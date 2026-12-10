@@ -694,6 +694,12 @@ export default {
       const fallback = d1 ? null : await createCatalog(env,context);
       generation = active?.generation ?? fallback.manifest.generation;
 
+      // A browser holding this exact manifest needs only the ready pointer
+      // to revalidate it. Do not load the archive again on a cold edge.
+      if (manifest && request.headers.get("If-None-Match")?.trim() !== "*" &&
+          matchesEtag(request, '"manifest-' + generation + '"'))
+        return manifestResponse(request,env,{generation});
+
       // Check the ready generation on the D1 primary before reusing a completed
       // response. A cache hit needs neither the R2 index nor query execution.
       const publicRequest = !graphql || !["Authorization", "Cookie", "CF-Access-Jwt-Assertion"]
@@ -759,7 +765,8 @@ export default {
         return response;
       }
 
-      const catalog = d1 ? await d1.initialize(active) : fallback;
+      const patchPage = ["/catalog/patches", "/catalog/patches/"].includes(url.pathname);
+      const catalog = d1 ? await d1.initialize(active, {patchPage}) : fallback;
       if (manifest) {
         const response = manifestResponse(request,env,catalog.manifest);
         if (responseCache && response.status === 200) {

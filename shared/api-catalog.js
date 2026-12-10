@@ -136,17 +136,35 @@ export class ApiCatalog extends Catalog {
   }
   async patchRows(args = {}) {
     if (!args.bundle_id || args.q) return super.patchRows(args);
-    const rows=[];
     let cursor=args.page_cursor ?? 0;
     let {limit}=pagination({limit:args.limit ?? 100});
+    const generation=this.manifest.generation;
+    const key=JSON.stringify([generation,args.bundle_id,args.package || "",cursor,limit,
+      Boolean(args.include_unverified),Boolean(args.compact)]);
+    // Keep at most one interrupted full inventory. A manual retry must still
+    // fetch the next page against the same generation before returning any rows.
+    let rows=[];
+    if (args.all && this.interruptedPatches?.key===key) {
+      ({rows,cursor,limit}=this.interruptedPatches);
+      this.interruptedPatches=null;
+    }
+    const checkpoint=()=>{
+      if (args.all && rows.length) this.interruptedPatches={key,rows,cursor,limit};
+    };
     do {
-      const params=new URLSearchParams({bundle_id:args.bundle_id,generation:this.manifest.generation,
+      const params=new URLSearchParams({bundle_id:args.bundle_id,generation,
         page_cursor:String(cursor),limit:String(limit),
         include_unverified:String(Boolean(args.include_unverified))});
       if (args.compact) params.set("compact","true");
       if (args.package) params.set("package",args.package);
-      const response=await this.fetcher(this.api+"/catalog/patches?"+params);
+      let response,page;
+      try {
+        response=await this.fetcher(this.api+"/catalog/patches?"+params);
+        // Fetch resolves at the headers; the page body can still disconnect.
+        if (response.ok) page=await response.json();
+      } catch (error) { checkpoint();throw error; }
       if (!response.ok) {
+        if ([408,429,500,502,503,504].includes(response.status)) checkpoint();
         const detail=(await response.json().catch(()=>({}))) ?? {};
         const oversized=response.status===422 && (detail.code==="response_too_large" ||
           /^Response too large/.test(detail.error ?? ""));
@@ -161,7 +179,6 @@ export class ApiCatalog extends Catalog {
         error.generationUnavailable = response.status === 409;
         throw error;
       }
-      const page=await response.json();
       if (!Array.isArray(page.rows) || (page.next_cursor!==null &&
           (!Number.isSafeInteger(page.next_cursor) || page.next_cursor<=Number(cursor) || !page.rows.length)))
         throw new CatalogError("Invalid patch pagination response",502);

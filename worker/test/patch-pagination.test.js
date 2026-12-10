@@ -91,6 +91,67 @@ test("Compact pages also shorten for large individual patch metadata using UTF-8
   } finally {f.sqlite.close();}
 });
 
+test("Patch pages pin the ready D1 generation without requiring the R2 index", async()=>{
+  const f=largeBundle(3);
+  try {
+    f.objects.delete("generations/test.json");
+    for (const suffix of ["", "&compact=true"]) {
+      const page=await f.request(patchPath(f)+"&limit=1&page_cursor=1"+suffix);
+      assert.deepEqual(page.rows.map(p=>p.name),["Patch 1"]);
+      assert.equal(page.next_cursor,2);
+    }
+    const stale=patchPath(f).replace(f.old.manifest.generation,"0".repeat(24));
+    const response=await worker.fetch(new Request("https://api.test"+stale),f.env);
+    assert.equal(response.status,409);
+    assert.deepEqual(f.reads,[]);
+  } finally {f.sqlite.close();}
+});
+
+test("Retry resumes a failed inventory without exposing or mixing partial rows",async()=>{
+  const args={bundle_id:"a".repeat(24),all:true,compact:true};
+  for (const change of [null,"package","generation"]) {
+    const api=new ApiCatalog("https://api.test");api.manifest={generation:"d".repeat(24)};
+    const cursors=[];
+    let fail=true;
+    api.fetcher=async input=>{
+      const url=new URL(input), cursor=Number(url.searchParams.get("page_cursor"));
+      cursors.push(cursor);
+      if (cursor && fail) return Response.json({error:"Retry shortly"},{status:503});
+      const scope=url.searchParams.get("package") || url.searchParams.get("generation");
+      return Response.json({rows:[{id:scope+cursor}],next_cursor:cursor?null:1});
+    };
+    await assert.rejects(api.patchRows(args),error=>error.status===503);
+    fail=false;
+    if (change==="generation") api.manifest={generation:"e".repeat(24)};
+    const retry=change==="package"?{...args,package:"com.video"}:args;
+    const result=await api.patchRows(retry);
+    const scope=retry.package || api.manifest.generation;
+    assert.deepEqual(result.rows.map(row=>row.id),[scope+"0",scope+"1"]);
+    assert.deepEqual(cursors,change?[0,1,0,1]:[0,1,1]);
+  }
+});
+
+test("Retry preserves complete pages when a successful response body disconnects",async()=>{
+  const api=new ApiCatalog("https://api.test");
+  api.manifest={generation:"d".repeat(24)};
+  const args={bundle_id:"a".repeat(24),all:true,compact:true};
+  const cursors=[];
+  let interruptions=2;
+  api.fetcher=async input=>{
+    const cursor=Number(new URL(input).searchParams.get("page_cursor"));
+    cursors.push(cursor);
+    if (cursor===1 && interruptions-- > 0)
+      return new Response(new ReadableStream({pull(controller){
+        controller.error(new TypeError("connection closed while reading page"));
+      }}));
+    return Response.json({rows:[{id:cursor}],next_cursor:cursor===0?1:null});
+  };
+  for (let i=0;i<2;i++) await assert.rejects(api.patchRows(args),/connection closed/);
+  const result=await api.patchRows(args);
+  assert.deepEqual(result.rows,[{id:0},{id:1}]);
+  assert.deepEqual(cursors,[0,1,1,1]);
+});
+
 test("Frontend retries oversized pages at the same cursor and retains every patch",async()=>{
   const original=globalThis.fetch,calls=[];
   globalThis.fetch=async input=>{

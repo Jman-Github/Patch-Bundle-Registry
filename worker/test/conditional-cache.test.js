@@ -29,6 +29,21 @@ test("Conditional GET accepts weak tags, tag lists and wildcard on JSON and cata
   } finally {f.sqlite.close();}
 });
 
+test("A cold edge can revalidate an exact current manifest during an archive outage",async()=>{
+  const f=d1Fixture();
+  try {
+    f.objects.delete("generations/test.json");
+    const get=etag=>worker.fetch(new Request("https://api.test/catalog/data/manifest.json",{
+      headers:{"If-None-Match":etag}}),f.env);
+    const etag='"manifest-'+f.old.manifest.generation+'"';
+    const cached=await get("W/"+etag);
+    assert.equal(cached.status,304);
+    assert.equal(cached.headers.get("ETag"),etag);
+    assert.deepEqual(f.reads,[]);
+    for (const other of ['"old"',"*"]) assert.equal((await get(other)).status,503);
+  } finally {f.sqlite.close();}
+});
+
 test("Unreadable R2 catalog JSON produces a retryable response",async()=>{
   const f=d1Fixture();
   try {

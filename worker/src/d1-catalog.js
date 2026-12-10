@@ -83,8 +83,15 @@ export class D1Catalog extends Catalog {
     return active;
   }
 
-  async initialize(active) {
+  async initialize(active, {patchPage = false} = {}) {
     active ??= await this.activeGeneration();
+    this.seq = active.seq;
+    // The bundle patch endpoint reads only versioned D1 rows. Pin the ready
+    // sequence and generation without downloading the R2 file index per page.
+    if (patchPage) {
+      this.manifest = {generation:active.generation};
+      return this;
+    }
     const archive = this.env.ARCHIVE;
     const key = active.generation + ":" + active.manifest_key;
     let entry;
@@ -106,7 +113,6 @@ export class D1Catalog extends Catalog {
       if (entry && object.size <= MAX_CACHED_DOCUMENT_BYTES) entry.document = this.document;
     }
     this.manifest = this.document.manifest;
-    this.seq = active.seq;
     return this;
   }
 
