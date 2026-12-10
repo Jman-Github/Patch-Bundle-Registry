@@ -5399,5 +5399,10 @@
     "patches": "https://github.com/umo84/umo84-patches",
     "integrations": false,
     "disabled": false
+  },
+  "tabby-patches": {
+    "patches": "https://github.com/TabbyEgg/tabby-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
