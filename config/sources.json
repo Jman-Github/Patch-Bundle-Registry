@@ -3250,11 +3250,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-lihkg-patches": {
-    "patches": "https://github.com/ghostknow/morphe-lihkg-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "galaxyxr-steamlink-patches": {
     "patches": "https://github.com/4uva4ek/galaxyxr-steamlink-patches",
     "integrations": false,
