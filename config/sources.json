@@ -5409,5 +5409,145 @@
     "patches": "https://github.com/ghostknow/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "larptok": {
+    "patches": "https://github.com/aquaxs1/Larptok",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-49": {
+    "patches": "https://github.com/Kiirb/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "youtube-hold-lock": {
+    "patches": "https://github.com/AugusDogus/youtube-hold-lock",
+    "integrations": false,
+    "disabled": false
+  },
+  "reseam-patches": {
+    "patches": "https://github.com/xPersei/reseam-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "locked-reddit-patches": {
+    "patches": "https://github.com/Shaun9631/locked-reddit-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "c5-patches": {
+    "patches": "https://github.com/thititongumpun/c5-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "dialer": {
+    "patches": "https://github.com/richomeless/Dialer",
+    "integrations": false,
+    "disabled": false
+  },
+  "pixelboard-pro": {
+    "patches": "https://github.com/instodia/PixelBoard-Pro",
+    "integrations": false,
+    "disabled": false
+  },
+  "cricfy-patches": {
+    "patches": "https://github.com/CursedXenxz/cricfy-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-albert": {
+    "patches": "https://github.com/secure-code-jpg/morphe-albert",
+    "integrations": false,
+    "disabled": false
+  },
+  "cuck-patches": {
+    "patches": "https://github.com/cuckcoded/cuck-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "rifpatch": {
+    "patches": "https://github.com/nullfieldloop/rifpatch",
+    "integrations": false,
+    "disabled": false
+  },
+  "shopping-morphe-patches": {
+    "patches": "https://github.com/quantavil/shopping-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-adblockify": {
+    "patches": "https://github.com/Seregaosm66pon/morphe-patches-adblockify",
+    "integrations": false,
+    "disabled": false
+  },
+  "ytmusic-apple-artist-branding": {
+    "patches": "https://github.com/viiktr/ytmusic-apple-artist-branding",
+    "integrations": false,
+    "disabled": false
+  },
+  "cat-s-patches": {
+    "patches": "https://github.com/chriskim121225-ui/Cat-s-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "jb-patches": {
+    "patches": "https://github.com/nataphonk/jb-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "pilascat-morphe-patches": {
+    "patches": "https://github.com/PilaScat/pilascat-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboardplus-patches": {
+    "patches": "https://github.com/kvmy666/gboardplus-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-youtube-xr-patches": {
+    "patches": "https://github.com/RikuKunMS2/morphe-youtube-xr-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chudpresence-revanced-extended-patches": {
+    "patches": "https://github.com/ChudForks/ChudPresence-ReVanced-Extended-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "solo-patches-2": {
+    "patches": "https://github.com/SakethKanchi/solo-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chotot-patches": {
+    "patches": "https://github.com/dangleh/chotot-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reseam-patches-2": {
+    "patches": "https://github.com/povloper/reseam-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "yt-music-patch": {
+    "patches": "https://github.com/Koustubh12345/Yt-Music-Patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "rainbow-condo-patches": {
+    "patches": "https://github.com/SharkyA7/Rainbow-Condo-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "dual-screen-patches": {
+    "patches": "https://github.com/Voltagia/dual-screen-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "aurora-patches": {
+    "patches": "https://gitlab.com/inotia00/aurora-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
