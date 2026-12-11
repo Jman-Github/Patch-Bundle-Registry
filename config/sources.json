@@ -4945,11 +4945,6 @@
     "integrations": false,
     "disabled": false
   },
-  "hdgenie": {
-    "patches": "https://github.com/Troupster/HDGenie",
-    "integrations": false,
-    "disabled": false
-  },
   "gboard-learn-patch": {
     "patches": "https://github.com/richomeless/Gboard-learn-patch",
     "integrations": false,
