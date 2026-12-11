@@ -4180,11 +4180,6 @@
     "integrations": false,
     "disabled": false
   },
-  "lustx-patches": {
-    "patches": "https://github.com/sqzass/lustx-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "patchlab": {
     "patches": "https://github.com/stivencop414-bot/PatchLab",
     "integrations": false,
