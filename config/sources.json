@@ -4295,11 +4295,6 @@
     "integrations": false,
     "disabled": false
   },
-  "mygate-surprise-delivery-morphe-patches": {
-    "patches": "https://github.com/chaosmanage/mygate-surprise-delivery-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "revanced-vot-patches": {
     "patches": "https://github.com/KoromeloDev/revanced-vot-patches",
     "integrations": false,
