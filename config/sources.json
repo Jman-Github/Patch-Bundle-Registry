@@ -5539,5 +5539,15 @@
     "patches": "https://gitlab.com/inotia00/aurora-patches",
     "integrations": false,
     "disabled": false
+  },
+  "colff-patches": {
+    "patches": "https://github.com/C0ldF/ColfF_patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-50": {
+    "patches": "https://github.com/kaveet/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
