@@ -5559,5 +5559,30 @@
     "patches": "https://github.com/Leoo0x1/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "hoshinoextrapatches": {
+    "patches": "https://github.com/iamhoshino/HoshinoExtraPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "hoshinopatches": {
+    "patches": "https://github.com/iamhoshino/HoshinoPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "penguin-gboard": {
+    "patches": "https://github.com/pengusto/penguin-gboard",
+    "integrations": false,
+    "disabled": false
+  },
+  "mobile-enhancement-patches": {
+    "patches": "https://github.com/semicoloncolonel/mobile-enhancement-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "tv-stream-patches": {
+    "patches": "https://github.com/semicoloncolonel/tv-stream-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
