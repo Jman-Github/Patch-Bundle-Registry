@@ -1465,11 +1465,6 @@
     "integrations": false,
     "disabled": false
   },
-  "nyt-games-vrr": {
-    "patches": "https://github.com/TimBuckrue/nyt-games-vrr-patch",
-    "integrations": false,
-    "disabled": false
-  },
   "testiwy268": {
     "patches": "https://github.com/testiwy268/morphe-patches",
     "integrations": false,
