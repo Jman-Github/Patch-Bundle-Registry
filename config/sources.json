@@ -5655,11 +5655,6 @@
     "integrations": false,
     "disabled": false
   },
-  "ytm-lyrics-share-branding": {
-    "patches": "https://github.com/viiktr/ytm-lyrics-share-branding",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-patches-55": {
     "patches": "https://github.com/TRESPSSR/morphe-patches",
     "integrations": false,
