@@ -5584,5 +5584,110 @@
     "patches": "https://github.com/semicoloncolonel/tv-stream-patches",
     "integrations": false,
     "disabled": false
+  },
+  "cinemana-morphe-patches": {
+    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "twitcasting-patches": {
+    "patches": "https://github.com/t1224-dev/twitcasting-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "moto-iconpack-patches": {
+    "patches": "https://github.com/3d33p/moto-iconpack-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-watch-later": {
+    "patches": "https://github.com/facundopignanelli/morphe-watch-later",
+    "integrations": false,
+    "disabled": false
+  },
+  "youclient": {
+    "patches": "https://github.com/liammc3004/youclient",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-46": {
+    "patches": "https://github.com/trustosas/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-smart-intro-skip": {
+    "patches": "https://github.com/d3vdays/morphe-smart-intro-skip",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-reddit-phonelink-patches": {
+    "patches": "https://github.com/ilko-nikolov/morphe-reddit-phonelink-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "euthopiar-patches": {
+    "patches": "https://github.com/sofianeO1/euthopiar-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-tg-bandwidth": {
+    "patches": "https://github.com/showfor/morphe-tg-bandwidth",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-53": {
+    "patches": "https://github.com/Adrianoowo/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "melo": {
+    "patches": "https://github.com/kuntal-devrat/Melo",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-54": {
+    "patches": "https://github.com/ayanrajpoot10/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-youtube": {
+    "patches": "https://github.com/vaas1k/morphe-patches-youtube",
+    "integrations": false,
+    "disabled": false
+  },
+  "ytm-lyrics-share-branding": {
+    "patches": "https://github.com/viiktr/ytm-lyrics-share-branding",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-55": {
+    "patches": "https://github.com/TRESPSSR/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-keep-played-songs": {
+    "patches": "https://github.com/42-evey/morphe-keep-played-songs",
+    "integrations": false,
+    "disabled": false
+  },
+  "maps-ev-patches": {
+    "patches": "https://github.com/BatteryPlug/maps-ev-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "pcx-morphe-patches": {
+    "patches": "https://github.com/tikkamasalla/pcx-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "busmate-patches": {
+    "patches": "https://github.com/kok-ops/busmate-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "patches-2": {
+    "patches": "https://gitlab.com/romphe/patches",
+    "integrations": false,
+    "disabled": false
   }
 }
