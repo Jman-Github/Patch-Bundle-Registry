@@ -2665,11 +2665,6 @@
     "integrations": false,
     "disabled": false
   },
-  "zerobun-morphe-patches": {
-    "patches": "https://github.com/zerobun0/zerobun-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "retro-bowl-college": {
     "patches": "https://github.com/mwbra130/Retro-Bowl-College",
     "integrations": false,
