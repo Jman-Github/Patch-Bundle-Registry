@@ -5689,5 +5689,20 @@
     "patches": "https://github.com/TylerPauley/patches",
     "integrations": false,
     "disabled": false
+  },
+  "moovit-patches": {
+    "patches": "https://github.com/ben-111/moovit-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "yi-home-patches": {
+    "patches": "https://github.com/prat89/Yi-Home-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "rocket-morphe-patches": {
+    "patches": "https://github.com/Rocket-Space/rocket-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
