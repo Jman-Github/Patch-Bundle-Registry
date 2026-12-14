@@ -5694,5 +5694,10 @@
     "patches": "https://github.com/Rocket-Space/rocket-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "universalcustompatches": {
+    "patches": "https://github.com/likith007/UniversalCustomPatches",
+    "integrations": false,
+    "disabled": false
   }
 }
