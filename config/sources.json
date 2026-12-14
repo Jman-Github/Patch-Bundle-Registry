@@ -5045,11 +5045,6 @@
     "integrations": false,
     "disabled": false
   },
-  "mapatche": {
-    "patches": "https://github.com/Jhonnyer457/Mapatche",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-patches-38": {
     "patches": "https://github.com/hfbauman/morphe-patches",
     "integrations": false,
