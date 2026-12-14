@@ -5674,5 +5674,25 @@
     "patches": "https://github.com/Andrew-0807/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "godusopp": {
+    "patches": "https://github.com/BakaUsopp/GodUsopp",
+    "integrations": false,
+    "disabled": false
+  },
+  "hayul-patches": {
+    "patches": "https://github.com/huni-ee/hayul-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reddit-reader-morphe-source": {
+    "patches": "https://github.com/pholcroft/reddit-reader-morphe-source",
+    "integrations": false,
+    "disabled": false
+  },
+  "patches-3": {
+    "patches": "https://github.com/TylerPauley/patches",
+    "integrations": false,
+    "disabled": false
   }
 }
