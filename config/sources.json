@@ -3145,11 +3145,6 @@
     "integrations": false,
     "disabled": false
   },
-  "severit-morphe-patches": {
-    "patches": "https://github.com/SeveriT/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "edbfi": {
     "patches": "https://github.com/edbfi/revanced-patches",
     "integrations": false,
