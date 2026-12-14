@@ -3585,11 +3585,6 @@
     "integrations": false,
     "disabled": false
   },
-  "kim-launcher-patches": {
-    "patches": "https://github.com/kakazaro/kim-launcher-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "richees": {
     "patches": "https://github.com/ClmentCch/Richees",
     "integrations": false,
