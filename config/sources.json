@@ -5595,11 +5595,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-watch-later": {
-    "patches": "https://github.com/facundopignanelli/morphe-watch-later",
-    "integrations": false,
-    "disabled": false
-  },
   "youclient": {
     "patches": "https://github.com/liammc3004/youclient",
     "integrations": false,
