@@ -5694,5 +5694,35 @@
     "patches": "https://github.com/d3vdays/morphe-smart-intro-skip",
     "integrations": false,
     "disabled": false
+  },
+  "lumisera": {
+    "patches": "https://github.com/Lumisera/Lumisera",
+    "integrations": false,
+    "disabled": false
+  },
+  "musescore-morphe-patches": {
+    "patches": "https://github.com/Okazakee/musescore-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-57": {
+    "patches": "https://github.com/oyste/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "neptune-patches": {
+    "patches": "https://github.com/skmedix/Neptune-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reolink-morphe-patches": {
+    "patches": "https://github.com/Woyken/reolink-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "streamio-cast": {
+    "patches": "https://github.com/ZuricZ/streamio-cast",
+    "integrations": false,
+    "disabled": false
   }
 }
