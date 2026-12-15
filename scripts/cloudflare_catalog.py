@@ -1115,6 +1115,7 @@ class Cloud:
     def publish(self, require_complete=True, *, notification_output=None):
         self.publication_metrics = {}
         self.transfers().confirmed.clear()
+        self.transfers().probe_digests.clear()
         with self.phase("publish"), TemporaryDirectory() as scratch:
             return self._publish(require_complete, Path(scratch), notification_output)
 
@@ -1200,6 +1201,19 @@ class Cloud:
             )
             ready = [row for row in generations if row["status"] == "ready"]
             tip = ready[0] if ready else None
+            # A fresh runner may have lost the local cache after a failed insert.
+            # Staging is a hint only: compare remote bytes before skipping each PUT.
+            staged_manifest = None
+            if generations and generations[0]["status"] == "staging":
+                staging = generations[0]
+                if staging["manifest_key"] == "generations/" + staging["generation"] + ".json":
+                    try:
+                        body = self.get(staging["manifest_key"])
+                        self.transfers().probe_digests.update(self.object_digests(json.loads(body)))
+                        staged_manifest = (staging["manifest_key"], body)
+                    except Exception:
+                        # An unreadable or incomplete manifest is replaced on retry.
+                        self.transfers().add("staging_probe_failures")
             previous = (
                 active_document
                 if tip and active and tip["seq"] == active["seq"]
@@ -1635,7 +1649,9 @@ class Cloud:
             )
             del history_records
             manifest_key = "generations/" + generation + ".json"
-            self.put(manifest_key, encode(document))
+            manifest_body = encode(document)
+            if not resume or staged_manifest != (manifest_key, manifest_body):
+                self.put(manifest_key, manifest_body)
             self.sql(
                 "INSERT INTO catalog_generations(seq,generation,manifest_key,status)"
                 " VALUES(?,?,?,'staging') ON CONFLICT DO NOTHING",

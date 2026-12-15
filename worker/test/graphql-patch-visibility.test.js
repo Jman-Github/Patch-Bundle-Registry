@@ -158,6 +158,145 @@ test("D1 text aliases share one bounded window without masking broken public lin
   assert.match((await f.graph(query)).errors[0].message, /Package relationship index unavailable/);
 });
 
+function textPageFixture(t) {
+  const f = d1Fixture();
+  t.after(() => f.sqlite.close());
+  const template = JSON.parse(f.sqlite.prepare("SELECT data FROM catalog_records WHERE kind='patch' LIMIT 1").get().data);
+  for (let id = 3; id <= 152; id++) f.add("patch", "p" + id, {...template,
+    id, catalog_id: "p" + id, name: id % 25 ? "Player controls" : "Other", description: "Café"});
+  return f;
+}
+
+test("D1 small text pages bound the first scan and share it across aliases", async t => {
+  const f = textPageFixture(t);
+  const catalog = await new D1Catalog(f.env).initialize();
+  const scanned = [];
+  const read = catalog.patchRows.bind(catalog);
+  catalog.patchRows = async args => {
+    const page = await read(args);
+    scanned.push(page.scanned);
+    return page;
+  };
+  const args = 'q:"Player", offset:2, limit:3';
+  const result = await runGraphQL(catalog, {query: `{ a:patch(${args}) { id } b:patch(${args}) { id } }`});
+  assert.equal(result.errors, undefined);
+  for (const list of [result.data.a, result.data.b]) assert.deepEqual(list.map(row => row.id), [5, 6, 7]);
+  assert.equal(scanned.length, 1);
+  assert.ok(scanned[0] <= 100, `scanned ${scanned[0]} candidates for a small page`);
+  const sql = f.queryLog.find(sql => sql.includes("instr(lower("));
+  const plan = f.sqlite.prepare("EXPLAIN QUERY PLAN " + sql).all("patch", "player", 101);
+  assert.ok(plan.some(row => row.detail.includes("catalog_numeric_id") && row.detail.startsWith("SEARCH r ")),
+    plan.map(row => row.detail).join("; "));
+  assert.ok(plan.every(row => !row.detail.includes("TEMP B-TREE FOR ORDER BY")));
+});
+
+test("D1 text pages leave room for Unicode false positives before requesting another batch", async t => {
+  const f = textPageFixture(t);
+  const catalog = await new D1Catalog(f.env).initialize();
+  const read = catalog.patchRows.bind(catalog);
+  let scanned = 0;
+  catalog.patchRows = async args => {
+    const page = await read(args);
+    scanned += page.scanned;
+    return page;
+  };
+  const result = await runGraphQL(catalog, {query:`{ patch(q:"Player", offset:15, limit:90) { id } }`});
+  assert.equal(result.errors, undefined);
+  assert.equal(result.data.patch.length, 90);
+  assert.equal(f.queryLog.filter(sql => sql.includes("instr(lower(")).length, 1);
+  assert.ok(scanned < 150);
+});
+
+test("D1 sparse text searches preserve the query budget for scans and package links", async t => {
+  const f = textPageFixture(t);
+  for (const [used, fields] of [[296, "id"], [295, "id patch_packages { package_fk }"]]) {
+    f.queryLog.length = 0;
+    const catalog = await new D1Catalog(f.env).initialize();
+    // Simulate a large inventory leaving just enough queries for the original window.
+    for (let i = 0; i < used; i++) await catalog.db.prepare("SELECT ?").bind(i).first();
+    const result = await runGraphQL(catalog, {query:`{ patch(q:"ads", order_by:{id:desc}, limit:1) { ${fields} } }`});
+    assert.equal(result.errors, undefined);
+    assert.equal(result.data.patch[0].id, 2);
+    assert.equal(f.queryLog.length, 300);
+    assert.throws(() => catalog.db.prepare("SELECT 1").first(), /database budget/);
+  }
+});
+
+test("D1 a sparse text window leaves the original scan budget for a non-text root", async t => {
+  const f = textPageFixture(t);
+  const catalog = await new D1Catalog(f.env).initialize();
+  const {rows} = await catalog.patchRows({q:"Player", limit:1, compact:true, keyset:true});
+  let text = 0, other = 0;
+  catalog.patchRows = async ({q,limit}) => {
+    if (q) {
+      text += limit;
+      return {rows:text > 100 ? rows : [], scanned:limit, next_cursor:text};
+    }
+    other += limit;
+    const last = {...rows[0], id:"last", legacy_id:99000, name:"Last"};
+    return {rows:other >= 99000 ? [last] : [], scanned:limit, next_cursor:other};
+  };
+  const result = await runGraphQL(catalog, {query:`{
+    a:patch(q:"Player",limit:1){id} b:patch(where:{name:{_like:"Last"}},limit:1){id}
+  }`});
+  assert.equal(result.errors, undefined);
+  assert.deepEqual([result.data.a[0].id, result.data.b[0].id], [3, 99000]);
+  assert.deepEqual([text, other], [1000, 99000]);
+});
+
+test("D1 nested bundle filters keep their query after a full text scan", async t => {
+  const f = d1Fixture();
+  t.after(() => f.sqlite.close());
+  const catalog = await new D1Catalog(f.env).initialize();
+  for (let i = 0; i < 196; i++) await catalog.db.prepare("SELECT ?").bind(i).first();
+  const read = catalog.patchRows.bind(catalog);
+  let scanned = 0;
+  catalog.patchRows = async args => {
+    if (!args.keyset) return read(args);
+    // Charge each real D1 scan but model a match only at the last candidate.
+    const {rows} = await read({...args, min_id:undefined});
+    scanned += args.limit;
+    return {rows:scanned === 100000 ? rows : [], scanned:args.limit, next_cursor:scanned};
+  };
+  const result = await runGraphQL(catalog, {query:`{
+    patch(q:"ads",limit:1){bundle{source{bundles(where:{patches:{id:{_gte:1}}}){id}}}}
+  }`});
+  assert.equal(result.errors, undefined);
+  assert.equal(result.data.patch[0].bundle.source.bundles.length, 2);
+  assert.equal(f.queryLog.length, 300);
+});
+
+test("D1 small text windows can still reach the last candidate in the scan budget", async t => {
+  const f = textPageFixture(t);
+  const catalog = await new D1Catalog(f.env).initialize();
+  const {rows} = await catalog.patchRows({q:"Player", limit:1, compact:true, keyset:true});
+  let scanned = 0;
+  catalog.patchRows = async ({limit}) => {
+    scanned += limit;
+    return {rows:scanned >= 100000 ? rows : [], scanned:limit, next_cursor:scanned};
+  };
+  const result = await runGraphQL(catalog, {query:`{ patch(q:"Player", limit:1) { id } }`});
+  assert.equal(result.errors, undefined);
+  assert.equal(result.data.patch.length, 1);
+  assert.equal(scanned, 100000);
+});
+
+test("D1 distinct text aliases keep full batches for sparse candidates", async t => {
+  const f = textPageFixture(t);
+  const result = await f.graph(`{ a:patch(q:"ads", limit:3) { id } b:patch(q:"missing", limit:3) { id } }`);
+  assert.equal(result.errors, undefined);
+  assert.equal(result.data.a.length, 2);
+  assert.equal(result.data.b.length, 0);
+  assert.equal(f.queryLog.filter(sql => sql.includes("instr(lower(")).length, 2);
+});
+
+test("D1 text pages continue past nonmatching Unicode candidates in reverse order", async t => {
+  const f = textPageFixture(t);
+  const result = await f.graph(`{ patch(q:"ads", order_by:{id:desc}, offset:1, limit:1) { id } }`);
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(result.data.patch.map(row => row.id), [1]);
+});
+
 test("D1 text cursors advance even when exact Unicode matching rejects a full candidate window", async t => {
   const f = d1Fixture();
   t.after(() => f.sqlite.close());

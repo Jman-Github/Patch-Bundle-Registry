@@ -107,14 +107,15 @@ export class D1Catalog extends Catalog {
     this.fallbackWindows = new Set();
     this.materializedArchiveRows = 0;
     this.scannedOffsetRows = 0;
-    let queries = 0;
+    let remainingQueries = 300;
+    this.remainingQueries = () => remainingQueries;
     this.db = {prepare: sql => {
       let statement = session.prepare(sql), bindings = [];
       const run = (mode, cache = true, offset = 0) => {
         const key = cache && JSON.stringify([sql,bindings,mode]);
         if (cache && this.queryCache.has(key)) return this.queryCache.get(key);
         if (offset) this.chargeOffset(offset);
-        if (++queries > 300) throw new CatalogError("Query exceeds database budget",422);
+        if (--remainingQueries < 0) throw new CatalogError("Query exceeds database budget",422);
         const result = statement[mode]();
         if (cache) this.queryCache.set(key,result);
         return result;
@@ -184,7 +185,7 @@ export class D1Catalog extends Catalog {
     throw new CatalogError("Catalog file index mismatch",503);
   }
 
-  visible(alias) { return alias + ".from_seq<=" + this.seq +
+  visible(alias, orderedScan = false) { return (orderedScan ? "+" : "") + alias + ".from_seq<=" + this.seq +
     " AND (" + alias + ".to_seq IS NULL OR " + alias + ".to_seq>" + this.seq + ")"; }
   async file(name) {
     if (!this.loaded.has(name)) this.loaded.set(name, (async () => {
@@ -816,7 +817,11 @@ export class D1Catalog extends Catalog {
     const bindings = ["patch"];
     const visibility = this.visibilityFilter("patch");
     if (args.bundle_where) visibility.bundle = {_and:[visibility.bundle, args.bundle_where]};
-    let filter = this.visible("r") + " AND " + this.where("patch",visibility,"r",bindings);
+    // For unscoped text windows, +from_seq keeps the visibility range from
+    // displacing the numeric ID index and sorting every match before LIMIT.
+    const orderedScan = args.keyset && args.q && !args.bundle_id && !args.bundle_ids &&
+      !args.bundle_fks && !args.bundle_where && !args.patch_ids && !args.patch_names && !args.package;
+    let filter = this.visible("r", orderedScan) + " AND " + this.where("patch",visibility,"r",bindings);
     filter += " AND " + col("r","hidden") + " IS NOT 1 AND " + col("r","loader_excluded") + " IS NOT 1";
     const same = (field, value) => {
       bindings.push(value);

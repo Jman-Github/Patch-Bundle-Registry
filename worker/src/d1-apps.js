@@ -2,8 +2,12 @@ import {CatalogError, canonicalBundleType, mayHaveInternalPatches, packageQueryM
 import {bundleFamilyColumn, catalogIdColumn} from "./d1-catalog.js";
 import {latestReleaseIds} from "../../shared/site.js";
 
+// One completed public list per binding. Never share a pending D1 request
+// between Worker invocations or retain an unbounded set of searches.
+const appLists = new WeakMap();
+
 // App browsing reads filtered D1 relationships, never the full R2 bundle/app indexes.
-export async function browseApps(catalog, params, args, packageName = null, bundlesOnly = false) {
+export async function browseApps(catalog, params, args, packageName = null, bundlesOnly = false, summaryOrigin) {
   const release = params.get("release") ?? "all";
   if (!["all","latest","release","prerelease"].includes(release))
     throw new CatalogError("release must be all, latest, release, or prerelease");
@@ -68,7 +72,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     "CROSS JOIN catalog_records s ON s.kind='source' AND s.record_key=json_extract(b.data,'$.source_id') "+
     "WHERE a.kind='app' AND "+filter;
   const matchesPackage = packageQueryMatcher(packageQuery);
-  let summaries;
+  let summaries, listKey;
   if (legacy || packageQuery.trim() || bundlesOnly) {
     const rows=(await catalog.db.prepare("WITH links AS ("+links+") SELECT * FROM links ORDER BY app_key")
       .bind(...bindings).all()).results;
@@ -109,7 +113,16 @@ export async function browseApps(catalog, params, args, packageName = null, bund
       "MAX(COALESCE(json_extract(reference,'$.unrestricted'),0))"+oncePerBundle+" AS unrestricted,"+
       "json_group_array(DISTINCT v.value) FILTER (WHERE v.type IS NOT NULL) AS versions "+
       "FROM links LEFT JOIN json_each(reference,'$.versions') v ON TRUE GROUP BY app_key";
-    summaries=(await catalog.db.prepare(sql).bind(...bindings).all()).results.map(row=>({...row,versions:JSON.parse(row.versions).sort(),unrestricted:Boolean(row.unrestricted)}));
+    if (packageName === null && summaryOrigin !== undefined) {
+      // SQL captures the release/source selectors. Include the remaining JS
+      // terms as well: only the first 16 ASCII terms are pushed down to D1.
+      listKey = JSON.stringify([catalog.manifest.generation,catalog.seq,summaryOrigin,filter,bindings,terms]);
+      const cached = appLists.get(catalog.env.DB);
+      if (cached?.key === listKey && cached.archive === catalog.env.ARCHIVE)
+        return selectRows(cached.rows,args);
+    }
+    const {results} = await catalog.db.prepare(sql).bind(...bindings).all();
+    summaries=results.map(row=>({...row,versions:JSON.parse(row.versions).sort(),unrestricted:Boolean(row.unrestricted)}));
   }
   summaries=summaries.filter(row=>/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(row.package_name) &&
     terms.every(term=>(row.app_name+" "+row.package_name).toLowerCase().includes(term)))
@@ -139,5 +152,13 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     });
     return page;
   }
-  return selectRows(summaries.map(clean),args);
+  const rows = summaries.map(clean);
+  const page = selectRows(rows,args);
+  if (listKey && rows.length <= 5000) {
+    const json = JSON.stringify(rows), maxBytes = 1024 * 1024;
+    // Each UTF-16 code unit encodes to at most three UTF-8 bytes.
+    if (json.length * 3 <= maxBytes || (json.length <= maxBytes && new TextEncoder().encode(json).length <= maxBytes))
+      appLists.set(catalog.env.DB,{key:listKey,archive:catalog.env.ARCHIVE,rows});
+  }
+  return page;
 }

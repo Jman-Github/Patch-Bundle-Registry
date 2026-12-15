@@ -367,7 +367,7 @@ async function packagePage(catalog, params) {
   page.data = page.data.map(row => ({...row, versions: row.versions.filter(v => links.get(row.name).has(v))}));
   return page;
 }
-async function rest(catalog, url, env = {}) {
+async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
   const originalPath = url.pathname.replace(/\/$/, "");
   if (/^\/api\/v1\/api(?:\/|$)/.test(originalPath)) throw new CatalogError("Endpoint not found", 404);
   const path = originalPath.replace(/^\/api\/v1(?=\/(?:sources|bundles|releases|packages|patches|availability|apps)(?:\/|$))/, "");
@@ -586,7 +586,7 @@ async function rest(catalog, url, env = {}) {
     if (catalog.rows) return browseApps(catalog,params,
       restArgs(params,appMatch?.[2] === "bundles" ? ["id","version","created_at","patch_count"] :
         ["package_name","app_name","bundle_count","patch_count"]),
-      appMatch ? decodeURIComponent(appMatch[1]) : null,appMatch?.[2] === "bundles");
+      appMatch ? decodeURIComponent(appMatch[1]) : null,appMatch?.[2] === "bundles",summaryOrigin);
     const { apps, bundles } = await selectedApps(catalog, params, appMatch && decodeURIComponent(appMatch[1]));
     if (!appMatch)
       return selectRows(apps.map(appSummary), restArgs(params, ["package_name", "app_name", "bundle_count", "patch_count"]));
@@ -905,7 +905,8 @@ export default {
           onCacheableQuery: () => { cacheable = publicRequest; }
         });
       } else result = await withPostgresLocale(catalog.regexLocale ?? "en_US.utf8",
-        () => rest(catalog, url, env));
+        () => rest(catalog, url, env, d1 && publicRequest && context?.waitUntil ?
+          allowedCorsOrigin(request,env) ?? "" : undefined));
       cacheable &&= !result.errors;
       const response = await jsonResponse(request, env, result, 200, generation, cacheable);
       if (responseCache && !isHead && response.status === 200 && cacheable)

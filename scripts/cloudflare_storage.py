@@ -127,6 +127,7 @@ class BlobCache:
         self.metrics = Counter()
         # Digests whose remote bytes this run proved by upload ETag or comparison.
         self.confirmed = set()
+        self.probe_digests = set()
 
     def add(self, name, value=1):
         with self.guard:
@@ -182,7 +183,7 @@ class BlobCache:
                 # verify remote bytes before replacing a billed PUT with a GET.
                 remote = None
                 key = "objects/" + digest
-                if self.path(digest).is_file():
+                if digest in self.probe_digests or self.path(digest).is_file():
                     try:
                         remote = self.get(key)
                     except Exception:

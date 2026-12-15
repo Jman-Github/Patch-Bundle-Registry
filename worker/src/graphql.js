@@ -1106,10 +1106,11 @@ async function executeQuery(catalog, payload, options) {
       patch_packages: async () => (await graph())[i].patch_packages
     }));
   }
+  const patchRowBudget = 100000;
   let scannedPatchRows = 0;
   function chargePatchRows(count) {
     scannedPatchRows += count;
-    if (scannedPatchRows > 100000) throw new CatalogError("Query exceeds database budget",422);
+    if (scannedPatchRows > patchRowBudget) throw new CatalogError("Query exceeds database budget",422);
   }
   const defaultPatchRoot = rootValues.patch;
   const textWindows = new Map();
@@ -1272,23 +1273,38 @@ async function executeQuery(catalog, payload, options) {
       const pkg = args.package_name ?? indexedPackage(where);
       const patchIds = mandatoryIn(where, ["id"]);
       let minId = idBound("_gt"), maxId = idBound("_lt");
+      const hasWhere = Object.keys(where).length > 0;
+      const fullBatch = 1000;
+      // A short first page can cost one extra query for sparse Unicode matches.
+      // Only split an isolated search when the entire scan still fits. Other
+      // roots and nested lists can need more queries, even for filter-only links.
+      const shortWindow = searchRecords && !hasWhere && !args.bundle_id && !pkg &&
+        textWindows.size === 1 && !needsPackageLinks && catalog.remainingQueries() > patchRowBudget / fullBatch &&
+        fields.every(({node, root, parentType}) => node === root ? node.name.value === "patch" &&
+          node.arguments.some(arg => arg.name.value === "q" && valueFromASTUntyped(arg.value, variables.coerced)) :
+          !arrays[parentType?.name]?.[node.name.value.replace(/_aggregate$/, "")]);
+      let pageSize = shortWindow ?
+        Math.min(fullBatch, Math.max(100, offset + limit + 32)) : fullBatch;
       while (matched.length < limit) {
         const page = await readPatchRows({
           q: args.q, ...scope, package: pkg, patch_ids: patchIds, patch_names: nameList,
-          limit: 1000, compact: true, keyset: true,
+          limit: pageSize, compact: true, keyset: true,
           min_id: minId, max_id: maxId, reverse, include_unverified: true
         });
         chargePatchRows(page.scanned ?? page.rows.length);
         // Only the returned window belongs in the shared graph. Predicates on
         // reverse relationships still hydrate their full scope through prepared().
-        const batch = Object.keys(where).length ? await joinPatches(page.rows, false) : page.rows;
+        const batch = hasWhere ? await joinPatches(page.rows, false) : page.rows;
         await prepared(batch, args);
         for (const [index, row] of batch.entries()) {
           if (!matches(row, where) || skipped++ < offset) continue;
           matched.push(page.rows[index]);
           if (matched.length === limit) break;
         }
-        if (page.next_cursor == null) break;
+        if (page.next_cursor == null || matched.length === limit) break;
+        // A short first page must not push the last batch past the scan budget.
+        pageSize = Math.min(fullBatch, patchRowBudget - scannedPatchRows);
+        if (pageSize <= 0) throw new CatalogError("Query exceeds database budget",422);
         if (reverse) maxId = page.next_cursor;
         else minId = page.next_cursor;
       }
