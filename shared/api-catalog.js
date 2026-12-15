@@ -1,4 +1,9 @@
-import { Catalog, CatalogError, pagination } from "./catalog.js";
+import { canonicalBundleType, Catalog, CatalogError, pagination } from "./catalog.js";
+
+function normalizeBundle(row) {
+  const type = canonicalBundleType(row.bundle_type);
+  return type === row.bundle_type ? row : {...row, bundle_type:type};
+}
 
 // Allow the manifest read to span a short publication outage. Other reads
 // retain the tighter retry budget so parallel bundle pages do not pile up.
@@ -30,7 +35,7 @@ async function fetchCatalog(url, options) {
   }
 }
 
-// Bootstrap only current bundles; source history is requested when the source is selected.
+// Bootstrap only current bundles. Fetch source and app history on demand.
 export class ApiCatalog extends Catalog {
   constructor(api) {
     super(api.replace(/\/$/,"") + "/catalog/data/",fetchCatalog,false);
@@ -38,13 +43,14 @@ export class ApiCatalog extends Catalog {
     this.bundleRows = [];
     this.histories = new Map();
   }
-  async bundlePages(source = null) {
+  async bundlePages(source = null, ids = null) {
     const rows = [];
     let offset = 0, limit = 100;
     const read = async (start, size, partial = false) => {
       const params = new URLSearchParams({limit:String(size),offset:String(start),
         generation:this.manifest.generation});
       if (source) params.set("source",source);
+      if (ids) params.set("ids",ids.join(","));
       const response = await this.fetcher(this.api + "/catalog/bundles?" + params);
       if (response.status === 422 && size > 1) {
         const left = Math.ceil(size / 2);
@@ -62,8 +68,14 @@ export class ApiCatalog extends Catalog {
       const page = await response.json();
       if (!Array.isArray(page.data) || page.data.length > size)
         throw new CatalogError("Invalid bundle pagination response",502);
-      return {...page,pageLimit:size};
+      return {...page,data:page.data.map(normalizeBundle),pageLimit:size};
     };
+    if (ids) {
+      const page = await read(0,ids.length);
+      if (page.total !== page.data.length || page.data.some(row => !ids.includes(row.id)))
+        throw new CatalogError("Invalid app history response",502);
+      return page.data;
+    }
     const first = await read(0,limit,true);
     limit = first.pageLimit;
     if (Number.isSafeInteger(first.total) && first.total >= first.data.length) {
@@ -105,7 +117,7 @@ export class ApiCatalog extends Catalog {
         throw error;
       }
       const page = await response.json();
-      rows.push(...page.data);
+      rows.push(...page.data.map(normalizeBundle));
       if (page.data.length < limit) break;
       offset += page.data.length;
     }
@@ -129,7 +141,7 @@ export class ApiCatalog extends Catalog {
         error.generationUnavailable=true;
         throw error;
       }
-      return response.json();
+      return normalizeBundle(await response.json());
     })());
     try { return await this.loaded.get(name); }
     catch (error) { this.loaded.delete(name); throw error; }
@@ -194,6 +206,21 @@ export class ApiCatalog extends Catalog {
     await this.bootstrap;
     for (const source of new Set(sources)) await this.historyBundles(source);
     return this.bundleRows;
+  }
+  async appHistory(ids, current = () => true) {
+    const rows = [];
+    // D1 membership filters accept at most 80 values. Stop between batches
+    // if the reader changes filters instead of fetching the rest of the archive.
+    for (let i=0; i<ids.length; i+=80) {
+      if (!current()) return [];
+      rows.push(...await this.bundlePages(null,ids.slice(i,i+80)));
+    }
+    return rows;
+  }
+  async comparisonCounts(ids) {
+    // D1 history can include releases absent from the static snapshot.
+    return new Map(this.bundleRows.filter(row => ids.has(row.id))
+      .map(row => [row.id, row.comparison_patch_count ?? row.patch_count]));
   }
   async historyBundles(source) {
     if (!this.histories.has(source)) this.histories.set(source,(async()=>{

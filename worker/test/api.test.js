@@ -156,12 +156,18 @@ test("unselected and skipped selections do not trigger lazy catalog loads", asyn
     "graphql-bundle-descriptions.json":Object.fromEntries(
       records.map(row=>[row.id,row.description]))
   };
-  const skipped=fixture(overrides);
+  // The selected package can skip bundle verification only with public statistics.
+  const skipped=fixture({...overrides,
+    "patch-statistics.json":{public_index_version:1,excluded_package_ids:[]},
+    "package-records.json":[{id:1,name:"com.video",version:"1.0"},{id:2,name:"com.video",version:"2.0"}]
+  });
   const first=await query(skipped,`query {
     package(limit:1){name}
     bundle(where:{description:{_like:"%"}},limit:1) @skip(if:true){id}
   }`);
   assert.equal(first.body.errors,undefined,JSON.stringify(first.body));
+  assert.deepEqual(first.body.data.package,[{name:"com.video"}]);
+  assert(!skipped.requests.some(url=>url.includes("/patches/")));
   assert(!skipped.requests.some(url=>url.endsWith("/graphql-bundle-descriptions.json")));
   assert(!skipped.requests.some(url=>url.endsWith("/graphql-bundles.json")));
 
@@ -229,6 +235,7 @@ test("common exact patch names use an indexed ID window instead of a broad shard
   index.bundles[base.bundle.id]=pages;
   index.patch_ids=Object.fromEntries(pages.map((page,i)=>[String(i+1),[page]]));
   const overrides={
+    "patch-statistics.json":{public_index_version:1},
     "patch-index.json":index,
     "patch-name-ids.json":{"Hide ads":Array.from({length:count},(_,i)=>i+1)}
   };
@@ -256,6 +263,7 @@ test("mandatory name and bundle ID IN predicates stay within indexed shard reads
   index.bundles[base.bundle.id]=pages;
   index.patch_ids=Object.fromEntries(pages.map((page,i)=>[i+1,[page]]));
   const overrides={
+    "patch-statistics.json":{public_index_version:1},
     "patch-index.json":index,
     "patch-name-ids.json":{"Hide ads":Array.from({length:30},(_,i)=>i+1)}
   };
@@ -438,19 +446,24 @@ test("contradictory required patch name predicates short-circuit indexed paging"
 test("exact patch name aggregate counts do not require every patch shard", async () => {
   const base=fixture();
   const patch=JSON.parse(base.bodies["patches/00000.json"])[0];
-  const pages=Array.from({length:30},(_,i)=>
+  // The default 25 nodes fit exactly 24 shards. The aggregate covers all 30 IDs.
+  const pages=Array.from({length:29},(_,i)=>
     "patches/"+String(i).padStart(5,"0")+".json");
   const index=JSON.parse(base.bodies["patch-index.json"]);
   index.pages=pages;
   index.bundles[base.bundle.id]=pages;
-  index.patch_ids=Object.fromEntries(pages.map((page,i)=>[i+1,[page]]));
+  index.patch_ids={};
+  const ids=Array.from({length:30},(_,i)=>i+1);
   const overrides={
+    "patch-statistics.json":{public_index_version:1},
     "patch-index.json":index,
-    "patch-name-ids.json":{"Hide ads":Array.from({length:30},(_,i)=>i+1)}
+    "patch-name-ids.json":{"Hide ads":ids}
   };
-  pages.forEach((page,i)=>{overrides[page]=[
-    {...patch,id:base.bundle.id+":"+i,legacy_id:i+1}
-  ];});
+  for (const id of ids) {
+    const page=pages[Math.max(0,id-2)];
+    index.patch_ids[id]=[page];
+    (overrides[page]??=[]).push({...patch,id:base.bundle.id+":"+(id-1),legacy_id:id});
+  }
   const state=fixture(overrides);
   const result=await query(state,`{
     patch_aggregate(where:{name:{_eq:"Hide ads"}}) {
@@ -498,6 +511,12 @@ test("exact patch name aggregate counts do not require every patch shard", async
   assert.equal(nodesResult.body.data.patch_aggregate.aggregate.count,30);
   assert.equal(nodesResult.body.data.patch_aggregate.nodes.length,25);
   assert.equal(nodesResult.body.data.patch_aggregate.nodes.at(-1).id,25);
+  assert.equal(withNodes.requests.filter(url=>url.includes("/patches/")).length,24);
+  const over=fixture(overrides);
+  const tooWide=await query(over,'{patch(where:{name:{_eq:"Hide ads"}},limit:26){id}}');
+  assert.match(tooWide.body.errors?.[0]?.message ?? "",/too many shards/);
+  assert(over.requests.filter(url=>url.includes("/patches/")).length<=24);
+  assert(!over.requests.some(url=>url.endsWith("/"+pages[24])));
   const small=fixture({"patch-name-ids.json":{"Hide ads":[1,2]}});
   const other=await query(small,`{
     patch_aggregate(where:{name:{_eq:"Hide ads"}}) {
@@ -533,7 +552,7 @@ test("unknown bundle IDs cannot inherit scoped index entries", async () => {
 });
 test("GraphQL compact bundle indexes avoid the full catalog and preserve descriptions", async () => {
   const base=fixture();
-  const columns=["id","legacy_id","source_id","version","description","patch_count"];
+  const columns=["id","legacy_id","source_id","version","description","patch_count","availability"];
   const records=[base.bundle,base.dev];
   const state=fixture({
     "graphql-bundles.json":{columns:columns.filter(c=>c!=="description"),
@@ -907,6 +926,7 @@ test("generated catalog serves global patch counts and pages through indexes", a
   }}};
   const result=await query(state,`{
     patch(limit:10,offset:10) { id name bundle_fk }
+    package_aggregate { aggregate { count } }
     patch_aggregate { aggregate { count count_with_use:count(columns:[use])
       count_complete:count(columns:[id,name]) sum { id } } nodes { id } }
   }`);
@@ -918,6 +938,9 @@ test("generated catalog serves global patch counts and pages through indexes", a
   assert.deepEqual(result.body.data.patch.map(patch=>patch.id),
     Array.from({length:10},(_,index)=>index+11));
   assert.equal(statistics.count,40);
+  assert.equal(statistics.public_index_version,1);
+  assert.equal(result.body.data.package_aggregate.aggregate.count,2);
+  assert(!requests.some(path=>path.endsWith("/bundles.json")));
   assert.equal(result.body.data.patch_aggregate.aggregate.count_with_use,30);
   assert.equal(result.body.data.patch_aggregate.aggregate.count_complete,32);
   assert.equal(result.body.data.patch_aggregate.aggregate.sum.id,820);
@@ -1075,6 +1098,7 @@ test("package index skips matching rows for large ascending and descending offse
   index.bundles[base.bundle.id]=pages;
   const perPage=Object.fromEntries(pages.map(page=>[page,1]));
   const overrides={
+    "patch-statistics.json":{public_index_version:1},
     "patch-index.json":index,
     "patch-package-counts.json":{"com.video":perPage}
   };
@@ -1103,6 +1127,7 @@ test("package pagination skips disabled-only pages even with zero offset", async
     [disabledBundle.id]:pages.slice(0,-1),[base.bundle.id]:pages.slice(-1)
   }};
   const overrides={
+    "patch-statistics.json":{public_index_version:1},
     "sources.json":[source,disabledSource],
     "bundles.json":[base.bundle,disabledBundle],
     "patch-index.json":index,

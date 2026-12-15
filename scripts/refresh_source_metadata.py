@@ -5,12 +5,26 @@ import os
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Lock
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from generate_database import ROOT, encoded, normalize_source, read_json
-from git_hosts import auth_headers, endpoint, hosts
+from git_hosts import (
+    PROVIDER_COOLDOWNS_PATH,
+    auth_headers,
+    cooldown_key,
+    endpoint,
+    hosts,
+    release_origin,
+    retry_deadline,
+)
+from history_files import atomic_write
+
+try:
+    from scripts.app_catalog import safe_icon
+except ModuleNotFoundError:
+    from app_catalog import safe_icon
 
 try:
     from scripts.revanced_api import OFFICIAL_SOURCE as REVANCED_OFFICIAL_SOURCE
@@ -31,7 +45,7 @@ def metadata_for(url, payload):
         return {
             "owner_name": owner.get("login") or namespace,
             "repo_name": payload.get("name") or repo,
-            "owner_avatar_url": owner.get("avatar_url"),
+            "owner_avatar_url": safe_icon(owner.get("avatar_url")),
             "repo_description": payload.get("description"),
             "repo_stars": payload.get("stargazers_count", payload.get("stars_count")),
             "repo_pushed_at": payload.get("pushed_at"),
@@ -42,7 +56,7 @@ def metadata_for(url, payload):
     return {
         "owner_name": group.get("full_path") or namespace,
         "repo_name": payload.get("path") or repo,
-        "owner_avatar_url": urljoin(url, avatar) if avatar else None,
+        "owner_avatar_url": safe_icon(avatar, base=url),
         "repo_description": payload.get("description"),
         "repo_stars": payload.get("star_count"),
         "repo_pushed_at": payload.get("last_activity_at"),
@@ -81,7 +95,7 @@ def icon_url(url, metadata, branch):
     return None
 
 
-def refresh_icon(client, url, updated, now):
+def refresh_icon(request, url, updated, now):
     metadata = updated.get("source_metadatum", {})
     branch = updated.get("default_branch")
     if not branch or not metadata:
@@ -95,7 +109,9 @@ def refresh_icon(client, url, updated, now):
     try:
         # Public raw HEADs do not consume GitHub's REST quota or download images.
         # Never send repository API credentials to a raw/content host.
-        response = client.head(target, headers=headers, follow_redirects=True)
+        response, limited = request(target, headers, icon=True)
+        if response is None or limited:
+            return
         updated["icon_checked_at"] = now.isoformat()
         content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
         if response.status_code == 200 and content_type == "image/png":
@@ -105,26 +121,30 @@ def refresh_icon(client, url, updated, now):
             metadata["bundle_icon_url"] = None
             updated.update(icon_url=target, icon_etag=None)
         # A 304 or transient outage keeps the last known icon.
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         updated["icon_checked_at"] = now.isoformat()
 
 
-def fetch_metadata(client, api, headers):
-    origin = urlparse(api)
-    for _ in range(11):
-        response = client.get(api, headers=headers, follow_redirects=False)
-        if not response.is_redirect or "location" not in response.headers:
-            return response
-        following = urljoin(api, response.headers["location"])
-        target = urlparse(following)
-        # Keep Authorization and PRIVATE-TOKEN scoped to their original origin.
-        if target.netloc != origin.netloc or target.scheme != origin.scheme:
-            raise ValueError("Repository metadata redirect changed origin")
-        api = following
-    raise ValueError("Too many repository metadata redirects")
+def response_deadline(response, now):
+    if not (response.is_error or (response.is_redirect and "location" in response.headers)):
+        return None
+    retry = retry_deadline(response.headers.get("retry-after", ""), now)
+    exhausted = response.headers.get("x-ratelimit-remaining") == "0"
+    if response.status_code == 429 or (
+        response.status_code == 403
+        and (exhausted or "secondary rate limit" in response.text.lower())
+    ):
+        reset = response.headers.get("x-ratelimit-reset", "").lstrip("0")
+        if exhausted and len(reset) <= 19 and reset.isascii() and reset.isdecimal():
+            if now.timestamp() < int(reset) < 2**63:
+                retry = max(retry or 0, int(reset))
+        return retry or int(now.timestamp()) + 60
+    return retry
 
 
 def refresh(root, client, limit=None, now=None, workers=None):
+    # Relative delays begin at response receipt, not at the start of a long refresh.
+    fixed_now = now
     now = now or datetime.now(UTC)
     workers = int(os.environ.get("CATALOG_METADATA_WORKERS") or "4") if workers is None else workers
     if not 1 <= workers <= 8:
@@ -159,10 +179,60 @@ def refresh(root, client, limit=None, now=None, workers=None):
     recovered = {url for url, completed in checks.items() if completed is True}
     result = {url.lower(): previous.get(url.lower(), {}) for url in sorted(urls)}
     morphe = morphe_sources(root)
-    candidates = []
+    cooldowns = read_json(root / PROVIDER_COOLDOWNS_PATH, {})
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+    discovered = cooldowns.copy()
+    stopped = set()
+    lock = Lock()
+
+    def blocked(origin):
+        with lock:
+            deadline = cooldowns.get(cooldown_key(origin))
+            return origin in stopped or (
+                type(deadline) is int and now.timestamp() < deadline < 2**63
+            )
+
+    def request(api, headers, *, icon=False):
+        original = urlparse(api)
+        send = client.head if icon else client.get
+        for _ in range(11):
+            origin = release_origin(api)
+            if blocked(origin):
+                return None, None
+            response = send(api, headers=headers, follow_redirects=False)
+            deadline = response_deadline(response, fixed_now or datetime.now(UTC))
+            if deadline or (not icon and response.status_code == 401):
+                with lock:
+                    if deadline:
+                        key = cooldown_key(origin)
+                        prior = cooldowns.get(key)
+                        if type(prior) is not int or not deadline <= prior < 2**63:
+                            cooldowns[key] = deadline
+                    else:
+                        stopped.add(origin)
+                return response, deadline
+            if not response.is_redirect or "location" not in response.headers:
+                return response, None
+            api = urljoin(api, response.headers["location"])
+            target = urlparse(api)
+            # Public icons may redirect to CDNs, but API credentials must stay on their origin.
+            if not icon and (target.netloc != original.netloc or target.scheme != original.scheme):
+                raise ValueError("Repository metadata redirect changed origin")
+        raise ValueError("Too many repository metadata redirects")
+
+    candidates = {}
+    origins = {}
     # Cache identities are case-insensitive; dispatch each identity only once.
     unique_urls = {url.lower(): url for url in sorted(urls, reverse=True)}
+    # The GitLab mirror supplies metadata only. Its cooldown or request limit
+    # must not keep an independently recovered official feed disabled.
+    official = REVANCED_OFFICIAL_SOURCE.lower()
+    if official in unique_urls and official not in disabled and official in recovered:
+        availability.pop(official, None)
     for url in sorted(unique_urls.values()):
+        if limit is not None and len(candidates) >= limit:
+            break
         cached = result[url.lower()]
         if url.lower() in disabled:
             continue
@@ -177,54 +247,49 @@ def refresh(root, client, limit=None, now=None, workers=None):
                 continue
         except (ValueError, TypeError):
             pass
-        candidates.append(url)
-    if limit is not None:
-        candidates = candidates[:max(0, limit)]
-    stop = Event()
-
-    def fetch(url):
-        if stop.is_set():
-            return None
-        cached = result[url.lower()]
-        updated = {**cached, "checked_at": now.isoformat(),
-                   "source_metadatum": dict(cached.get("source_metadatum", {}))}
         target_url = (
             REVANCED_METADATA_REPO
-            if url.lower() == REVANCED_OFFICIAL_SOURCE.lower()
+            if url.lower() == official
             else url
         )
         api = endpoint(target_url, releases=False)
+        origin = release_origin(api)
+        if blocked(origin):
+            continue
+        candidates[url] = target_url, api
+        origins[url] = origin
+
+    def fetch(url):
+        target_url, api = candidates[url]
+        cached = result[url.lower()]
+        updated = {**cached, "checked_at": now.isoformat(),
+                   "source_metadatum": dict(cached.get("source_metadatum", {}))}
         headers = auth_headers(target_url)
         if cached.get("etag") and (url.lower() not in morphe or cached.get("default_branch")):
             headers["If-None-Match"] = cached["etag"]
-        response = None
+        cooldown = False
         try:
-            response = fetch_metadata(client, api, headers)
-            updated["http_status"] = response.status_code
-            if response.status_code == 200:
+            response, cooldown = request(api, headers)
+            if response is None:
+                return None
+            status = response.status_code
+            updated["http_status"] = status
+            if status == 200:
                 payload = response.json()
                 if not isinstance(payload, dict):
                     raise ValueError("Expected repository metadata")
                 updated["source_metadatum"].update(metadata_for(target_url, payload))
                 updated["default_branch"] = payload.get("default_branch")
                 updated["etag"] = response.headers.get("etag")
-            elif response.status_code != 304:
-                print(f"Repository metadata unavailable: {url} (HTTP {response.status_code})")
+            elif status != 304:
+                print(f"Repository metadata unavailable: {url} (HTTP {status})")
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            status = None
             updated["http_status"] = None
             print(f"Repository metadata unavailable: {url}")
-        status = updated.get("http_status")
-        if status in {401, 429} or (
-            status == 403 and response is not None and (
-                response.headers.get("x-ratelimit-remaining") == "0"
-                or "retry-after" in response.headers
-                or "secondary rate limit" in response.text.lower()
-            )
-        ):
-            stop.set()
-        if url.lower() in morphe and status in {200, 304} and not stop.is_set():
-            refresh_icon(client, url, updated, now)
-        return url, updated
+        if url.lower() in morphe and status in {200, 304} and not blocked(origins[url]):
+            refresh_icon(request, url, updated, now)
+        return url, target_url, updated, cooldown
 
     attempted = 0
 
@@ -233,11 +298,11 @@ def refresh(root, client, limit=None, now=None, workers=None):
         if item is None:
             return
         attempted += 1
-        url, updated = item
+        url, target_url, updated, cooldown = item
         status = updated.get("http_status")
-        if status in PERMANENT_STATUS:
+        if not cooldown and status in PERMANENT_STATUS and target_url.lower() == url.lower():
             availability[url.lower()] = PERMANENT_STATUS[status]
-        elif status in {200, 304} and url.lower() in recovered:
+        elif url.lower() in recovered and status in {200, 304}:
             availability.pop(url.lower(), None)
         if status not in {200, 304}:
             record_issue(root, url, "Repository metadata",
@@ -245,17 +310,26 @@ def refresh(root, client, limit=None, now=None, workers=None):
         result[url.lower()] = updated
 
     pending_urls = iter(candidates)
-    first = next(pending_urls, None)
-    # Probe once before filling the pool so bad credentials never fan out.
-    if first is not None:
-        consume(fetch(first))
+    probed_origins = set()
+    remaining_urls = []
+    # Probe once per origin before filling the pool so bad credentials never fan out.
+    for candidate in pending_urls:
+        origin = origins[candidate]
+        if origin not in probed_origins:
+            probed_origins.add(origin)
+            consume(fetch(candidate))
+        else:
+            remaining_urls.append(candidate)
+    pending_iter = iter(remaining_urls)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = set()
-        while not stop.is_set():
-            while len(pending) < workers and not stop.is_set():
-                url = next(pending_urls, None)
+        while True:
+            while len(pending) < workers:
+                url = next(pending_iter, None)
                 if url is None:
                     break
+                if blocked(origins[url]):
+                    continue
                 pending.add(pool.submit(fetch, url))
             if not pending:
                 break
@@ -265,6 +339,8 @@ def refresh(root, client, limit=None, now=None, workers=None):
         # Already-started requests retain their valid results; dispatch stops immediately.
         for future in pending:
             consume(future.result())
+    if cooldowns != discovered:
+        atomic_write(root / PROVIDER_COOLDOWNS_PATH, encoded(cooldowns))
     save_availability(root, availability)
     if result != previous:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,12 @@
 import pytest
 from test_generate_database import db, fixture, snapshot, write
 
-from scripts.release_assets import auxiliary_bundle, choose_patch_bundle
+from scripts.release_assets import (
+    auxiliary_bundle,
+    cached_bundle_issue,
+    choose_patch_bundle,
+    release_assets,
+)
 from scripts.release_history import save_history
 
 
@@ -15,6 +20,18 @@ def test_compiler_archives_never_replace_the_runtime(suffix, extension):
     assert auxiliary_bundle(auxiliary)
     assert choose_patch_bundle([auxiliary, compiled]) == compiled
     assert choose_patch_bundle([auxiliary]) is None
+
+
+@pytest.mark.parametrize("userinfo", ["demo@", "@"])
+def test_unsupported_download_authorities_do_not_hide_working_assets(userinfo):
+    invalid = f"https://{userinfo}example.test/build.rvp"
+    valid = "https://example.test/other.rvp"
+    release = {"assets": [{"url": invalid}, {"url": valid}]}
+    for strict in (False, True):
+        assets = release_assets(release, strict_urls=strict)
+        assert choose_patch_bundle(assets)["url"] == valid
+    assert cached_bundle_issue({"version": "1", "download_url": invalid}) == "invalid_bundle"
+    assert cached_bundle_issue({"patches": {"version": "1", "url": invalid}}) == "invalid_bundle"
 
 
 def test_asset_name_fallback_and_url_suffix_precedence():

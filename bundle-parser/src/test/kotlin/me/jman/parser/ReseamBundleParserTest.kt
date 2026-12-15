@@ -166,6 +166,33 @@ class ReseamPatchParserTest {
         assertFails { parseReseamInspection(inspection().replace("a".repeat(64), "bad"), "hash", "runtime") }
     }
 
+    @Test fun formatOneJarBundlesPreferTheJvmOnlyForEarlyEngines() {
+        val root = createTempDirectory("reseam-routing-").toFile()
+        try {
+            fun legacy(engine: String?, withJar: Boolean = true): Boolean {
+                val file = File(root, "fixture.reseam")
+                val manifest = "[bundle]\nformat_version = 1\n" +
+                    (engine?.let { "engine = \"$it\"\n" } ?: "") + "[files]\n"
+                java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+                    zip.putNextEntry(java.util.zip.ZipEntry("manifest.toml"))
+                    zip.write(manifest.toByteArray())
+                    zip.closeEntry()
+                    if (withJar) {
+                        zip.putNextEntry(java.util.zip.ZipEntry("patches.jar"))
+                        zip.closeEntry()
+                    }
+                }
+                return isLegacyJvmReseamContainer(file)
+            }
+            assertTrue(legacy(null))
+            assertTrue(legacy("0.7.0"))
+            assertFalse(legacy("0.7.0", withJar = false))
+            assertFalse(legacy("0.8.0"))
+            assertFalse(legacy("0.20.1"))
+            assertFalse(legacy("unknown"))
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun engineRequirementReordersRemainingRuntimesWithoutDroppingFallbacks() {
         val config = Json.decodeFromString<RuntimeConfiguration>(
             java.io.File("../config/patcher-runtimes.json").readText())
@@ -208,6 +235,10 @@ class ReseamPatchParserTest {
         assertEquals("ReVanced:v21", canonicalBundleFamily("ReVanced:V3"))
         assertEquals("ReVanced:v22", canonicalBundleFamily("ReVanced:V4"))
         assertEquals("Morphe:V1", canonicalBundleFamily("Morphe:V1"))
+        assertEquals("Reseam", canonicalBundleFamily("Reseam:v1"))
+        assertEquals("Reseam", canonicalBundleFamily("ReSeam:v0.20.1"))
+        assertEquals("Morphe:V1", canonicalBundleFamily("Morphe:V2"))
+        assertEquals("Reseam:", canonicalBundleFamily("Reseam:"))
         assertEquals("Reseam", canonicalBundleFamily("ReSeam"))
     }
 }

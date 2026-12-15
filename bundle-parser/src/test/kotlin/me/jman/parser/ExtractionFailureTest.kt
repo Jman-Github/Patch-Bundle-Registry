@@ -272,7 +272,8 @@ class ExtractionFailureTest {
             )
             list.writeText("""{"version":"v1","patches":$patches}""")
             val previous = list.readBytes()
-            recordExtraction(recordFile, "v1", uri,
+            // A matching legacy proof would protect the list and skip fallback altogether.
+            recordExtraction(recordFile, "v1", uri.resolve("previous.rvp"),
                 RuntimeResult(patches, "verified", hash, "test:runtime:1"), publishedList = previous)
             processBundle(folder,
                 extract = { _, _ -> extraction },

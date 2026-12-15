@@ -27,6 +27,7 @@ try:
         migrate_bundle_types,
         provider_confirms_hash,
         same_provider_digest,
+        valid_file_hash,
     )
     from scripts.release_history import (
         historical_prerelease,
@@ -57,6 +58,7 @@ except ModuleNotFoundError:
         migrate_bundle_types,
         provider_confirms_hash,
         same_provider_digest,
+        valid_file_hash,
     )
     from release_history import (
         historical_prerelease,
@@ -67,15 +69,19 @@ except ModuleNotFoundError:
     )
 
 
-def normalize_snapshot_bundles(history):
-    """Recover publishable metadata and patch lists from older snapshots."""
-    empty_proof = {
+def empty_extraction_proof():
+    return {
         "extraction_status": "unverified", "extraction_terminal": False, "file_hash": None,
         "patcher_runtime": None, "reseam_bundle": None, "extracted_provider_digest": None,
         "patch_refresh_attempted_at": None, "patcher_failure_fingerprint": None,
         "patcher_failure_config_hash": None, "patcher_parser_revision": None,
         "patch_completeness_version": 0, "runtime_attempts": [],
     }
+
+
+def normalize_snapshot_bundles(history):
+    """Recover publishable metadata and patch lists from older snapshots."""
+    empty_proof = empty_extraction_proof()
     publisher_defaults = {
         "created_at": None, "description": "", "release_url": None,
         "signature_download_url": None, "integrations": None,
@@ -115,6 +121,55 @@ def normalize_snapshot_bundles(history):
 
 def _json_bytes(value):
     return (json.dumps(value, indent=2) + "\n").encode()
+
+
+def _list_document(bundle, patches):
+    return {
+        "version": bundle.get("patch_metadata_version"),
+        "patches": patches,
+        "metadata_schema_version": bundle.get("patch_metadata_schema_version", 0),
+    }
+
+
+def retired_inventories(record):
+    """Read private retirement cutoffs without treating them as active inventory bindings."""
+    stored = record.get("retired_inventories")
+    if not isinstance(stored, dict):
+        return {}
+    bundle = record.get("bundle")
+    current = (bundle if isinstance(bundle, dict) else record).get("file_hash")
+    observed = current.lower() if valid_file_hash(current) else None
+    return {
+        owner.lower(): stamp for owner, stamp in stored.items()
+        if valid_file_hash(owner) and owner.lower() != observed
+        and (stamp is None or isinstance(stamp, str))
+    }
+
+
+def retained_inventory(bundle, patches, owner, count, *, unattributed=False):
+    """Bind the private inventory to its original binary, not to a failed download."""
+    if (
+        not isinstance(owner, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", owner)
+        or bundle.get("metadata_status") != "unverified"
+        or bundle.get("patch_metadata_version") != bundle["version"]
+        or (bundle.get("file_hash") is not None and not _same_file_hash(owner, bundle["file_hash"]))
+    ):
+        return {}
+    data = _json_bytes(_list_document(bundle, patches))
+    binding = {
+        "retained_audit_file_hash": owner,
+        "retained_audit_list_hash": hashlib.sha256(data).hexdigest(),
+    }
+    # An embedded fallback can be refreshed from the same binary, but a runtime list cannot.
+    if (
+        bundle.get("extraction_status") != "verified"
+        and type(count) is int and count == len(patches)
+    ):
+        binding["fallback_patch_count"] = count
+    elif unattributed is True:
+        # A retry can replace this legacy list with fallback metadata, even on a new runner.
+        binding["retained_audit_unattributed"] = True
+    return binding
 
 
 def _parse_patch_list(data):
@@ -588,7 +643,7 @@ def restore_history(root, history, inventory, *, registry=None, observations=Non
         write_index(registry_path, registry)
     for candidates in pending.values():
         for candidate in candidates:
-            if restore_bundle_files(*candidate):
+            if restore_bundle_files(*candidate, historical=True):
                 break
     return channel_selections
 
@@ -647,7 +702,15 @@ def newly_observed_channel(raw, channel, current, previous):
     return version not in previous or (channel != "latest" and previous[version] != flag)
 
 
-def reconcile_channel_artifact(path, bundle):
+def artifact_time(record, attempted_at):
+    """Order downloads without treating a repeated rejection as a new inspection."""
+    stamp = record.get("artifact_observed_at")
+    if isinstance(stamp, str) and timestamp_rank(stamp) > timestamp_rank(attempted_at):
+        return stamp
+    return attempted_at
+
+
+def reconcile_channel_artifact(path, bundle, item=None):
     # Only missing channel inputs need to inspect the selected local artifact.
     if path is None:
         return False
@@ -684,10 +747,11 @@ def reconcile_channel_artifact(path, bundle):
         return True
     # A retained historical observation may predate the published channel binary.
     # Without two ordered observations, preserve the local conflict.
-    cached_at = timestamp_rank(record.get("attempted_at"))
+    cached_at = timestamp_rank(artifact_time(record, record.get("attempted_at")))
+    published = artifact_time(item or {}, bundle.get("patch_refresh_attempted_at"))
     return bool(
         record.get("file_hash") and bundle["file_hash"]
-        and float("-inf") < cached_at < timestamp_rank(bundle.get("patch_refresh_attempted_at"))
+        and float("-inf") < cached_at < timestamp_rank(published)
         and digest_matches(
             bundle.get("provider_digest"),
             bundle["file_hash"],
@@ -698,7 +762,7 @@ def reconcile_channel_artifact(path, bundle):
 
 def restore_bundle_files(
     item, bundle, local, raw_path, patch_path, status_path, repaired_input=None, *,
-    encode=_json_bytes, list_proof=None
+    encode=_json_bytes, list_proof=None, historical=False
 ):
     """Fill missing inputs only when the snapshot agrees with surviving extraction evidence."""
     # A publisher can replace the binary at an unchanged URL.
@@ -764,11 +828,7 @@ def restore_bundle_files(
     list_hash = replacement = None
     remove_placeholder = False
     if patches is not None:
-        expected = {
-            "version": bundle.get("patch_metadata_version"),
-            "patches": patches,
-            "metadata_schema_version": bundle.get("patch_metadata_schema_version", 0),
-        }
+        expected = _list_document(bundle, patches)
         if patch_path.is_file():
             data = patch_path.read_bytes()
             current = _parse_patch_list(data)
@@ -791,7 +851,9 @@ def restore_bundle_files(
             data = None
         if data is None:
             if existing_status is not None:
-                expected_hash = existing_status.get("patch_list_hash")
+                expected_hash = existing_status.get("patch_list_hash") or existing_status.get(
+                    "retained_audit_list_hash"
+                )
                 fallback_count = existing_status.get("fallback_patch_count")
                 if expected_hash:
                     data = _matching_list_bytes(expected, expected_hash)
@@ -850,6 +912,33 @@ def restore_bundle_files(
             "runtime_attempts": bundle.get("runtime_attempts", []),
             "patch_list_hash": list_hash if bundle["metadata_status"] == "verified" else None,
         }
+        observed = artifact_time(item, status["attempted_at"])
+        if status["file_hash"] and observed != status["attempted_at"]:
+            status["artifact_observed_at"] = observed
+        if retired := retired_inventories(item):
+            status["retired_inventories"] = retired
+        owner = item.get("retained_audit_file_hash")
+        if owner and list_hash:
+            binding = retained_inventory(
+                bundle, patches, owner, item.get("fallback_patch_count"),
+                unattributed=item.get("retained_audit_unattributed"),
+            )
+            if binding and binding["retained_audit_list_hash"] == item.get(
+                "retained_audit_list_hash"
+            ):
+                # Surviving local bytes may encode the same list differently.
+                status.update(binding, retained_audit_list_hash=list_hash)
+        deferred_at = item.get("history_deferred_at")
+        if (
+            historical and isinstance(deferred_at, str) and deferred_at.isascii()
+            and timestamp_rank(deferred_at) > float("-inf")
+        ):
+            stem = status_path.name.removesuffix("-extraction.json")
+            marker = status_path.with_name(f"{stem}-history-deferred.json")
+            if not marker.exists():
+                atomic_write(marker, encode(deferred_at))
+        if historical and item.get("force_pending") is True and bundle["file_hash"]:
+            status["force_pending"] = True
         atomic_write(status_path, encode(status))
     # A current-channel bundle file marks the restore complete on the next run.
     if local is None:

@@ -64,16 +64,19 @@
             const response = await fetch("../config.json");
             if (!response.ok) throw new Error("Site configuration is unavailable");
             const config = await response.json();
-            const url = new URL("/v1/graphql", config.explorer_api || config.api);
+            const apiOrigin = config.explorer_api || config.api;
+            const url = new URL("/v1/graphql", apiOrigin);
+            // The local preview proxies HTTP requests, not WebSocket upgrades.
             const subscriptionUrl = new URL("/v1/graphql", config.api);
             subscriptionUrl.protocol = subscriptionUrl.protocol === "https:" ? "wss:" : "ws:";
             const fetcher = GraphiQL.createFetcher({ url: url.href, subscriptionUrl: subscriptionUrl.href });
+            const sharedQuery = new URLSearchParams(location.search).get("query");
             const editorRoot = document.getElementById("graphiql");
             configureEditors(editorRoot);
             ReactDOM.createRoot(editorRoot).render(
                 React.createElement(GraphiQL, {
                     fetcher,
-                    defaultQuery: `{
+                    defaultQuery: sharedQuery || `{
   source(limit: 5) {
     id
     url

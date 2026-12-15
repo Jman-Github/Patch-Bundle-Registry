@@ -62,6 +62,7 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.repository_owner }}
           GITHUB_PACKAGES_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
         run: |
           export ORG_GRADLE_JAVA_HOME="$JAVA_HOME"

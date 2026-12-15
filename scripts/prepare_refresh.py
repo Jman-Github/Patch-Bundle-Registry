@@ -3,9 +3,14 @@
 import json
 import os
 
-from scripts.git_hosts import normalize_source
-from scripts.history_files import atomic_write
-from scripts.source_policy import exclusion_rules, extraction_inputs, source_channels
+if __package__:
+    from .git_hosts import normalize_source
+    from .history_files import atomic_write
+    from .source_policy import exclusion_rules, extraction_inputs, source_channels
+else:
+    from git_hosts import normalize_source
+    from history_files import atomic_write
+    from source_policy import exclusion_rules, extraction_inputs, source_channels
 
 
 def prepare_extraction(root):

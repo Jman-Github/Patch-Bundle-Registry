@@ -3,6 +3,8 @@
 import hashlib
 import json
 
+INVENTORY_RETIREMENT_PENDING = "inventory_retirement_pending"
+
 
 def parser_revision(root):
     directory = root / "bundle-parser/src/main"
@@ -74,14 +76,82 @@ def valid_patch_list(value):
     )
 
 
-def is_internal_patch(patch):
-    """Check if a patch is an internal dependency patch excluded from the public catalog."""
+def is_internal_patch(patch, family=None):
+    """Keep unclassified legacy Morphe exports private until the loader verifies them."""
     if not isinstance(patch, dict):
         return False
+    if family == "Morphe:V1" and not str(patch.get("name") or "").strip():
+        return True
     return patch.get("loader_excluded") is True or patch.get("hidden") is True
 
 
-def patch_completeness_current(family, patch_count, version, patches=()):
+_PRIMITIVE_ARRAY_TYPES = {
+    "kotlin.BooleanArray", "kotlin.ByteArray", "kotlin.CharArray", "kotlin.DoubleArray",
+    "kotlin.FloatArray", "kotlin.IntArray", "kotlin.LongArray", "kotlin.ShortArray",
+}
+
+
+def _shadowed_reseam_default(option):
+    # A null active getter let an inactive getter supply a value of another type.
+    kind = option.get("type")
+    if option.get("default") is None:
+        return False
+    value_type = type(option["default"])
+    if kind in ("string", "path"):
+        return value_type is not str
+    if kind in ("bool", "boolean"):
+        return value_type is not bool
+    if kind in ("int", "integer", "long"):
+        return value_type is not int
+    if kind in ("float", "double", "number"):
+        return value_type is not float
+    return kind == "string_list" and value_type is not list
+
+
+def _legacy_option_metadata(family, patches, runtime):
+    morphe = family == "Morphe:V1"
+    reseam = family == "Reseam" and runtime == "builtin:reseam-jvm-inspector:1"
+    if not morphe and not reseam and family not in ("ReVanced:v21", "ReVanced:v22"):
+        return False
+    # Patcher 21.1 copies key into name. Patcher 22 uses name alone for the same .rvp format.
+    name_aliases_key = (
+        family == "ReVanced:v22" and runtime == "app.revanced:revanced-patcher:21.1.0-dev.5"
+    )
+    for patch in patches:
+        options = patch.get("options")
+        if not isinstance(options, list):
+            continue
+        for option in options:
+            if not isinstance(option, dict):
+                continue
+            if reseam:
+                if _shadowed_reseam_default(option):
+                    return True
+                continue
+            name = option.get("name")
+            if not morphe and isinstance(name, str):
+                if not name.strip():
+                    return True
+                if name_aliases_key and "key" not in option and "title" not in option:
+                    return True
+            kind = str(option.get("type")).removesuffix("?")
+            collection = morphe and kind.startswith(("kotlin.collections.", "kotlin.Array<"))
+            if not collection and kind not in _PRIMITIVE_ARRAY_TYPES:
+                continue
+            if isinstance(option.get("default"), str):
+                return True
+            choices = option.get("values")
+            if isinstance(choices, dict) and any(isinstance(v, str) for v in choices.values()):
+                return True
+    return False
+
+
+def patch_completeness_current(family, patch_count, version, patches=(), runtime=None):
+    # Only the affected legacy options need re-extraction, not every verified artifact.
+    if type(version) is not int or (
+        version < 5 and _legacy_option_metadata(family, patches, runtime)
+    ):
+        return False
     # Re-extract mixed Morphe inventories to establish the public loader's selection.
     unnamed = family == "Morphe:V1" and any(
         not (patch.get("name") or "").strip() for patch in patches
@@ -91,7 +161,7 @@ def patch_completeness_current(family, patch_count, version, patches=()):
         not (patch.get("name") or "").strip() and patch.get("loader_excluded") is not True
         for patch in patches
     )
-    return not public_name_missing and type(version) is int and version >= required
+    return not public_name_missing and version >= required
 
 
 def history_patch_inventory(item):

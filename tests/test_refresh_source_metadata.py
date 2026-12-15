@@ -53,6 +53,28 @@ def test_github_enrichment_etag_and_daily_throttle(tmp_path, monkeypatch):
     assert updated["https://github.com/demo/patches"]["source_metadatum"]["repo_stars"] == 12
 
 
+@pytest.mark.parametrize("avatar", [
+    "https://:443/image", "https://img.test:bad/image", "https://img.test:65536/image",
+    "https://bad host.test/image", "https://@img.test/image", "https://img.test\\other/image",
+])
+def test_invalid_repository_avatar_does_not_replace_other_metadata(avatar):
+    metadata_row = metadata.metadata_for(
+        "https://github.com/demo/patches", {"owner": {"avatar_url": avatar, "login": "owner"}}
+    )
+    assert metadata_row["owner_avatar_url"] is None
+    assert metadata_row["owner_name"] == "owner"
+
+
+@pytest.mark.parametrize("avatar", ["https://[oops", ["not a URL"], 17, "   ", "https://img.\ntest/a"])
+def test_invalid_gitlab_avatar_does_not_discard_repository_metadata(avatar):
+    row = metadata.metadata_for(
+        "https://gitlab.com/group/project",
+        {"namespace": {"avatar_url": avatar, "full_path": "group"}, "star_count": 18},
+    )
+    assert row["owner_avatar_url"] is None
+    assert row["owner_name"] == "group" and row["repo_stars"] == 18
+
+
 def test_gitlab_subgroup_metadata(tmp_path):
     inventory(tmp_path, ["https://gitlab.com/api/v4/projects/group%2Fteam%2Frepo"])
 
@@ -92,6 +114,173 @@ def test_upstream_failure_preserves_cached_metadata_and_other_sources(tmp_path):
         result = metadata.refresh(tmp_path, client)
     assert result["https://github.com/demo/a"]["source_metadatum"]["repo_stars"] == 5
     assert result["https://github.com/demo/b"]["source_metadatum"]["repo_stars"] == 8
+
+
+@pytest.mark.parametrize(
+    ("status", "retry"),
+    [
+        (404, "7200"),
+        (410, "7200"),
+        (451, "7200"),
+        (503, "7200"),
+        (404, "Wed, 07 Oct 2026 02:00:00 GMT"),
+        pytest.param(410, "0" * 5000 + "120", id="padded-delay"),
+    ],
+)
+def test_repository_cooldown_defers_only_that_origin(tmp_path, status, retry):
+    first, queued = "https://github.com/demo/a", "https://github.com/demo/b"
+    other = "https://gitlab.com/demo/c"
+    inventory(tmp_path, [first, queued, other])
+    path = tmp_path / "database/repository-metadata.json"
+    path.parent.mkdir()
+    cached = {url: {"source_metadatum": {"repo_stars": 5}} for url in (first, queued)}
+    path.write_bytes(metadata.encoded(cached))
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.path.endswith("/a"):
+            return httpx.Response(status, headers={"Retry-After": retry})
+        return httpx.Response(200, json={"star_count": 8})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client, now=datetime(2026, 10, 7, tzinfo=UTC))
+    assert metadata.read_json(tmp_path / "database/source-availability.json", {}) == {}
+    assert calls == ["api.github.com", "gitlab.com"]
+    assert result[first]["http_status"] == status
+    assert result[first]["source_metadatum"] == cached[first]["source_metadatum"]
+    assert result[queued] == cached[queued]
+    assert result[other]["source_metadatum"]["repo_stars"] == 8
+
+
+@pytest.mark.parametrize(
+    "retry",
+    ["0", "invalid", "Tue, 06 Oct 2026 23:59:59 GMT", pytest.param("9" * 5000, id="overflow")],
+)
+def test_invalid_or_expired_retry_after_keeps_permanent_status(tmp_path, retry):
+    first, queued = "https://github.com/demo/a", "https://github.com/demo/b"
+    inventory(tmp_path, [first, queued])
+
+    def handler(request):
+        if request.url.path.endswith("/a"):
+            return httpx.Response(404, headers={"Retry-After": retry})
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client, now=datetime(2026, 10, 7, tzinfo=UTC))
+    assert result[queued]["http_status"] == 200
+    availability = metadata.read_json(tmp_path / "database/source-availability.json", {})
+    assert availability == {first: "404: Not Found"}
+
+
+@pytest.mark.parametrize(("status", "headers", "delay"), [
+    (429, {"Retry-After": "7200"}, 7200),
+    (503, {"Retry-After": "Wed, 07 Oct 2026 02:00:00 GMT"}, 7200),
+    (307, {"location": "/renamed", "Retry-After": "120"}, 120),
+    (403, {"X-RateLimit-Remaining": "0", "Retry-After": "10"}, 180),
+    (429, {}, 60),
+    (401, {}, None),
+    (404, {"Retry-After": "invalid"}, None),
+    (410, {"Retry-After": "Tue, 06 Oct 2026 23:59:59 GMT"}, None),
+])
+def test_metadata_hands_provider_deadline_to_extraction(tmp_path, status, headers, delay):
+    inventory(tmp_path, ["https://gitlab.com/demo/a", "http://gitlab.com/demo/b"])
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    timestamp = int(now.timestamp())
+    handoff = tmp_path / "internal/provider-cooldowns.json"
+    handoff.parent.mkdir()
+    expected = {"https://api.github.com:443": timestamp + 240}
+    handoff.write_bytes(metadata.encoded(expected))
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.scheme)
+        if request.url.scheme == "http":
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            status, headers={**headers, "X-RateLimit-Reset": str(timestamp + 180)}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        metadata.refresh(tmp_path, client, now=now)
+    assert sorted(calls) == ["http", "https"]
+    if delay:
+        expected["https://gitlab.com:443"] = timestamp + delay
+    assert metadata.read_json(handoff) == expected
+
+
+def test_concurrent_metadata_deadlines_keep_longest_delay(tmp_path):
+    from threading import Barrier
+
+    inventory(tmp_path, [f"https://gitlab.com/demo/{name}" for name in "abc"])
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    in_flight = Barrier(2, timeout=10)
+
+    def handler(request):
+        if request.url.path.endswith("a"):
+            return httpx.Response(200, json={})
+        in_flight.wait()
+        retry = "7200" if request.url.path.endswith("b") else "300"
+        return httpx.Response(429, headers={"Retry-After": retry})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        metadata.refresh(tmp_path, client, now=now, workers=2)
+    assert metadata.read_json(tmp_path / "internal/provider-cooldowns.json") == {
+        "https://gitlab.com:443": int(now.timestamp()) + 7200,
+    }
+
+
+def test_discovery_cooldown_matches_only_the_active_metadata_origin(tmp_path):
+    mirror = metadata.REVANCED_OFFICIAL_SOURCE.lower()
+    https = "https://gitlab.com/demo/secure"
+    http = "http://gitlab.com/demo/plain"
+    github = "https://github.com/demo/other"
+    inventory(tmp_path, [mirror, https, http, github])
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    timestamp = int(now.timestamp())
+    handoff = tmp_path / "internal/provider-cooldowns.json"
+    handoff.parent.mkdir()
+    handoff.write_bytes(metadata.encoded({
+        "https://gitlab.com:443": timestamp + 60,
+        "https://api.github.com:8443": timestamp + 60,
+        "https://api.github.com:443": timestamp,
+        "http://gitlab.com:80": "invalid",
+    }))
+    path = tmp_path / "database/repository-metadata.json"
+    path.parent.mkdir()
+    cached = {url: {"source_metadatum": {"repo_stars": 5}} for url in (mirror, https)}
+    path.write_bytes(metadata.encoded(cached))
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.scheme, request.url.host))
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client, now=now)
+    assert calls == [("http", "gitlab.com"), ("https", "api.github.com")]
+    assert result[mirror] == cached[mirror]
+    assert result[https] == cached[https]
+
+
+def test_metadata_cooldown_precedes_redirect_and_leaves_https_independent(tmp_path):
+    inventory(tmp_path, [
+        "http://gitlab.com/demo/a", "http://gitlab.com/demo/b", "https://gitlab.com/demo/c"
+    ])
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.scheme)
+        if len(calls) == 1:
+            return httpx.Response(307, headers={"Location": "/renamed", "Retry-After": "120"})
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client)
+    assert calls == ["http", "https"]
+    assert result["http://gitlab.com/demo/a"]["http_status"] == 307
+    assert result["http://gitlab.com/demo/b"] == {}
+    assert result["https://gitlab.com/demo/c"]["http_status"] == 200
 
 
 def test_unauthorized_token_stops_excessive_requests(tmp_path):
@@ -207,6 +396,36 @@ def morphe_catalog(root, url):
     ]))
 
 
+@pytest.mark.parametrize("blocked", [True, False])
+def test_icon_redirect_respects_and_propagates_cdn_deadlines(tmp_path, blocked):
+    url = "https://github.com/demo/patches"
+    inventory(tmp_path, [url])
+    morphe_catalog(tmp_path, url)
+    handoff = tmp_path / "internal/provider-cooldowns.json"
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    deadline = {"https://cdn.example.test:443": int(now.timestamp()) + 600}
+    if blocked:
+        handoff.parent.mkdir(exist_ok=True)
+        handoff.write_bytes(metadata.encoded(deadline))
+    visited = []
+
+    def handler(request):
+        visited.append(request.url.host)
+        if request.method == "GET":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if request.url.host == "raw.githubusercontent.com":
+            return httpx.Response(302, headers={"location": "https://cdn.example.test/icon.png"})
+        return httpx.Response(429, headers={"Retry-After": "600"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client, now=now)
+    assert result[url]["http_status"] == 200
+    assert visited == ["api.github.com", "raw.githubusercontent.com"] + (
+        [] if blocked else ["cdn.example.test"]
+    )
+    assert metadata.read_json(handoff) == deadline
+
+
 def test_morphe_root_icon_is_cached_and_removed_on_404(tmp_path, monkeypatch):
     monkeypatch.setenv("GH_PAT", "private-api-token")
     url = "https://github.com/demo/patches"
@@ -298,6 +517,37 @@ def test_old_etag_cache_backfills_branch_and_ignores_html_icon(tmp_path):
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         result = metadata.refresh(tmp_path, client, now=now)
     assert not result[url]["source_metadatum"].get("bundle_icon_url")
+
+
+@pytest.mark.parametrize("discovered", [True, False])
+@pytest.mark.parametrize("cooldown", [True, False])
+def test_official_discovery_recovers_independently_of_metadata_mirror(
+    tmp_path, discovered, cooldown
+):
+    from scripts.source_policy import write_extraction_policy
+
+    url = metadata.REVANCED_OFFICIAL_SOURCE
+    inventory(tmp_path, [url])
+    checks = tmp_path / "internal/cache/release-checks.json"
+    checks.parent.mkdir(parents=True)
+    checks.write_bytes(metadata.encoded({url.lower(): discovered}))
+    outages = tmp_path / "database/source-availability.json"
+    outages.parent.mkdir()
+    outages.write_bytes(metadata.encoded({url.lower(): "404: Not Found"}))
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    if cooldown:
+        (tmp_path / metadata.PROVIDER_COOLDOWNS_PATH).write_bytes(metadata.encoded({
+            "https://gitlab.com:443": int(now.timestamp()) + 60,
+        }))
+
+    def handler(request):
+        assert not cooldown
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        metadata.refresh(tmp_path, client, now=now)
+    assert (url.lower() not in metadata.read_json(outages, {})) is discovered
+    assert (not write_extraction_policy(tmp_path)) is discovered
 
 
 def test_revanced_official_source_routes_to_gitlab_metadata(tmp_path):

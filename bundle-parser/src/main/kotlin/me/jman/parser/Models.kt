@@ -33,7 +33,7 @@ internal const val PATCH_METADATA_SCHEMA_VERSION = 3
 
 @Serializable
 data class LocalPatchesFile(
-    val version: String,
+    val version: String? = null,
     val patches: JsonArray,
     val metadata_schema_version: Int = 0
 )

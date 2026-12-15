@@ -1,6 +1,6 @@
-import { bundleImportPath, reseamNativeImportPath, bundleTypeLabel } from "./catalog.js";
+import { bundleImportPath, reseamNativeImportPath, bundleTypeLabel, canonicalBundleType } from "./catalog.js";
 import { patchMatchesSearch, repositoryNames, countLabel } from "./site.js";
-import { iconAction, importFormatAction, bindActions } from "./actions.js";
+import { iconAction, importFormatAction, bindActions, safeExternalUrl } from "./actions.js";
 import { groupBundlePatches, filterPatchGroups, formatPatchDescription, renderablePatchOptions } from "./details.js";
 import { createReleaseComparison } from "./release-comparison.js";
 
@@ -83,9 +83,11 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
             });
         }
         if (!dialog.open) previousFocus = document.activeElement;
+        const safeIcon = safeExternalUrl(icon);
+        const safeOwner = safeExternalUrl(ownerAvatar);
         const searchLabel = copyApp ? "Search bundles or patches" : "Search apps or patches";
         dialog.innerHTML = `<div class="details-heading">
-            <span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(icon || "")}" alt=""></span>
+            <span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(safeIcon)}" alt=""></span>
             <div><h2 id="details-title">${escape(title)}${copyApp ? iconAction("copy", "Copy app name", escape, {copy:title}) : ""}</h2>
             <p class="app-package">${escape(subtitle)}${copyApp ? iconAction("copy", "Copy package name", escape, {copy:subtitle}) : ""}</p>
             ${description ? `<p class="details-description">${escape(description)}</p>` : ""}</div>
@@ -105,7 +107,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         dialog.setAttribute("aria-labelledby", "details-title");
         dialog.querySelector(".dialog-close").addEventListener("click", close);
         delete dialog.dataset.ownerAvatar;
-        if (ownerAvatar && ownerAvatar !== icon) dialog.dataset.ownerAvatar = ownerAvatar;
+        if (safeOwner && safeOwner !== safeIcon) dialog.dataset.ownerAvatar = safeOwner;
         installAvatarFallback(dialog, title);
         if (!dialog.open) dialog.showModal();
         dialog.querySelector(".details-search").focus();
@@ -133,7 +135,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         });
     }
     function image(icon) {
-        return `<span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(icon || "")}" alt="" loading="lazy"></span>`;
+        return `<span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(safeExternalUrl(icon))}" alt="" loading="lazy"></span>`;
     }
     function patchesHtml(patches, query) {
         const matching = query ? patches.filter(patch => patchMatchesSearch(patch, query)) : patches;
@@ -270,8 +272,10 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
             view.body.innerHTML = visible.map(group => {
                 const bundle = group.bundle, expanded = opened.has(bundle.id) || Boolean(query);
                 const url = new URL(bundleImportPath(bundle, true), getApi()).href;
+                const safeGroupOwner = safeExternalUrl(bundle.ownerAvatarUrl);
+                const normalizedType = canonicalBundleType(bundle.bundleType);
                 return `<div class="app-detail-group">
-                    <details class="details-group" data-bundle="${escape(bundle.id)}" data-label="${escape(label(group))}" data-owner-avatar="${escape(bundle.ownerAvatarUrl || "")}" ${expanded ? "open" : ""}>
+                    <details class="details-group" data-bundle="${escape(bundle.id)}" data-label="${escape(label(group))}" data-owner-avatar="${escape(safeGroupOwner)}" ${expanded ? "open" : ""}>
                     <summary>${image(bundle.iconUrl)}<span class="details-group-name">
                         <strong>${escape(label(group))}</strong>
                         <span class="app-package">${escape(bundle.version)} · ${escape(bundleTypeLabel(bundle.bundleType))} · ${escape(formatDate(bundle.createdAt))}</span></span>
@@ -283,7 +287,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
                     <div class="details-group-actions" role="group" aria-label="Bundle actions">
                         ${iconAction("repository", "Open repository", escape, {href:bundle.sourceUrl})}
                         ${bundle.downloadUrl ? iconAction("download", "Download bundle", escape, {href:bundle.downloadUrl}) : ""}
-                        ${bundle.bundleType === "Reseam"
+                        ${normalizedType === "Reseam" || normalizedType?.startsWith("Reseam:")
                             ? importFormatAction(escape, url,
                                 new URL(reseamNativeImportPath(bundle, true), getApi()).href,
                                 bundle.metadataStatus !== "verified")

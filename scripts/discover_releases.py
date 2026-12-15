@@ -16,7 +16,9 @@ from httpx import URL, AsyncClient, HTTPError, HTTPStatusError, InvalidURL, Resp
 
 try:
     from scripts.git_hosts import (
+        PROVIDER_COOLDOWNS_PATH,
         auth_headers,
+        cooldown_key,
         endpoint,
         hosts,
         normalize_source,
@@ -51,7 +53,9 @@ try:
     )
 except ModuleNotFoundError:
     from git_hosts import (
+        PROVIDER_COOLDOWNS_PATH,
         auth_headers,
+        cooldown_key,
         endpoint,
         hosts,
         normalize_source,
@@ -158,6 +162,7 @@ if GITLAB_TOKEN:
     GITLAB_HEADERS["PRIVATE-TOKEN"] = GITLAB_TOKEN
 
 MAX_RETRIES = 5
+MAX_RETRY_WAIT_SECONDS = 3600
 RELEASE_PAGE_SIZE = 100
 RELEASE_TOTAL_HEADERS = ("X-Total", "X-Total-Count")
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -169,16 +174,23 @@ HTTP_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENCY)
 
 async def _sleep_with_backoff(attempt: int, reset_at: int | None = None) -> None:
     if reset_at:
-        delay = max(0, reset_at - int(time.time())) + 1
+        delay = min(MAX_RETRY_WAIT_SECONDS, max(0, reset_at - int(time.time())) + 1)
     else:
         delay = min(2**attempt, 30) + secrets.randbelow(1000) / 1000
     await asyncio.sleep(delay)
 
 
+def _retry_integer(value: str) -> int:
+    # Anything larger than a 64-bit timestamp already exceeds our retry window.
+    # Strip padding before bounding the conversion, including on successful responses.
+    digits = value.lstrip("0") or "0"
+    return int(digits) if len(digits) <= 19 else 10**19
+
+
 def _retry_after_at(value: str) -> int | None:
     value = value.strip()
-    if value.isdigit():
-        return int(time.time()) + int(value)
+    if value.isascii() and value.isdecimal():
+        return int(time.time()) + _retry_integer(value)
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
@@ -188,6 +200,10 @@ def _retry_after_at(value: str) -> int | None:
         return None
 
 
+def _is_release_redirect(response: Response) -> bool:
+    return response.is_redirect and "location" in response.headers
+
+
 def _retry_policy(response: Response, attempt: int) -> tuple[bool, int | None]:
     retry_after = _retry_after_at(response.headers.get("Retry-After", ""))
     quota_exhausted = response.headers.get("X-RateLimit-Remaining") == "0"
@@ -195,21 +211,57 @@ def _retry_policy(response: Response, attempt: int) -> tuple[bool, int | None]:
         quota_exhausted
         or retry_after is not None
         or response.status_code == 429
-        or "secondary rate limit" in response.text.lower()
+        # Attachment errors are streamed. Never buffer an error body to classify it.
+        or (response.is_stream_consumed and "secondary rate limit" in response.text.lower())
     )
     retryable = response.status_code in RETRYABLE_STATUS_CODES or rate_limited
     if not retryable:
+        # A redirect or permanent error can defer the next request without retrying this URL.
+        if (
+            (response.is_error or _is_release_redirect(response))
+            and retry_after is not None
+            and time.time() < retry_after < 2**63
+        ):
+            return False, retry_after
         return False, None
     # Reset describes the primary quota, even during a secondary limit.
     reset_header = (
         response.headers.get("X-RateLimit-Reset") if rate_limited and quota_exhausted else None
     )
-    reset_at = int(reset_header) if reset_header and reset_header.isdigit() else None
-    if retry_after is not None:
-        reset_at = max(reset_at or 0, retry_after)
-    elif rate_limited and reset_at is None:
+    reset_at = (
+        _retry_integer(reset_header)
+        if reset_header and reset_header.isascii() and reset_header.isdecimal()
+        else None
+    )
+    # An unrepresentable deadline must not mask a valid delay in the other header.
+    deadlines = [value for value in (reset_at, retry_after) if value is not None]
+    if deadlines:
+        reset_at = max((value for value in deadlines if value < 2**63), default=None)
+        if reset_at is None:
+            return False, None
+    elif rate_limited:
         reset_at = int(time.time()) + 60 * (2**attempt)
+    if reset_at is not None and reset_at - int(time.time()) > MAX_RETRY_WAIT_SECONDS:
+        # A valid cooldown can outlast our retry budget. Keep other repositories
+        # on this origin from sending requests while it is still in effect.
+        return False, reset_at
     return True, reset_at
+
+
+def _record_retry_policy(
+    origin: tuple[str, str, int], response: Response, attempt: int,
+) -> tuple[bool, int | None]:
+    retryable, reset_at = _retry_policy(response, attempt)
+    if reset_at is not None:
+        RELEASE_COOLDOWNS[origin] = max(RELEASE_COOLDOWNS.get(origin, 0), reset_at)
+    return retryable, reset_at
+
+
+def _defer_attachment(origin: tuple[str, str, int], response: Response | None = None) -> bool:
+    """Optional downloads can extend a provider cooldown but never wait for it."""
+    if response is not None and (response.is_error or _is_release_redirect(response)):
+        _record_retry_policy(origin, response, 0)
+    return RELEASE_COOLDOWNS.get(origin, 0) > time.time()
 
 
 async def _get_with_retries(
@@ -219,40 +271,43 @@ async def _get_with_retries(
     authority = release_origin(url)
     for attempt in range(MAX_RETRIES):
         try:
+            request_url = url
+            redirects = 0
             while True:
                 resume_at = RELEASE_COOLDOWNS.get(authority, 0)
+                if resume_at - time.time() > MAX_RETRY_WAIT_SECONDS:
+                    raise ValueError("Release provider cooldown exceeds the retry budget")
                 if resume_at > time.time():
-                    await asyncio.sleep(resume_at - time.time() + 1)
+                    wait_seconds = min(MAX_RETRY_WAIT_SECONDS, resume_at - time.time() + 1)
+                    await asyncio.sleep(wait_seconds)
                 async with HTTP_SEMAPHORE:
                     # Recheck after queueing, but never hold a slot while cooling down.
                     if RELEASE_COOLDOWNS.get(authority, 0) > time.time():
                         continue
-                    request_url = url
-                    for redirects in range(11):
-                        hop_headers = headers
-                        if "If-None-Match" in headers and (
-                            str(URL(request_url).copy_with(fragment=None)) != (validator_url or url)
-                        ):
-                            hop_headers = {k: v for k, v in headers.items() if k != "If-None-Match"}
-                        response = await client.get(
-                            request_url, headers=hop_headers, follow_redirects=False
-                        )
-                        if not response.is_redirect or "location" not in response.headers:
-                            break
+                    hop_headers = headers
+                    if "If-None-Match" in headers and (
+                        str(URL(request_url).copy_with(fragment=None)) != (validator_url or url)
+                    ):
+                        hop_headers = {k: v for k, v in headers.items() if k != "If-None-Match"}
+                    response = await client.get(
+                        request_url, headers=hop_headers, follow_redirects=False
+                    )
+                    following = None
+                    if _is_release_redirect(response):
                         following = urljoin(request_url, response.headers["location"])
                         # PRIVATE-TOKEN is not stripped by clients on cross-host redirects.
                         if release_origin(following) != authority:
                             raise ValueError("Release redirect changed authority")
                         if redirects == 10:
                             raise ValueError("Too many release redirects")
-                        request_url = following
-                    retryable, reset_at = _retry_policy(response, attempt)
                     # Publish before releasing the slot so queued repositories also pause.
-                    if retryable and reset_at is not None:
-                        RELEASE_COOLDOWNS[authority] = max(
-                            RELEASE_COOLDOWNS.get(authority, 0), reset_at
-                        )
-                    break
+                    retryable, reset_at = _record_retry_policy(authority, response, attempt)
+                    if following is None:
+                        break
+                    request_url = following
+                    redirects += 1
+        except InvalidURL as exc:
+            raise ValueError(f"Invalid release URL: {exc}") from exc
         except HTTPError as exc:
             last_error = exc
             if attempt + 1 < MAX_RETRIES:
@@ -561,7 +616,10 @@ async def _fetch_releases(client: AsyncClient, api_url: str) -> list[dict[str, A
         try:
             return await _get_with_retries(client, url, headers, validator_url=validator_url)
         except HTTPStatusError as exc:
-            if len(visited) == 1 and exc.response.status_code in SKIPPABLE_SOURCE_STATUS_CODES:
+            if (
+                len(visited) == 1 and exc.response.status_code in SKIPPABLE_SOURCE_STATUS_CODES
+                and RELEASE_COOLDOWNS.get(origin, 0) <= time.time()
+            ):
                 raise UnavailableReleaseEndpoint(
                     str(exc), request=exc.request, response=exc.response
                 ) from exc
@@ -876,7 +934,7 @@ async def fetch_release_data(
                 "description": patches_description or "",
                 "download_url": patches_download_urls[".reseam"],
                 "bundle_type": "Reseam",
-                "signature_download_url": patches_signature_url or "N/A",
+                "signature_download_url": patches_signature_url,
                 "version": patches_version,
             }
             metadata_entry["type"] = "reseam"
@@ -887,7 +945,7 @@ async def fetch_release_data(
                 "description": patches_description or "",
                 "download_url": patches_download_urls[".mpp"],
                 "bundle_type": "Morphe:V1",
-                "signature_download_url": patches_signature_url if patches_signature_url else "N/A",
+                "signature_download_url": patches_signature_url,
                 "version": patches_version,
             }
             metadata_entry["type"] = "mpp"
@@ -898,7 +956,7 @@ async def fetch_release_data(
                 "description": patches_description or "",
                 "download_url": patches_download_urls[".rvp"],
                 "bundle_type": "ReVanced:v22",
-                "signature_download_url": patches_signature_url if patches_signature_url else "N/A",
+                "signature_download_url": patches_signature_url,
                 "version": patches_version,
             }
             metadata_entry["type"] = "rvp"
@@ -982,7 +1040,7 @@ async def fetch_release_data(
             return None
         print(f"Error in fetch_release_data for {source}: {exc}")
         return False
-    except (HTTPError, ValueError) as exc:
+    except (HTTPError, InvalidURL, ValueError) as exc:
         issue(repo.get("patches", source), "Release check", exc)
         DISCOVERY_STATUS[source] = "upstream_unavailable"
         print(f"Error in fetch_release_data for {source}: {exc}")
@@ -997,16 +1055,33 @@ def _load_sources_sync() -> dict[str, Any]:
     return data
 
 
+async def _save_provider_cooldowns(
+    path: Path, previous: dict[str, int] | None = None,
+) -> dict[str, int]:
+    now = time.time()
+    pending = {
+        cooldown_key(origin): deadline
+        for origin, deadline in RELEASE_COOLDOWNS.items()
+        if now < deadline < 2**63
+    }
+    if pending and pending != previous:
+        await asyncio.to_thread(_dump_json_sync, path, pending)
+    return pending
+
+
 DISABLED_ALIASES = set()
 
 
 async def main() -> int:
     started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
     RELEASE_REQUESTS.clear()
+    RELEASE_COOLDOWNS.clear()
     BUNDLE_METADATA.clear()
     DISCOVERY_STATUS.clear()
     DISCOVERY_ISSUES.clear()
     try:
+        cooldowns_path = PROJECT_ROOT / PROVIDER_COOLDOWNS_PATH
+        await asyncio.to_thread(cooldowns_path.unlink, missing_ok=True)
         # Recovery must use a completed check from this discovery run, never
         # restored channel statuses after a discovery process crashes.
         checks_path = PROJECT_ROOT / "internal/cache/release-checks.json"
@@ -1032,6 +1107,7 @@ async def main() -> int:
         async with AsyncClient(timeout=HTTP_TIMEOUT) as client:
             tasks = [fetch_release_data(client, source, repo) for source, repo in sources.items()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
+        pending = await _save_provider_cooldowns(cooldowns_path)
         try:
             from scripts.release_history import save_history
         except ModuleNotFoundError:
@@ -1084,8 +1160,10 @@ async def main() -> int:
         }
         async with AsyncClient(timeout=HTTP_TIMEOUT) as client:
             await enrich_reseam_releases(
-                client, PROJECT_ROOT, release_sets, prioritized=prioritized_reseam
+                client, PROJECT_ROOT, release_sets, prioritized=prioritized_reseam,
+                defer_attachment=_defer_attachment,
             )
+        await _save_provider_cooldowns(cooldowns_path, pending)
         for alias, metadata in BUNDLE_METADATA.items():
             if metadata.get("type") != "reseam":
                 continue

@@ -41,23 +41,25 @@ fun parseLegacyPatchBundle(file: File, patchClassNames: Set<String>? = null): Js
     requireJvmPatchClasses(file)
     val classes = linkedMapOf<String, AnnotatedClass>()
     JarFile(file).use { jar ->
+        var totalBytes = 0L
         for (entry in jar.entries().asSequence()) {
-            if (!entry.name.endsWith(".class") || entry.name.startsWith("META-INF/")) continue
-            jar.getInputStream(entry).use { input ->
-                ClassReader(input).accept(object : ClassVisitor(Opcodes.ASM9) {
-                    private lateinit var data: AnnotatedClass
-                    override fun visit(version: Int, access: Int, name: String, signature: String?,
-                                       superName: String?, interfaces: Array<out String>?) {
-                        data = AnnotatedClass(name.replace('/', '.'), access and Opcodes.ACC_ANNOTATION != 0)
-                        classes["L$name;"] = data
-                    }
-                    override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor {
-                        val annotation = BinaryAnnotation(descriptor)
-                        data.annotations += annotation
-                        return annotationReader(annotation)
-                    }
-                }, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
-            }
+            if (entry.isDirectory || !entry.name.endsWith(".class") || entry.name.startsWith("META-INF/")) continue
+            val bytes = readPatchClass(jar, entry)
+            totalBytes += bytes.size
+            require(totalBytes <= 256L * 1024 * 1024) { "Patch classes exceed inspection budget" }
+            ClassReader(bytes).accept(object : ClassVisitor(Opcodes.ASM9) {
+                private lateinit var data: AnnotatedClass
+                override fun visit(version: Int, access: Int, name: String, signature: String?,
+                                   superName: String?, interfaces: Array<out String>?) {
+                    data = AnnotatedClass(name.replace('/', '.'), access and Opcodes.ACC_ANNOTATION != 0)
+                    classes["L$name;"] = data
+                }
+                override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor {
+                    val annotation = BinaryAnnotation(descriptor)
+                    data.annotations += annotation
+                    return annotationReader(annotation)
+                }
+            }, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
         }
     }
     fun flattened(data: AnnotatedClass): List<BinaryAnnotation> {

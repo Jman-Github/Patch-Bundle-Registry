@@ -14,6 +14,21 @@ from scripts.source_cleanup import clean_inputs
 KEPT = "https://github.com/owner/kept"
 
 
+def test_retained_morphe_export_cannot_restore_private_compatibility(tmp_path):
+    from scripts.source_cleanup import filter_records
+
+    fixture(tmp_path)
+    records = {
+        ("source", "demo"): {"url": "https://github.com/owner/demo", "enabled": True},
+        ("bundle", "b"): {"source_id": "demo", "bundle_type": "Morphe:V1"},
+        ("patch", "b:0"): {"name": None, "bundle_id": "b", "packages": []},
+        ("patch_package", "1:1"): {"patch_id": "b:0", "package_fk": 1},
+        ("package", "1"): {"name": "com.helper.only", "id": 1},
+    }
+    result = filter_records(tmp_path, records)
+    assert set(result) == {("source", "demo"), ("bundle", "b")}
+
+
 def paired_catalog(root):
     original = fixture(root)
     inventory = db.read_json(root / "config/sources.json")
@@ -743,6 +758,133 @@ def test_disabling_source_preserves_cached_exclusive_app_metadata(tmp_path):
         db.read_json(tmp_path / "database/app-metadata.json")["apps"]["com.only"]["app_name"]
         == "Exclusive"
     )
+
+
+def test_refresh_keeps_disabled_packages_private_until_reenabled_or_removed(tmp_path):
+    from scripts.refresh_app_metadata import refresh
+
+    paired_catalog(tmp_path)
+    path = tmp_path / "config/sources.json"
+    inventory = db.read_json(path)
+    for key, row in inventory.items():
+        if key.startswith("demo-"):
+            row["disabled"] = True
+    write(path, inventory)
+    snapshot = tmp_path / "database" / db.build_database(tmp_path)["snapshot"]
+    assert "com.only" not in {r["name"] for r in db.read_json(snapshot / "packages.json")}
+    assert "com.only" not in {r["package_name"] for r in db.read_json(snapshot / "apps.json")}
+    # Compact restores include the bundle summaries, not the full package index.
+    (snapshot / "package-records.json").unlink()
+    cached = refresh(tmp_path, None, budget=0)
+    assert cached["apps"]["com.only"]["app_name"] == "Exclusive"
+    for row in inventory.values():
+        row.pop("disabled", None)
+    write(path, inventory)
+    snapshot = tmp_path / "database" / db.build_database(tmp_path)["snapshot"]
+    apps = {app["package_name"]: app for app in db.read_json(snapshot / "apps.json")}
+    assert apps["com.only"]["app_name"] == "Exclusive"
+    remove_demo(tmp_path)
+    assert "com.only" not in db.read_json(tmp_path / "database/app-metadata.json")["apps"]
+
+
+def test_replaced_inventory_does_not_retain_exclusive_provider_labels(tmp_path):
+    paired_catalog(tmp_path)
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    for patches in folder.glob("*-patches-list.json"):
+        proof = folder / patches.name.replace("-patches-list", "-extraction")
+        write(proof, {
+            **db.read_json(proof), "status": "runtime_timeout", "file_hash": "b" * 64,
+            "patch_list_hash": None,
+        })
+        patches.unlink()
+    db.build_database(tmp_path, restore=False)
+    assert set(db.read_json(tmp_path / "database/app-metadata.json")["apps"]) == {"com.video"}
+
+
+@pytest.mark.parametrize("mode", ["updated", "removed", "provider", "partial", "purge"])
+def test_recovered_inventory_uses_current_app_labels_in_d1_and_snapshot(
+    tmp_path, monkeypatch, mode
+):
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    memory = MemoryCloud(tmp_path)
+    apps_path = tmp_path / "config/apps.json"
+    write(apps_path, {"com.only": {
+        "app_name": "Old manual name", "icon_url": "https://cdn.example.test/old.png",
+    }})
+    paired_catalog(tmp_path)
+    memory.publish()
+    folder = tmp_path / "internal/cache/bundles/demo-patch-bundles"
+    for patches in folder.glob("*-patches-list.json"):
+        proof = folder / patches.name.replace("-patches-list", "-extraction")
+        write(proof, {**db.read_json(proof), "status": "runtime_timeout", "patch_list_hash": None})
+        patches.unlink()
+    # One app is still indexed by the second source. The other exists only in recovery.
+    overrides = {
+        name: {"app_name": "Updated " + name, "icon_url": f"https://cdn.example.test/{name}.png"}
+        for name in ("com.video", "com.only")
+    }
+    expected = dict(overrides)
+    source = "manual"
+    if mode != "updated":
+        del overrides["com.only"]
+        expected["com.only"] = {"app_name": "com.only", "icon_url": None}
+        source = None
+    provider = {"app_name": "From provider", "icon_url": "https://cdn.example.test/new.png"}
+    if mode == "purge":
+        inventory = tmp_path / "config/sources.json"
+        sources = db.read_json(inventory)
+        del sources["empty-dev"]
+        write(inventory, sources)
+    if mode in {"provider", "partial", "purge"}:
+        expected["com.only"] = dict(provider)
+        source = "fdroid"
+    if mode == "partial":
+        overrides["com.only"] = {"app_name": "Current name"}
+        expected["com.only"].update(overrides["com.only"])
+        source = "manual"
+    write(apps_path, overrides)
+    metadata = tmp_path / "database/app-metadata.json"
+    if mode == "removed":
+        metadata.unlink(missing_ok=True)
+    elif mode in {"provider", "partial", "purge"}:
+        write(metadata, {"apps": {"com.only": {**provider, "metadata_source": "fdroid"}}})
+    # The refresh job updates the provider cache before building the local snapshot.
+    db.build_database(tmp_path, restore=False)
+    memory.publish()
+    active = memory.active()
+    document = memory.document(active)
+    memory.verify_database(active["seq"], document)
+    records = {(r["kind"], r["key"]): r["data"] for r in memory.read_records(document)}
+    files = cloud.document_files(document)
+
+    def read(name):
+        return json.loads(memory.verified_blob(files[name]))
+
+    def check(row):
+        values = expected[row.get("package_name") or row["name"]]
+        assert {key: row[key] for key in values} == values
+        if row.get("package_name") == "com.only":
+            assert row["metadata_source"] == source
+
+    for (kind, _), row in records.items():
+        if kind in ("app", "package"):
+            check(row)
+    for name in ("apps.json", "package-records.json"):
+        for row in read(name):
+            check(row)
+    patches = [p for name in files if name.startswith("patches/") for p in read(name)]
+    assert len(patches) == 2
+    for patch in patches:
+        stored = records["patch", patch["id"]]
+        assert stored["compatiblePackages"] == stored["packages"] == patch["packages"]
+        for row in patch["packages"]:
+            check(row)
+    if mode == "purge":
+        assert db.read_json(metadata)["apps"]["com.only"]["app_name"] == provider["app_name"]
+    if mode == "provider":
+        memory.download_catalog(document, refresh_inputs=True)
+        db.build_database(tmp_path, restore=False)
+        assert db.read_json(metadata)["apps"]["com.only"]["app_name"] == provider["app_name"]
 
 
 def test_failed_parser_still_collects_bundle_issues(tmp_path, monkeypatch):

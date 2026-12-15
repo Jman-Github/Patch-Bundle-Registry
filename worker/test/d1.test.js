@@ -4,6 +4,17 @@ import worker from "../src/index.js";
 import {d1Fixture} from "./d1-fixture.js";
 import {ApiCatalog} from "../../shared/api-catalog.js";
 
+test("The browser normalizes versioned API summaries, history, and details", async () => {
+  const catalog = new ApiCatalog("https://api.test");
+  catalog.manifest = {generation:"a".repeat(24)};
+  const item = {id:"b".repeat(24),bundle_type:"Morphe:v2"};
+  catalog.fetcher = async url => Response.json(url.includes("/catalog/") ? {data:[item]} : item,
+    {headers:{"X-Catalog-Generation":catalog.manifest.generation}});
+  assert.equal((await catalog.bundles())[0].bundle_type,"Morphe:V1");
+  assert.equal((await catalog.historyBundles("https://github.com/team/patches"))[0].bundle_type,"Morphe:V1");
+  assert.equal((await catalog.file("bundles/"+item.id+".json")).bundle_type,"Morphe:V1");
+});
+
 test("The changelog index reads historical releases without loading full notes", async () => {
   const catalog = new ApiCatalog("https://api.test");
   catalog.manifest = {files: {"changelogs.json": {}}};

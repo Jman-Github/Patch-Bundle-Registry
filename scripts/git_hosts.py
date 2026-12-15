@@ -8,6 +8,8 @@ Independently implemented for the JSON catalog.
 import json
 import os
 import re
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
@@ -26,6 +28,8 @@ _NAMED_RELEASES = re.compile(r"/(?:api/v[13]/)?repos/([^/]+/[^/]+)/releases(?:/.
 _NUMERIC_RELEASES = re.compile(r"/(?:api/v3/)?repositories/([0-9]+)/releases(?:/.*)?")
 
 ROOT = Path(__file__).resolve().parents[1]
+# Cloudflare checkpoints JSON under internal/cache. Cooldowns apply only to this run.
+PROVIDER_COOLDOWNS_PATH = "internal/provider-cooldowns.json"
 DEFAULT_HOSTS = {
     "github.com": "github",
     "gitlab.com": "gitlab",
@@ -132,6 +136,35 @@ def release_origin(url):
     return parsed.scheme, host, port
 
 
+def cooldown_key(origin):
+    scheme, host, port = origin
+    return f"{scheme}://{host}:{port}"
+
+
+def retry_pending(value, now=None):
+    return retry_deadline(value, now) is not None
+
+
+def retry_deadline(value, now=None):
+    value = value.strip()
+    if not value:
+        return None
+    now = now or datetime.now(UTC)
+    if value.isascii() and value.isdecimal():
+        # Match release discovery's signed 64-bit deadline without parsing unbounded integers.
+        digits = value.lstrip("0") or "0"
+        if len(digits) <= 19 and 0 < int(digits) < 2**63 - int(now.timestamp()):
+            return int(now.timestamp()) + int(digits)
+        return None
+    try:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        return int(deadline.timestamp()) if deadline > now else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def track_release_repository(repositories, api_url, *, canonical=False):
     """Track the provider's named and numeric release routes for one inventory."""
     path = urlparse(api_url).path.rstrip("/")
@@ -166,6 +199,10 @@ def release_inventory_url(api_url):
 
 def auth_headers(value, root=ROOT):
     parsed = urlparse(normalize_source(value, root))
+    headers = {"Accept": "application/json", "User-Agent": "Patch-Bundle-Registry"}
+    # Normalization upgrades GitHub aliases. Check the original scheme as well.
+    if parsed.scheme != "https" or ("://" in value and urlparse(value).scheme != "https"):
+        return headers
     kind = hosts(root)[parsed.netloc.lower()]
     tokens = json.loads(os.environ.get("GIT_HOST_TOKENS") or "{}")
     token = tokens.get(parsed.netloc.lower()) or (
@@ -175,7 +212,6 @@ def auth_headers(value, root=ROOT):
         if parsed.netloc == "gitlab.com"
         else None
     )
-    headers = {"Accept": "application/json", "User-Agent": "Patch-Bundle-Registry"}
     if token:
         if kind == "gitlab":
             headers["PRIVATE-TOKEN"] = token

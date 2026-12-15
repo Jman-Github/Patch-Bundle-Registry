@@ -39,6 +39,28 @@ class NonJvmBundleTest {
         assertTrue(hasCurrentPatchCompleteness("Reseam", empty, 1))
     }
 
+    @Test fun staleCollectionOptionsNeedRepairButStructuredChoicesRemainUsable() {
+        fun inventory(option: String) = Json.parseToJsonElement(
+            """[{"name":"Example","options":[$option]}]"""
+        ).jsonArray
+        val choices = inventory("""{"type":"kotlin.collections.List<kotlin.String>",
+            "default":null,"values":{"Pair":"[red, blue]"}}""")
+        val arrays = inventory("""{"name":"sizes","type":"kotlin.IntArray?","default":"[I@77de23e"}""")
+        val flags = inventory("""{"name":"flags","type":"kotlin.BooleanArray","values":{"Both":"[Z@1"}}""")
+        val fixed = inventory("""{"type":"kotlin.IntArray","default":[1],"values":{"Pair":[1,2]}}""")
+        val text = inventory("""{"type":"kotlin.String","default":"[red, blue]","values":{"One":"1"}}""")
+        assertFalse(hasCurrentPatchCompleteness("Morphe:V1", choices, 4))
+        assertTrue(hasCurrentPatchCompleteness("Morphe:V1", choices, 5))
+        for (family in listOf("Morphe:V1", "ReVanced:v21", "ReVanced:v22")) {
+            for (old in listOf(arrays, flags)) {
+                assertFalse(hasCurrentPatchCompleteness(family, old, 4))
+                assertTrue(hasCurrentPatchCompleteness(family, old, 5))
+            }
+            assertTrue(hasCurrentPatchCompleteness(family, fixed, 4))
+            assertTrue(hasCurrentPatchCompleteness(family, text, 4))
+        }
+    }
+
     @Test fun releaseFallbackPrefersPatchListOverBundleDescription() {
         val release = Json.parseToJsonElement("""
             {"assets":[

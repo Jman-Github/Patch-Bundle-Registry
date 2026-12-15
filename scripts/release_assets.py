@@ -10,9 +10,9 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 if __package__:
-    from .extraction_policy import publishable_json
+    from .extraction_policy import INVENTORY_RETIREMENT_PENDING, publishable_json
 else:
-    from extraction_policy import publishable_json
+    from extraction_policy import INVENTORY_RETIREMENT_PENDING, publishable_json
 
 BUNDLE_TYPES = {
     ".rvp": "ReVanced:v22",
@@ -26,6 +26,9 @@ def canonical_bundle_type(value):
     # Read old snapshots/caches without rewriting their immutable bytes.
     if not isinstance(value, str):
         return None
+    # Version suffixes describe the publisher format, not a separate parser family.
+    if re.fullmatch(r"(?:Reseam|ReSeam|Morphe):[A-Za-z0-9._-]+", value):
+        return "Morphe:V1" if value.startswith("Morphe:") else "Reseam"
     return {
         "ReVanced:V3": "ReVanced:v21",
         "ReVanced:V4": "ReVanced:v22",
@@ -101,7 +104,7 @@ def release_assets(release, *, strict_urls=False):
             continue
         if strict_urls and (not parsed.scheme or (web_url and not parsed.hostname)):
             raise ValueError("Release asset URL must be absolute")
-        if web_url and parsed.hostname:
+        if web_url and parsed.hostname and parsed.username is None:
             checksum = asset.get("digest")
             if strict_urls and checksum is not None and not isinstance(checksum, str):
                 raise ValueError("Release asset digest must be a string")
@@ -166,7 +169,8 @@ def cached_bundle_issue(raw):
             return "no_release"
     try:
         parsed = urlsplit(download)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None):
             return "invalid_bundle"
         _ = parsed.port  # Access validates the port, just as in release discovery.
         return "non_runtime_asset" if auxiliary_bundle({"url": download}) else None
@@ -319,8 +323,10 @@ def valid_file_hash(value):
 
 
 def observed_file_hash(file_hash, provider_digest, extraction_status, recorded_digest):
-    """A rejected download can diagnose a failure but cannot identify the release artifact."""
-    if extraction_status == "artifact_digest_mismatch" or not valid_file_hash(file_hash):
+    """Neither rejected bytes nor the owner of a retiring list identify the new artifact."""
+    if extraction_status in ("artifact_digest_mismatch", INVENTORY_RETIREMENT_PENDING):
+        return None
+    if not valid_file_hash(file_hash):
         return None
     return file_hash if digest_matches(provider_digest, file_hash, recorded_digest) else None
 
@@ -366,3 +372,63 @@ def digest_matches(expected, actual, recorded=None):
     if value is None:
         return expected == recorded
     return isinstance(actual, str) and value == actual.lower()
+
+
+def bundle_artifact_changed(previous, current):
+    """Decide whether retained patches belong to the artifact now using this bundle ID."""
+    family = canonical_bundle_type(previous.get("bundle_type"))
+    if family and family != canonical_bundle_type(current.get("bundle_type")):
+        return True
+
+    old_digest = provider_digest_key(previous.get("provider_digest"))
+    new_digest = provider_digest_key(current.get("provider_digest"))
+    old_observation = catalog_file_hash(previous)
+    new_observation = catalog_file_hash(current)
+    old_hash = old_digest if valid_file_hash(old_digest) else old_observation
+    new_hash = new_digest if valid_file_hash(new_digest) else new_observation
+    if old_digest and new_digest and old_digest != new_digest:
+        # An opaque provider revision can change even when a fresh download is identical.
+        observed_revision = provider_digest_key(current.get("extracted_provider_digest"))
+        same_bytes = (
+            observed_revision == new_digest and provider_confirms_hash(old_hash, new_observation)
+        )
+        if not same_bytes and not provider_confirms_hash(new_digest, old_hash):
+            return True
+    if old_hash is not None and new_hash is not None:
+        return old_hash.lower() != new_hash.lower()
+    # An interrupted retirement has no replacement hash yet. Reusing the prior
+    # D1 rows here would put the superseded inventory back in the catalog.
+    if (
+        current.get("extraction_status") == INVENTORY_RETIREMENT_PENDING
+        or current.get("inventory_retirement_pending") is True
+    ):
+        return True
+    old_url = previous.get("download_url")
+    new_url = current.get("download_url")
+    return bool(old_url and new_url and old_url != new_url)
+
+
+def matches_verified_artifact(verified, observed):
+    # A failed download may leave no new hash. In that case only a publisher
+    # SHA-256 matching a previously verified download can establish identity.
+    checksum = catalog_file_hash(verified)
+    current = catalog_file_hash(observed)
+    if (
+        observed.get("metadata_status") == "missing" and observed.get("file_hash") is None
+        and observed.get("extraction_status") != "artifact_digest_mismatch"
+    ):
+        current = observed.get("provider_digest")
+    return (
+        verified.get("metadata_status") == "verified"
+        and verified.get("patch_list_available") is not False
+        and provider_confirms_hash(current, checksum)
+        and not bundle_artifact_changed(verified, observed)
+    )
+
+
+def can_recover_inventory(verified, observed):
+    return (
+        observed.get("metadata_status") == "missing"
+        and not observed.get("patch_list_available")
+        and matches_verified_artifact(verified, observed)
+    )

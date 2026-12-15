@@ -14,16 +14,32 @@ from urllib.parse import quote
 import httpx
 
 try:
-    from scripts.apkmirror_metadata import ChallengePage, UnrecognizedSearchPage
+    from scripts.apkmirror_metadata import ChallengePage, UnrecognizedSearchPage, app_path
     from scripts.apkmirror_metadata import lookup as lookup_apkmirror
-    from scripts.app_catalog import safe_icon
+    from scripts.app_catalog import bundle_packages, safe_icon
     from scripts.extraction_policy import is_internal_patch, valid_patch_list
-    from scripts.generate_database import ROOT, encoded, packages_for, read_json
+    from scripts.generate_database import (
+        ROOT,
+        artifact_time,
+        digest,
+        encoded,
+        inventory_owner,
+        packages_for,
+        read_json,
+        read_patch_input,
+        reconcile_retirements,
+        remember_retirements,
+        retired_inventory,
+        snapshot_history,
+        snapshot_inventory_evidence,
+    )
     from scripts.release_assets import (
         BUNDLE_TYPES,
         artifact_identity,
         cached_bundle_family,
         cached_bundle_issue,
+        observed_file_hash,
+        provider_digest_key,
     )
     from scripts.source_policy import (
         channel_input_path,
@@ -32,16 +48,32 @@ try:
         source_channels,
     )
 except ModuleNotFoundError:
-    from apkmirror_metadata import ChallengePage, UnrecognizedSearchPage
+    from apkmirror_metadata import ChallengePage, UnrecognizedSearchPage, app_path
     from apkmirror_metadata import lookup as lookup_apkmirror
-    from app_catalog import safe_icon
+    from app_catalog import bundle_packages, safe_icon
     from extraction_policy import is_internal_patch, valid_patch_list
-    from generate_database import ROOT, encoded, packages_for, read_json
+    from generate_database import (
+        ROOT,
+        artifact_time,
+        digest,
+        encoded,
+        inventory_owner,
+        packages_for,
+        read_json,
+        read_patch_input,
+        reconcile_retirements,
+        remember_retirements,
+        retired_inventory,
+        snapshot_history,
+        snapshot_inventory_evidence,
+    )
     from release_assets import (
         BUNDLE_TYPES,
         artifact_identity,
         cached_bundle_family,
         cached_bundle_issue,
+        observed_file_hash,
+        provider_digest_key,
     )
     from source_policy import (
         channel_input_path,
@@ -234,7 +266,7 @@ def fresh_packages(root):
         folder = path.parent.relative_to(cache_dir).as_posix()
         by_name.setdefault(path.parent.name, set()).add(folder)
         if url is not None and url not in disabled:
-            inputs.setdefault(folder, []).append((alias, path))
+            inputs.setdefault(folder, []).append((alias, path, url))
         else:
             excluded.add(folder)
 
@@ -259,29 +291,70 @@ def fresh_packages(root):
                 if PACKAGE.fullmatch(name) and type(count) is int and count > 0:
                     counts[name] = counts.get(name, 0) + count
 
+    previous_retirements, prior_observations = {}, {}
+    retirements, downloads, retained, inventories = {}, {}, {}, []
+    if scan:
+        output = root / "database"
+        manifest = read_json(output / "manifest.json", {})
+        if isinstance(manifest, dict):
+            history = snapshot_history(output, manifest.get("snapshot"))
+            previous_retirements, prior_observations = snapshot_inventory_evidence(history)
+            del history
     for folder in sorted(scan):
-        seen = set()
-        for alias, path in inputs[folder]:
+        for alias, path, url in inputs[folder]:
             if folder.startswith("bundles/"):
                 path = channel_input_path(path.parent, alias)
             raw = read_json(path)
             if not isinstance(raw, dict) or cached_bundle_issue(raw):
                 continue
             version, download = artifact_identity(raw)
-            if cached_bundle_family(raw, download) not in BUNDLE_TYPES.values():
+            family = cached_bundle_family(raw, download)
+            if family not in BUNDLE_TYPES.values():
                 continue
-            patches = read_json(path.with_name(alias + "-patches-list.json"))
+            provider = raw.get("provider_digest")
+            asset = (
+                digest(url.encode())[:16], version, download, family, provider_digest_key(provider),
+            )
+            prior = previous_retirements.get(asset)
+            status, data, patches = read_patch_input(
+                path, alias, version, download, family, provider, prior
+            )
+            remember_retirements(retirements, asset, status, prior)
+            observed = observed_file_hash(
+                status.get("file_hash"), provider, status.get("status"),
+                status.get("provider_digest"),
+            )
+            observed_at = artifact_time(status, status.get("attempted_at"))
+            downloads.setdefault(asset, []).append((observed, observed_at))
             if not valid_patch_list(patches) or patches.get("version") != version:
                 continue
-            for patch in patches["patches"]:
-                if is_internal_patch(patch):
-                    continue
-                for package in packages_for(patch):
-                    name = package["name"]
-                    identity = (version, download, name)
-                    if PACKAGE.fullmatch(name) and identity not in seen:
-                        seen.add(identity)
-                        counts[name] = counts.get(name, 0) + 1
+            owner = inventory_owner(status, data)
+            if owner and not observed:
+                retained.setdefault(asset, set()).add(owner)
+            names = dict.fromkeys(
+                package["name"] for patch in patches["patches"]
+                if not is_internal_patch(patch, family)
+                for package in packages_for(patch) if PACKAGE.fullmatch(package["name"])
+            )
+            if names:
+                inventories.append((
+                    folder, asset, observed, owner, observed_at, names,
+                ))
+    for asset, current in downloads.items():
+        reconcile_retirements(
+            retirements.setdefault(asset, {}), prior_observations.get(asset), current,
+            retained.get(asset, ()),
+        )
+    seen = set()
+    for folder, asset, observed, owner, attempted, names in inventories:
+        if retired_inventory(retirements.get(asset, {}), observed, owner, attempted):
+            continue
+        _, version, download, _, _ = asset
+        for name in names:
+            identity = (folder, version, download, name)
+            if identity not in seen:
+                seen.add(identity)
+                counts[name] = counts.get(name, 0) + 1
     return {name: {"package_name": name, "bundle_count": count} for name, count in counts.items()}
 
 
@@ -295,11 +368,14 @@ def expired(stamp, now, ttl):
 def provider_retry_after(response, received_at):
     retry = response.headers.get("retry-after", "3600").strip()
     try:
-        seconds = (
-            int(retry)
-            if retry.isdigit()
-            else (parsedate_to_datetime(retry) - received_at).total_seconds()
-        )
+        if retry.isascii() and retry.isdecimal():
+            digits = retry.lstrip("0") or "0"
+            # No representable datetime is more than 12 digits of seconds away.
+            if len(digits) > 12:
+                raise OverflowError
+            seconds = int(digits)
+        else:
+            seconds = (parsedate_to_datetime(retry) - received_at).total_seconds()
         return (received_at + timedelta(seconds=max(60, seconds))).isoformat()
     except (ValueError, TypeError, OverflowError):
         return (received_at + timedelta(hours=1)).isoformat()
@@ -332,7 +408,7 @@ def enrich_apkmirror(
         return 0
     requests = 0
 
-    def fetch_page(url):
+    def request_page(url):
         nonlocal requests
         remaining = deadline - time.monotonic()
         wait = delay if requests else 0
@@ -347,7 +423,7 @@ def enrich_apkmirror(
         with client.stream(
             "GET", url, follow_redirects=False, timeout=min(10, remaining)
         ) as response:
-            if response.status_code == 404:
+            if response.status_code in {404, 410} and "retry-after" not in response.headers:
                 return None
             response.raise_for_status()
             content = bytearray()
@@ -358,6 +434,29 @@ def enrich_apkmirror(
                     raise ValueError("APKMirror response exceeds metadata budget")
                 content.extend(chunk)
             return content.decode("utf-8", errors="replace")
+
+    def fetch_page(url):
+        try:
+            return request_page(url)
+        except httpx.HTTPStatusError as error:
+            response = error.response
+            origin = response.url
+            if (
+                response.status_code not in {301, 308} or "retry-after" in response.headers
+                or not app_path(origin.path) or response.next_request is None
+            ):
+                raise
+            target = response.next_request.url
+            if target.host != origin.host:
+                return None  # This is no longer an APKMirror listing.
+            if (
+                target.scheme != origin.scheme or target.port != origin.port or target.userinfo
+                or not app_path(target.path) or target.path == origin.path
+            ):
+                raise
+            moves[origin.path] = target.path
+        # Follow one listing move, on the original origin and within the same request budget.
+        return request_page(str(origin.copy_with(path=target.path)))
 
     queued = sorted(
         (
@@ -380,6 +479,7 @@ def enrich_apkmirror(
     consecutive_failures = 0
     for package in queued:
         cached = apps[package]
+        moves = {}
         try:
             found = lookup_apkmirror(package, fetch_page, cached.get("apkmirror_path"))
         except LookupBudget:
@@ -413,6 +513,8 @@ def enrich_apkmirror(
         consecutive_failures = 0
         cached.pop("apkmirror_retry_after", None)
         if found:
+            path = found["apkmirror_path"]
+            found["apkmirror_path"] = moves.get(path, path)
             cached.update({**found, "icon_url": found["icon_url"] or cached.get("icon_url")})
         cached["apkmirror_checked_at"] = current_time().isoformat()
     return requests
@@ -477,8 +579,12 @@ def refresh(
         raise ValueError("Application metadata budgets must be nonnegative")
     deadline = started + budget
 
+    retained = set(wanted)
+    if apps.keys() - retained:
+        retained.update(bundle_packages(read_json(snapshot / "bundles.json", [])))
+
     def save_state():
-        state["apps"] = {key: value for key, value in apps.items() if key in wanted}
+        state["apps"] = {key: value for key, value in apps.items() if key in retained}
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         temporary.write_bytes(encoded(state))
@@ -523,10 +629,10 @@ def refresh(
                     print(
                         f"Application metadata: {source} index unavailable; retaining cached names."
                     )
-                    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in {
-                        429,
-                        503,
-                    }:
+                    if isinstance(error, httpx.HTTPStatusError) and (
+                        error.response.status_code in {429, 503}
+                        or "retry-after" in error.response.headers
+                    ):
                         cache["retry_after"] = provider_retry_after(error.response, current_time())
                         break
                     if time.monotonic() >= deadline:
@@ -654,7 +760,9 @@ def refresh(
             try:
                 found = None
                 with play_stream(url) as response:
-                    if response.status_code in {429, 503}:
+                    if response.status_code in {429, 503} or (
+                        response.status_code == 404 and "retry-after" in response.headers
+                    ):
                         state["play_retry_after"] = provider_retry_after(response, current_time())
                         halted = True
                         break

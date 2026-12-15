@@ -4,7 +4,7 @@
  */
 import {
   buildSchema, execute, getNamedType, getOperationAST, getVariableValues,
-  isListType, isNonNullType, parse, validate, valueFromASTUntyped, visit
+  isListType, isNonNullType, parse, validate, valueFromASTUntyped
 } from "graphql";
 import site from "../../config/site.json" with {type:"json"};
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -12,7 +12,7 @@ import { createPostgresMatcher } from "./postgres-regex.js";
 import { mergeJobs } from "./jobs.js";
 import { createPostgresComparator } from "../../shared/postgres-collation.js";
 import { streamArguments, streamBatch } from "./streaming.js";
-import { bundleImages, CatalogError, compareValues, configureAggregateMatcher, configureCaseFolder, configureRegexMatcher, configureTextComparator, filterResult, matches, pagination, selectRows } from "../../shared/catalog.js";
+import { CatalogError, checkPatchShardCount, compareValues, configureAggregateMatcher, configureCaseFolder, configureRegexMatcher, configureTextComparator, filterResult, isPublicPatch, matches, packagePages, pagination, selectRows, sortKeys } from "../../shared/catalog.js";
 
 const regexContext = new AsyncLocalStorage();
 const validatedQueries = new Map();
@@ -232,6 +232,10 @@ function containsKey(value, key) {
   return Boolean(value && typeof value === "object" &&
     (Object.hasOwn(value, key) || Object.values(value).some(v => containsKey(v, key))));
 }
+function usesPatchCount(value) {
+  return value === "patch_count" || Boolean(value && typeof value === "object" &&
+    (Object.hasOwn(value, "patch_count") || Object.values(value).some(usesPatchCount)));
+}
 function equality(where, path) {
   let value = where;
   for (const key of path) value = value?.[key];
@@ -250,9 +254,15 @@ function indexedPackage(where) {
   visit(where);
   return names.size === 1 ? [...names][0] : undefined;
 }
-function aggregate(rows, args = {}) {
+function varianceStatistic(op, count, squares) {
+  const sample = ["stddev", "stddev_samp", "variance", "var_samp"].includes(op);
+  if (count <= Number(sample)) return null;
+  const variance = squares / (count - Number(sample));
+  return op.startsWith("stddev") ? Math.sqrt(variance) : variance;
+}
+function aggregate(rows, args = {}, checkSelection) {
   if (args.limit != null && args.limit !== 0)
-    pagination({ limit: args.limit, offset: args.offset ?? 0 }, 100);
+    pagination(args);
   const fullSet = !args.order_by && !args.distinct_on?.length && !args.offset &&
     (args.limit == null || args.limit >= rows.length);
   const data = args.limit === 0 ? [] : fullSet ?
@@ -261,11 +271,15 @@ function aggregate(rows, args = {}) {
       Math.max(100, rows.length)).data;
   // Aggregate values share the node selection (including distinct, offset and limit).
   const values = {};
-  values.count = ({ columns, distinct } = {}) => {
+  let pending;
+  const checkCounts = () => pending ??= checkSelection(data);
+  const count = ({ columns, distinct } = {}) => {
     const counted = columns?.length ? data.filter(row => columns.every(c => row[c] != null)) : data;
     return distinct && columns?.length ? new Set(counted.map(row =>
       JSON.stringify(columns.map(c => row[c])))).size : counted.length;
   };
+  values.count = options => checkSelection && options?.columns?.includes("patch_count") ?
+    checkCounts().then(() => count(options)) : count(options);
   for (const op of ["min", "max", ...numericOperations]) {
     let cachedFields;
     // A count-only query must not calculate every numerical aggregate for
@@ -275,7 +289,7 @@ function aggregate(rows, args = {}) {
       const fields = { __aggregateKind: rows[0]?.__kind };
       for (const key of Object.keys(definitions[rows[0]?.__kind] ?? {})) {
         let cached, resolved = false;
-        Object.defineProperty(fields, key, { enumerable: true, get() {
+        const calculate = () => {
           if (resolved) return cached;
           const numbers = data.map(row => row[key]).filter(v => v != null);
           if (!numbers.length) { resolved = true; return cached = null; }
@@ -294,13 +308,12 @@ function aggregate(rows, args = {}) {
           }
           const sum = numbers.reduce((a,b) => a+b, 0), mean = sum / numbers.length;
           const squares = numbers.reduce((a,b) => a + (b-mean)**2, 0);
-          const sample = ["stddev", "stddev_samp", "variance", "var_samp"].includes(op);
-          const variance = sample && numbers.length < 2 ? null : squares / (numbers.length - Number(sample));
-          cached = op === "sum" ? sum : op === "avg" ? mean : variance == null ? null :
-            op.startsWith("stddev") ? Math.sqrt(variance) : variance;
+          cached = op === "sum" ? sum : op === "avg" ? mean : varianceStatistic(op, numbers.length, squares);
           resolved = true;
           return cached;
-        } });
+        };
+        Object.defineProperty(fields, key, { enumerable: true, get: checkSelection && key === "patch_count" ?
+          () => checkCounts().then(calculate) : calculate });
       }
       return cachedFields = fields;
     } });
@@ -345,26 +358,32 @@ function excludedByDirectives(node, variables) {
   }
   return false;
 }
-function enforceComplexity(document, operation, variables, rootSizes = {}) {
+// Plan exactly the fields charged to this operation. The same fragment can be
+// reached under different roots, with different visibility and list multipliers.
+function checkedOperationFields(document, operation, variables, rootSizes = {}) {
   const fragments = new Map(document.definitions.filter(d => d.kind === "FragmentDefinition")
     .map(d => [d.name.value, d]));
-  let fields = 0, cost = 0;
-  function walk(set, depth, multiplier, parentType, stack = new Set(), aggregateLimit) {
+  const fields = [];
+  let cost = 0;
+  const typeLists = new Set(["fields", "inputFields", "interfaces", "possibleTypes", "enumValues"]);
+  function walk(set, depth, multiplier, parentType, stack = new Set(), context = {}) {
     if (!set) return;
+    const {aggregateLimit, typeListDepth = 0, root} = context;
     const introspectionType = parentType?.name?.startsWith("__");
     if (depth > (introspectionType ? 24 : 8))
       throw new CatalogError("GraphQL depth exceeds 8");
     for (const node of set.selections) {
       if (excludedByDirectives(node, variables)) continue;
-      if (node.kind === "Field" && ++fields > 300)
-        throw new CatalogError("GraphQL field count exceeds 300");
       if (node.kind === "FragmentSpread") {
         if (stack.has(node.name.value)) throw new CatalogError("Cyclic GraphQL fragment");
         walk(fragments.get(node.name.value)?.selectionSet, depth, multiplier, parentType,
-             new Set([...stack, node.name.value]), aggregateLimit);
+             new Set([...stack, node.name.value]), context);
       } else if (node.kind === "InlineFragment") {
-        walk(node.selectionSet, depth, multiplier, parentType, stack, aggregateLimit);
+        walk(node.selectionSet, depth, multiplier, parentType, stack, context);
       } else {
+        if (fields.length >= 300) throw new CatalogError("GraphQL field count exceeds 300");
+        const fieldDef = parentType?.getFields?.()[node.name.value];
+        fields.push({node, fieldDef, parentType, root: root ?? node});
         const arg = node.arguments?.find(a => ["limit", "batch_size"].includes(a.name.value));
         const responseKey = node.alias?.value ?? node.name.value;
         const supplied = depth === 1 && Object.hasOwn(rootSizes, responseKey) ?
@@ -373,11 +392,13 @@ function enforceComplexity(document, operation, variables, rootSizes = {}) {
           (parentType?.name === "historical_release_page" && node.name.value === "data") ?
           aggregateLimit ?? 25 :
           arg ? valueFromASTUntyped(arg.value, variables) : 25;
-        const fieldType = parentType?.getFields?.()[node.name.value]?.type ??
+        const fieldType = fieldDef?.type ??
           (node.name.value === "__schema" ? schema.getType("__Schema") :
            node.name.value === "__type" ? schema.getType("__Type") : undefined);
         const nullable = isNonNullType(fieldType) ? fieldType.ofType : fieldType;
-        const factor = introspectionType || node.name.value.startsWith("__") ? 1 :
+        const isTypeList = parentType?.name === "__Type" && typeLists.has(node.name.value);
+        const factor = isTypeList ? (typeListDepth > 0 ? 16 : 1) :
+          introspectionType || node.name.value.startsWith("__") ? 1 :
           isListType(nullable) ? Math.max(1, Number(supplied ?? 25)) : 1;
         if (!Number.isInteger(factor) || factor < 0 || factor > 100)
           throw new CatalogError("GraphQL list limit must be 1–100");
@@ -386,18 +407,18 @@ function enforceComplexity(document, operation, variables, rootSizes = {}) {
         const nextType = fieldType ? getNamedType(fieldType) : undefined;
         const nextLimit = nextType?.name?.endsWith("_aggregate") || nextType?.name === "historical_release_page" ?
           (arg ? valueFromASTUntyped(arg.value, variables) : 25) : undefined;
-        walk(node.selectionSet, depth + 1, multiplier * factor,
-             nextType, stack, nextLimit);
+        walk(node.selectionSet, depth + 1, multiplier * factor, nextType, stack, {
+          aggregateLimit: nextLimit, typeListDepth: typeListDepth + Number(isTypeList), root: root ?? node
+        });
       }
     }
   }
   walk(operation.selectionSet, 1, 1,
     operation.operation === "subscription" ? schema.getSubscriptionType() : schema.getQueryType());
+  return fields;
 }
 
-function needsBundleDescriptions(document, operation, variables) {
-  const fragments = new Map(document.definitions.filter(def => def.kind === "FragmentDefinition")
-    .map(def => [def.name.value, def]));
+function needsBundleDescriptions(fields, variables) {
   function inputUsesDescription(type, value) {
     type = type && getNamedType(type);
     if (!type || value == null) return false;
@@ -416,36 +437,14 @@ function needsBundleDescriptions(document, operation, variables) {
         key === "description" && item != null) ||
       (fields[key] && inputUsesDescription(fields[key].type, item)));
   }
-  function visit(set, parent, stack = new Set()) {
-    for (const node of set?.selections ?? []) {
-      if (excludedByDirectives(node, variables)) continue;
-      if (node.kind === "FragmentSpread") {
-        const fragment = fragments.get(node.name.value);
-        if (fragment && !stack.has(node.name.value) &&
-            visit(fragment.selectionSet, schema.getType(fragment.typeCondition.name.value),
-              new Set([...stack, node.name.value]))) return true;
-        continue;
-      }
-      if (node.kind === "InlineFragment") {
-        if (visit(node.selectionSet, node.typeCondition ?
-          schema.getType(node.typeCondition.name.value) : parent, stack)) return true;
-        continue;
-      }
-      if (node.name.value === "description" &&
-          ["bundle_min_fields", "bundle_max_fields"].includes(parent?.name))
-        return true;
-      const field = parent?.getFields?.()[node.name.value];
-      if (!field) continue;
-      for (const arg of node.arguments ?? []) {
-        const argType = field.args.find(input => input.name === arg.name.value)?.type;
-        if (inputUsesDescription(argType, valueFromASTUntyped(arg.value, variables))) return true;
-      }
-      if (node.selectionSet && visit(node.selectionSet, getNamedType(field.type), stack)) return true;
-    }
-    return false;
-  }
-  return visit(operation.selectionSet, operation.operation === "subscription" ?
-    schema.getSubscriptionType() : schema.getQueryType());
+  return fields.some(({node, fieldDef, parentType}) => {
+    if (node.name.value === "description" &&
+        ["bundle_min_fields", "bundle_max_fields"].includes(parentType?.name)) return true;
+    return fieldDef && node.arguments?.some(arg => {
+      const argType = fieldDef.args.find(input => input.name === arg.name.value)?.type;
+      return inputUsesDescription(argType, valueFromASTUntyped(arg.value, variables));
+    });
+  });
 }
 
 export function withPostgresLocale(locale, callback) {
@@ -476,8 +475,8 @@ async function executeQuery(catalog, payload, options) {
     throw new CatalogError("Expected one GraphQL query object with optional variables and operationName");
   if (typeof payload.query !== "string" || payload.query.length > 20000)
     throw new CatalogError("GraphQL query must contain at most 20000 characters");
-  let validated = validatedQueries.get(payload.query);
-  let document = validated?.document;
+  const cached = validatedQueries.get(payload.query);
+  let document = cached;
   if (!document) {
     try { document = parse(payload.query, { maxTokens: 4000 }); }
     catch (error) { throw new CatalogError(error.message); }
@@ -486,98 +485,80 @@ async function executeQuery(catalog, payload, options) {
   if (!operation || (operation.operation !== "query" &&
       !(operation.operation === "subscription" && options.subscription)))
     throw new CatalogError("Only named or unambiguous read-only queries are supported");
-  if (!validated) {
+  if (!cached) {
     const errors = validate(schema, document);
     if (errors.length) return { errors: errors.map(e => ({ message: e.message })) };
-    let live = false;
-    visit(document, { Field(node) {
-      if (node.name.value === "refresh_jobs") live = true;
-    } });
-    validated = { document, live };
-    if (payload.query.length <= 4096) {
-      if (validatedQueries.size >= MAX_VALIDATED_QUERIES)
-        validatedQueries.delete(validatedQueries.keys().next().value);
-      validatedQueries.set(payload.query, validated);
-    }
-  } else {
-    validatedQueries.delete(payload.query);
-    validatedQueries.set(payload.query, validated);
   }
-  if (operation.operation === "query" && !validated.live) options.onCacheableQuery?.();
+  if (payload.query.length <= 4096) {
+    validatedQueries.delete(payload.query);
+    if (validatedQueries.size >= MAX_VALIDATED_QUERIES)
+      validatedQueries.delete(validatedQueries.keys().next().value);
+    validatedQueries.set(payload.query, document);
+  }
   const variables = getVariableValues(schema, operation.variableDefinitions ?? [], payload.variables ?? {});
   if (variables.errors) return { errors: variables.errors.map(e => ({ message: e.message })) };
-  enforceComplexity(document, operation, variables.coerced);
+  const fields = checkedOperationFields(document, operation, variables.coerced);
+  const live = fields.some(({node}) => node.name.value === "refresh_jobs" || node.name.value === "refresh_jobs_by_pk");
+  if (operation.operation === "query" && !live) options.onCacheableQuery?.();
+  // Compatibility lookups, scans and visibility checks share one budget across aliases.
+  const chargedShards = new Set();
+  function chargeShards(pages) {
+    for (const page of pages) {
+      if (chargedShards.has(page)) continue;
+      checkPatchShardCount(chargedShards.size + 1);
+      chargedShards.add(page);
+    }
+  }
   if (catalog.graph) {
-    const planned = await catalog.graph(schema, document, operation, variables.coerced, payload);
+    const usesCounts = fields.some(({node, root}) => !root.name.value.startsWith("historical_") &&
+      (node.name.value === "patch_count" || node.arguments?.some(arg =>
+        usesPatchCount(valueFromASTUntyped(arg.value, variables.coerced)))));
+    const planned = await catalog.graph(schema, document, fields, variables.coerced, payload, aggregate, chargeShards, usesCounts);
     if (planned) return planned;
   }
-  let needsPackageLinks = false;
-  const fragments = new Map(document.definitions.filter(d=>d.kind==="FragmentDefinition")
-    .map(d=>[d.name.value,d]));
-  const seenPackageFragments = new Set();
-  function scanPackageLinks(root) {
-    visit(root,{
-      Field(node) {
-        if (excludedByDirectives(node, variables.coerced)) return false;
-        if (node.name.value.startsWith("patch_package")) needsPackageLinks = true;
-        // Only variables referenced by an executed field can require package
-        // relations. A skipped field's unused variables must not force I/O.
-        if (node.arguments?.some(arg =>
-          containsKey(valueFromASTUntyped(arg.value, variables.coerced), "patch_packages") ||
-          containsKey(valueFromASTUntyped(arg.value, variables.coerced), "patch_packages_aggregate")))
-          needsPackageLinks = true;
-      },
-      ObjectField(node) {
-        if (node.name.value.startsWith("patch_packages")) needsPackageLinks = true;
-      },
-      InlineFragment(node) {
-        if (excludedByDirectives(node, variables.coerced)) return false;
-      },
-      FragmentSpread(node) {
-        if (excludedByDirectives(node, variables.coerced)) return false;
-        const name = node.name.value;
-        if (!seenPackageFragments.has(name) && fragments.has(name)) {
-          seenPackageFragments.add(name);
-          scanPackageLinks(fragments.get(name).selectionSet);
-        }
-      }
-    });
-  }
-  scanPackageLinks(operation.selectionSet);
+  const needsPackageLinks = fields.some(({node}) => node.name.value.startsWith("patch_package") ||
+    node.arguments?.some(arg => {
+      const value = valueFromASTUntyped(arg.value, variables.coerced);
+      return containsKey(value, "patch_packages") || containsKey(value, "patch_packages_aggregate");
+    }));
   const sourceMap = new Map(), bundleMap = new Map();
   const tables = { source: [], bundle: [], source_metadata: [] };
   let bundleRows = [];
+  const useD1Inventory = catalog.graphInventory && !catalog.document?.patchIndexesAligned;
   let graphPromise, descriptionsPromise;
-  async function ensureGraph() {
-    graphPromise ??= (async () => {
-      const sourceRows = await catalog.sources();
-      if (catalog.manifest.files["graphql-bundles.json"]) {
-        const compact = await catalog.file("graphql-bundles.json");
-        bundleRows = compact.rows.map(values =>
-          Object.fromEntries(compact.columns.map((name, index) => [name, values[index]])));
-        const enabled = new Map(sourceRows.filter(row => row.enabled !== false).map(row => [row.id, row]));
-        bundleRows = bundleRows.filter(row => enabled.has(row.source_id)).map(row => ({
-          ...row, ...bundleImages({ ...row, source: enabled.get(row.source_id) })
-        }));
-      } else bundleRows = await catalog.bundles();
-      sourceRows.forEach((row, i) => {
+  function addSource(row, i) {
     const source = { ...graphRow("source", row), id: row.legacy_id ?? i + 1,
       catalog_id: row.id, unavailable_reason: row.unavailable_reason ?? null, bundles: [] };
     const metadata = { ...graphRow("source_metadata", row.source_metadatum),
-      id: row.source_metadatum.id ?? i + 1, source_fk: source.id, source };
+      id: row.source_metadatum?.id ?? i + 1, source_fk: source.id, source };
     source.source_metadatum = metadata;
     lazyAggregateOrder(source, "bundles");
     sourceMap.set(row.id, source);
     tables.source.push(source); tables.source_metadata.push(metadata);
-  });
-  bundleRows.forEach((row, i) => {
+  }
+  function addBundle(row, i) {
     const source = sourceMap.get(row.source_id);
     const bundle = { ...graphRow("bundle", row), id: row.legacy_id ?? i + 1,
       catalog_id: row.id, source_fk: source.id, source, patches: [],
       patcher_failure_fingerprint: row.patcher_failure_fingerprint ?? null };
     lazyAggregateOrder(bundle, "patches");
     bundleMap.set(row.id, bundle); source.bundles.push(bundle); tables.bundle.push(bundle);
-  });
+  }
+  async function ensureGraph() {
+    graphPromise ??= (async () => {
+      // A recovered D1 generation can add or retire entire sources and bundles.
+      // Publish the complete graph once, before any sibling can select from it.
+      if (useD1Inventory) {
+        const inventory = await catalog.graphInventory();
+        inventory.sources.forEach(addSource);
+        bundleRows = inventory.bundles;
+        bundleRows.forEach(addBundle);
+        return;
+      }
+      const sourceRows = await catalog.sources();
+      bundleRows = await catalog.bundles({graphql: true});
+      sourceRows.forEach(addSource);
+      bundleRows.forEach(addBundle);
     })();
     return graphPromise;
   }
@@ -591,45 +572,173 @@ async function executeQuery(catalog, payload, options) {
     })();
     await descriptionsPromise;
   }
-  if (needsBundleDescriptions(document, operation, variables.coerced))
+  if (!useD1Inventory && needsBundleDescriptions(fields, variables.coerced))
     await ensureDescriptions();
-  let packagePromise;
+  // A hidden maximum says nothing about loader exclusions or retired bundles.
+  // Only the publisher's complete visibility contract permits skipping postings.
+  async function certifiedStats() {
+    if (!catalog.manifest.files["patch-statistics.json"]) return null;
+    const stats = await catalog.file("patch-statistics.json");
+    return stats.public_index_version === 1 ? stats : null;
+  }
+  async function needsPatchVisibilityCheck() {
+    return !catalog.rows && !await certifiedStats();
+  }
+  let allIndexedPages;
+  function indexedPages(index, ids) {
+    if (!index.patch_ids) return null;
+    if (ids) return new Set(ids.flatMap(id => index.patch_ids[id] ?? []));
+    // Avoid sorting every numeric ID for unfiltered windows. Pages are already ordered.
+    if (!allIndexedPages) {
+      allIndexedPages = new Set();
+      for (const id of Object.keys(index.patch_ids))
+        for (const page of index.patch_ids[id]) allIndexedPages.add(page);
+    }
+    return allIndexedPages;
+  }
+  const readPatchRows = args => catalog.patchRows({...args, chargeShards});
+  const verifiedShards = new Map();
+  let visibleBundles;
+  function verifiedShard(page) {
+    if (!verifiedShards.has(page)) {
+      chargeShards([page]);
+      // Scalar package windows need bundle visibility, not the release descriptions.
+      visibleBundles ??= graphPromise ? graphPromise.then(() => bundleMap) :
+        catalog.bundles({compact: true, graphql: true}).then(rows => new Set(rows.map(row => row.id)));
+      verifiedShards.set(page, Promise.all([visibleBundles, catalog.file(page)])
+        .then(([bundles, rows]) => rows.filter(row => isPublicPatch(row, bundles))));
+    }
+    return verifiedShards.get(page);
+  }
+  async function legacyPackageRows() {
+    const summaries = await catalog.file("packages.json");
+    const rows = summaries.flatMap(p =>
+      (p.versions.length ? p.versions : [null]).map(version => ({...p, version})));
+    // A summary can omit unrestricted links when another patch lists versions.
+    // Append candidates after all original IDs. Only a public link can expose one.
+    let id = rows.reduce((max, row) => Math.max(max, row.id ?? 0), rows.length);
+    for (const pkg of summaries) if (pkg.versions.length && !pkg.versions.includes(null))
+      rows.push({...pkg, id: ++id, version: null});
+    return rows;
+  }
+  let packagePromise, verifyPackageLinks;
+  const visiblePackages = new Map();
+  function packageRow(row, i) {
+    const key = JSON.stringify([row.name, row.version]);
+    // A partial D1 lookup and a concurrent root must attach links to the same object.
+    if (catalog.scan && visiblePackages.has(key)) return visiblePackages.get(key);
+    const pkg = { ...graphRow("package", row), id: row.id ?? i + 1, versions: null, patch_packages: [] };
+    lazyAggregateOrder(pkg, "patch_packages");
+    if (catalog.scan) visiblePackages.set(key, pkg);
+    return pkg;
+  }
+  async function linkedPackages(rows) {
+    if (!catalog.scan || packagePromise) return packages();
+    const missing = new Map();
+    for (const row of rows) for (const {name, versions} of row.packages)
+      for (const version of versions.length ? versions : [null]) {
+        const key = JSON.stringify([name, version]);
+        if (!visiblePackages.has(key)) missing.set(key, {
+          name: {_eq: name}, version: version == null ? {_is_null: true} : {_eq: version}
+        });
+      }
+    // Keep both parts of the identity together. A single app can have thousands
+    // of versions. Leave room for the visibility filters in D1's binding budget.
+    const pairs = [...missing.values()];
+    for (let i = 0; i < pairs.length; i += 40) {
+      const found = await catalog.scan("package", {_or: pairs.slice(i, i + 40)});
+      found.forEach(packageRow);
+    }
+    return visiblePackages;
+  }
   async function packages() {
     packagePromise ??= (async () => {
-      const rows = catalog.manifest.files["package-records.json"] ?
-        await catalog.file("package-records.json") :
-        (await catalog.file("packages.json")).flatMap(p =>
-          (p.versions.length ? p.versions : [null]).map(version => ({ ...p, version })));
-      tables.package = rows.map((row, i) => ({ ...graphRow("package", row),
-        id: row.id ?? i + 1, patch_packages: [] }));
-      for (const pkg of tables.package) lazyAggregateOrder(pkg, "patch_packages");
+      // Snapshot records can include versions linked only to non-public patches.
+      // Share one paged D1 visibility check across roots and relationship lookups.
+      const rows = catalog.scan ? await catalog.scan("package") :
+        catalog.manifest.files["package-records.json"] ? await catalog.file("package-records.json") :
+        await legacyPackageRows();
+      const stats = !catalog.scan && catalog.manifest.files["package-records.json"] ? await certifiedStats() : null;
+      const excluded = Array.isArray(stats?.excluded_package_ids) ? new Set(stats.excluded_package_ids) : null;
+      verifyPackageLinks = !catalog.scan && !excluded;
+      // A legacy versions array includes siblings whose links have not been verified.
+      tables.package = rows.filter(row => !excluded?.has(row.id)).map(packageRow);
       return new Map(tables.package.map(row => [JSON.stringify([row.name, row.version]), row]));
     })();
     return packagePromise;
   }
+  const packageLinksByShard = new Map();
+  async function verifiedPackages(args, window) {
+    if (args.limit === 0) return [];
+    const {limit, offset} = pagination(args);
+    const needed = window && !args.distinct_on?.length ? offset + limit : Infinity;
+    // Scalar filters and ordering can narrow the candidates before visibility.
+    // Distinct, offsets and limits must only consume verified versions.
+    const size = Math.max(1, tables.package.length);
+    const {data: candidates} = selectRows(tables.package,
+      {where: args.where, order_by: args.order_by, limit: size}, size);
+    if (!candidates.length) return [];
+    const index = await catalog.patchIndex();
+    const scope = indexedPages(index);
+    const rows = [];
+    for (const row of candidates) {
+      const key = JSON.stringify([row.name, row.version]);
+      const pages = packagePages(index, row.name);
+      for (const page of pages) {
+        if (scope && !scope.has(page)) continue;
+        if (!packageLinksByShard.has(page)) packageLinksByShard.set(page, verifiedShard(page).then(patches => {
+          const linked = new Set();
+          for (const patch of patches) for (const pkg of patch.packages)
+            for (const version of pkg.versions.length ? pkg.versions : [null])
+              linked.add(JSON.stringify([pkg.name, version]));
+          return linked;
+        }));
+        if ((await packageLinksByShard.get(page)).has(key)) {
+          rows.push(row);
+          break;
+        }
+      }
+      if (rows.length === needed) break;
+    }
+    return rows;
+  }
   const patchesByHash = new Map();
-  async function joinPatches(rows) {
+  async function joinPatches(rows, retain = true) {
     if (!rows.length) return [];
     // Scalar patch fields and bundle relationships do not need the entire
     // package table. Load and link it only for package relationship queries.
-    const packageMap = needsPackageLinks ? await packages() : null;
-    for (const row of rows) {
-      if (patchesByHash.has(row.id)) continue;
+    const packageMap = needsPackageLinks ? await linkedPackages(rows) : null;
+    return rows.map(row => {
+      if (patchesByHash.has(row.id)) return patchesByHash.get(row.id);
       const bundle = bundleMap.get(row.bundle_id);
+      if (!bundle) throw new CatalogError("Bundle relationship index unavailable", 503);
       const patch = { ...graphRow("patch", row), id: row.legacy_id ?? patchesByHash.size + 1,
         catalog_id: row.id, bundle_fk: bundle.id, bundle, patch_packages: [] };
       lazyAggregateOrder(patch, "patch_packages");
-      if (packageMap)
+      if (packageMap) {
+        // Compatibility entries can overlap. The publisher keys links by (patch_fk, package_fk).
+        const linkedPackageIds = new Set();
         for (const pkg of row.packages) for (const version of pkg.versions.length ? pkg.versions : [null]) {
           const packageRow = packageMap.get(JSON.stringify([pkg.name, version]));
           if (!packageRow) throw new CatalogError("Package relationship index unavailable", 503);
+          if (linkedPackageIds.has(packageRow.id)) continue;
+          linkedPackageIds.add(packageRow.id);
           const link = { __kind: "patch_package", package_fk: packageRow.id, patch_fk: patch.id,
             patch_id: row.id, package: packageRow, patch };
-          patch.patch_packages.push(link); packageRow.patch_packages.push(link);
+          patch.patch_packages.push(link);
+          if (retain) packageRow.patch_packages.push(link);
         }
-      patchesByHash.set(row.id, patch); bundle.patches.push(patch);
-    }
-    return rows.map(row => patchesByHash.get(row.id));
+      }
+      if (retain) {
+        // Snapshot searches and D1 windows share this cache. Resolve the same
+        // original JSON whichever alias arrives first, only if it is selected.
+        if (row.catalog_id && catalog.patchCompatibility)
+          patch.compatiblePackages = () => catalog.patchCompatibility(row, chargeShards);
+        patchesByHash.set(row.id, patch);
+        bundle.patches.push(patch);
+      }
+      return patch;
+    });
   }
   function aggregateOrder(rows) {
     let computed;
@@ -695,12 +804,17 @@ async function executeQuery(catalog, payload, options) {
     return [...withinBundle(where?.bundle),
       ...(where?._and ?? []).flatMap(mandatoryBundleDescriptions)];
   }
-  async function loadPatches(args, scopedBundle, scopedPackage, parentKind) {
-    await ensureGraph();
+  function bundleIdsMatchingDescriptions(where, ids, key) {
+    const descriptions = mandatoryBundleDescriptions(where);
+    if (!descriptions.length) return ids;
+    const eligible = new Set(tables.bundle.filter(bundle =>
+      descriptions.every(condition => matches(bundle, { description: condition })))
+      .map(bundle => bundle[key]));
+    return ids ? ids.filter(id => eligible.has(id)) : [...eligible];
+  }
+  function patchBundleScope(args, scopedBundle, parentKind) {
     const where = args.where ?? {};
-    const exactName = positive(where, ["name"]);
-    const numericBundle = (parentKind === "bundle" ? positive(where, ["id"]) : undefined) ??
-      positive(where, ["bundle_fk"]) ?? positive(where, ["bundle", "id"]);
+    const numericBundle = parentKind === "bundle" ? positive(where, ["id"]) : undefined;
     const canonicalBundle = args.bundle_id ?? positive(where, ["bundle_id"]) ??
       positive(where, ["bundle", "catalog_id"]);
     const sourceUrl = (parentKind === "source" ? positive(where, ["url"]) : undefined) ??
@@ -709,12 +823,7 @@ async function executeQuery(catalog, payload, options) {
     const sourceId = (parentKind === "source" ? positive(where, ["id"]) : undefined) ??
       (metadataId != null ? tables.source_metadata.find(row => row.id === metadataId)?.source_fk : undefined) ??
       positive(where, ["bundle", "source_fk"]) ?? positive(where, ["source_fk"]);
-    let ids = scopedBundle ? [scopedBundle.catalog_id] :
-      canonicalBundle ? [canonicalBundle] :
-      numericBundle != null || sourceUrl || sourceId != null ?
-      tables.bundle.filter(b => (numericBundle == null || b.id === numericBundle) &&
-        (!sourceUrl || b.source.url === sourceUrl) && (sourceId == null || b.source_fk === sourceId))
-        .map(b => b.catalog_id) : undefined;
+    let ids = scopedBundle ? [scopedBundle.catalog_id] : canonicalBundle ? [canonicalBundle] : undefined;
     const foreignKeyIds = mandatoryIn(where, ["bundle_fk"]);
     const relationshipIds = mandatoryIn(where, ["bundle", "id"]);
     // These are predicates on the same numeric bundle ID. Both must hold,
@@ -722,21 +831,37 @@ async function executeQuery(catalog, payload, options) {
     const numericBundleList = foreignKeyIds && relationshipIds ?
       foreignKeyIds.filter(id => relationshipIds.includes(id)) :
       foreignKeyIds ?? relationshipIds;
+    if (!parentKind && catalog.rows && !catalog.document?.patchIndexesAligned) {
+      // ensureGraph loaded the current visible D1 bundles, including recovered rows.
+      // Match descriptions there so even non-SQL predicates narrow the foreign keys.
+      const bundle = {};
+      if (sourceId != null) bundle.source_fk = {_eq: sourceId};
+      if (sourceUrl) bundle.source = {url: {_eq: sourceUrl}};
+      return {bundle_ids: ids, bundle_fks: bundleIdsMatchingDescriptions(where, numericBundleList, "id"),
+        bundle_where: Object.keys(bundle).length ? bundle : undefined};
+    }
+    if (!ids && (numericBundle != null || sourceUrl || sourceId != null))
+      ids = tables.bundle.filter(b => (numericBundle == null || b.id === numericBundle) &&
+        (!sourceUrl || b.source.url === sourceUrl) && (sourceId == null || b.source_fk === sourceId))
+        .map(b => b.catalog_id);
     if (numericBundleList) {
       const eligible = new Set(tables.bundle.filter(bundle =>
         numericBundleList.includes(bundle.id)).map(bundle => bundle.catalog_id));
       ids = ids ? ids.filter(id => eligible.has(id)) : [...eligible];
     }
-    const descriptions = mandatoryBundleDescriptions(where);
-    if (descriptions.length) {
-      const eligible = new Set(tables.bundle.filter(bundle =>
-        descriptions.every(condition => matches(bundle, { description: condition })))
-        .map(bundle => bundle.catalog_id));
-      ids = ids ? ids.filter(id => eligible.has(id)) : [...eligible];
-    }
-    const rows = (await catalog.patchRows({ all: true,
-      bundle_ids: ids, package: scopedPackage ?? args.package_name ?? indexedPackage(where),
-      patch_id: parentKind ? undefined : positive(where, ["id"]), patch_ids: args.patch_ids,
+    return {bundle_ids: bundleIdsMatchingDescriptions(where, ids, "catalog_id")};
+  }
+  async function loadPatches(args, scopedBundle, scopedPackage, parentKind) {
+    await ensureGraph();
+    const where = args.where ?? {};
+    const exactName = parentKind || catalog.rows ? undefined : positive(where, ["name"]);
+    const scope = patchBundleScope(args, scopedBundle, parentKind);
+    const patchId = parentKind ? undefined : positive(where, ["id"]);
+    const rows = (await readPatchRows({ all: true,
+      ...scope, package: scopedPackage ?? args.package_name ?? indexedPackage(where),
+      patch_id: patchId, patch_ids: args.patch_ids ??
+        (catalog.rows && !parentKind && patchId == null ? mandatoryIn(where, ["id"]) : undefined),
+      patch_names: catalog.rows && !parentKind ? mandatoryIn(where, ["name"]) : undefined,
       // An exact name is a mandatory substring of the indexed patch text.
       // Let the trigram index narrow shards before applying the full predicate.
       q: args.q ?? (typeof exactName === "string" && [...exactName].length >= 3 ? exactName : ""),
@@ -747,26 +872,44 @@ async function executeQuery(catalog, payload, options) {
       // A predicate on another patch needs complete sibling rows. Scope that
       // hydration to the selected bundles, or their sources when source.bundles
       // is traversed, without narrowing the patch rows returned by this query.
-      let relatedIds = ids ?? [...new Set(rows.map(row => row.bundle_id))];
+      let relatedIds = scope.bundle_ids ?? [...new Set(rows.map(row => row.bundle_id))];
       if (containsKey(where, "bundles") || containsKey(args.order_by, "bundles_aggregate")) {
         const owners = new Set(relatedIds.map(id => bundleMap.get(id)?.source_fk));
         relatedIds = tables.bundle.filter(bundle => owners.has(bundle.source_fk))
           .map(bundle => bundle.catalog_id);
       }
-      await joinPatches((await catalog.patchRows({all:true, bundle_ids:relatedIds,
+      await joinPatches((await readPatchRows({all:true, bundle_ids:relatedIds,
         include_unverified:true, bundle_rows:bundleRows})).rows);
     }
     return rows.map(row => patchesByHash.get(row.id));
   }
   const relationLoads = new Map();
+  const archivedRelations = new WeakMap();
+  // A scalar projection needs only the selected window. Comparisons, distinct
+  // and aggregate operands must see public counts before they consume rows.
+  async function checkCounts(rows) {
+    if (catalog.rows || rows[0]?.__kind !== "bundle" || rows[0].__archived) return;
+    const inventory = await catalog.bundleInventory(rows, undefined, undefined, chargeShards);
+    if (inventory.size) for (const row of rows) row.patch_count = catalog.checkedBundle(row).patch_count;
+  }
+  const checkAggregate = catalog.rows ? null : checkCounts;
   function narrowed(rows, condition) {
     // Mandatory equalities keep source/package filters within their shard scope.
     // Nullable comparisons cannot prune rows: SQL UNKNOWN may still combine
     // with a false relationship predicate under NOT.
     for (const key of Object.keys(definitions[rows[0]?.__kind] ?? {})) {
+      if (!rows.length) break;
+      if (key === "patch_count" && !catalog.rows && !rows[0].__archived) continue;
       const expected = positive(condition, [key]);
       if (expected != null && rows.every(row => row[key] != null))
         rows = rows.filter(row => matches(row, {[key]:{_eq:expected}}));
+      else if (key === "id" && rows[0].__kind === "bundle") {
+        const ids = mandatoryIn(condition, [key]);
+        if (ids) {
+          const allowed = new Set(ids);
+          rows = rows.filter(row => allowed.has(row.id));
+        }
+      }
     }
     return rows;
   }
@@ -776,9 +919,12 @@ async function executeQuery(catalog, payload, options) {
       for (const part of condition) await hydrateRelations(rows, part);
       return;
     }
-    rows = narrowed(rows, condition);
+    // The outer selection is narrowed in prepared(). Inside OR or NOT an archived
+    // row may still need the relationship even when a sibling equality is false.
+    if (!rows[0].__archived) rows = narrowed(rows, condition);
     if (!rows.length) return;
     const kind = rows[0].__kind;
+    if (kind === "bundle" && Object.hasOwn(condition, "patch_count")) await checkCounts(rows);
     for (const [key, value] of Object.entries(condition)) {
       if (key === "_and" || key === "_or") {
         for (const part of value ?? []) await hydrateRelations(rows, part);
@@ -790,11 +936,21 @@ async function executeQuery(catalog, payload, options) {
       if (!arrays[kind]?.[relation] && !objects[kind]?.[relation]) continue;
       // Reverse relationships must include peers outside the outer query's
       // patch/bundle scope. Load only the referenced bundle or package shards.
-      if (kind === "bundle" && relation === "patches") {
+      if (rows[0].__archived) {
+        const missing = rows.filter(row => !archivedRelations.get(row)?.has(relation));
+        if (missing.length) {
+          await catalog.hydrateHistorical(missing, relation, graphRow);
+          for (const row of missing) {
+            if (!archivedRelations.has(row)) archivedRelations.set(row, new Set());
+            archivedRelations.get(row).add(relation);
+            if (arrays[kind]?.[relation]) lazyAggregateOrder(row, relation);
+          }
+        }
+      } else if (kind === "bundle" && relation === "patches") {
         const ids = [...new Set(rows.map(row => row.catalog_id))];
         const missing = ids.filter(id => !relationLoads.has("bundle:" + id));
         if (missing.length) {
-          const pending = catalog.patchRows({all:true,bundle_ids:missing,
+          const pending = readPatchRows({all:true,bundle_ids:missing,
             include_unverified:true,bundle_rows:bundleRows})
             .then(result => joinPatches(result.rows));
           for (const id of missing) relationLoads.set("bundle:" + id, pending);
@@ -804,15 +960,25 @@ async function executeQuery(catalog, payload, options) {
         const names = [...new Set(rows.map(row => row.name))];
         for (const name of names) if (!relationLoads.has("package:" + name))
           relationLoads.set("package:" + name,
-            catalog.patchRows({all:true,package:name,include_unverified:true,
+            readPatchRows({all:true,package:name,include_unverified:true,
               bundle_rows:bundleRows})
               .then(result => joinPatches(result.rows)));
         await Promise.all(names.map(name => relationLoads.get("package:" + name)));
       }
       const related = [...new Set(rows.flatMap(row => row[relation] ?? []))];
+      // A prior condition can load the relation without needing its derived image fields.
+      if (rows[0].__archived && related[0]?.__kind === "bundle")
+        await catalog.hydrateBundleImages(related, null, value);
       if (isAggregate) {
-        for (const args of Object.values(value ?? {}))
-          await hydrateRelations(related, args?.filter);
+        for (const args of Object.values(value ?? {})) {
+          const {filter, ...operation} = args ?? {};
+          const candidates = narrowed(related, filter);
+          await hydrateRelations(candidates, filter);
+          // A filter may itself read patch_count. The aggregate operand only
+          // consumes rows that survive the filter, independently for each op.
+          if (usesPatchCount(operation))
+            await checkCounts(filter ? candidates.filter(row => matches(row, filter)) : candidates);
+        }
       } else await hydrateRelations(related, value);
     }
   }
@@ -820,37 +986,62 @@ async function executeQuery(catalog, payload, options) {
     rows = narrowed(rows, args.where);
     await hydrateRelations(rows, args.where);
     await hydrateRelations(rows, args.order_by);
+    if (args.distinct_on?.includes("patch_count")) await checkCounts(rows);
     return rows;
   }
   async function selected(rows, args) {
     return args.limit === 0 ? [] : selectRows(await prepared(rows, args), args).data;
   }
-  async function rowsFor(kind, args) {
+  async function rowsFor(kind, args, window = false) {
     const where = args.where ?? {};
     if (kind === "patch") return loadPatches(args);
     if (kind === "patch_package") {
       await ensureGraph();
       const packageId = positive(where, ["package_fk"]) ?? positive(where, ["package", "id"]);
-      if (packageId != null) await packages();
-      const packageRow = packageId != null ? tables.package.find(row => row.id === packageId) : undefined;
-      if (packageId != null && !packageRow) return [];
-      const pkg = positive(where, ["package", "name"]) ?? packageRow?.name;
+      let match;
+      if (packageId != null) {
+        if (catalog.scan) {
+          const [row] = await catalog.scan("package", {id: {_eq: packageId}});
+          if (row) match = packageRow(row);
+        } else {
+          await packages();
+          match = tables.package.find(row => row.id === packageId);
+        }
+        if (!match) return [];
+      }
+      const pkg = positive(where, ["package", "name"]) ?? match?.name;
       const patchId = positive(where, ["patch_fk"]);
       const patches = await loadPatches({ ...args,
         where: patchId != null ? {_and:[where, {id:{_eq:patchId}}]} : where }, undefined, pkg);
       return patches.flatMap(patch => patch.patch_packages);
     }
     if (kind === "package") {
-      await packages();
+      // Keep the result set local to this alias, even when other roots need links.
+      let rows;
+      if (catalog.scan) {
+        const ids = mandatoryIn(where, ["id"]);
+        const name = positive(where, ["name"]);
+        const version = positive(where, ["version"]);
+        const scope = {};
+        if (ids?.length === 0) return [];
+        if (ids && ids.length <= 80) scope.id = {_in: ids};
+        if (name != null) scope.name = {_eq: name};
+        if (version != null) scope.version = {_eq: version};
+        if (Object.keys(scope).length) rows = (await catalog.scan("package", scope)).map(packageRow);
+      }
+      if (!rows) {
+        await packages();
+        rows = tables.package;
+      }
       const id = positive(where, ["id"]);
-      if (id != null && !tables.package.some(row => row.id === id)) return [];
+      if (id != null && !rows.some(row => row.id === id)) return [];
       if (containsKey(where, "patch_packages") || containsKey(where, "patch_packages_aggregate") ||
           containsKey(args.order_by, "patch_packages_aggregate")) {
-        const name = positive(where, ["name"]) ??
-          tables.package.find(p => p.id === positive(where, ["id"]))?.name;
+        const name = positive(where, ["name"]) ?? rows.find(p => p.id === id)?.name;
         await loadPatches(args, undefined, name, "package");
-      }
-      return tables.package;
+        if (verifyPackageLinks) return rows.filter(row => row.patch_packages.length);
+      } else if (verifyPackageLinks) return verifiedPackages(args, window);
+      return rows;
     }
     if (kind === "refresh_jobs") {
       if (!tables.refresh_jobs) {
@@ -878,9 +1069,10 @@ async function executeQuery(catalog, payload, options) {
   const streamState = { cursor: { ...(options.cursor ?? {}) }, empty: true };
   let cursorStream = false;
   for (const kind of Object.keys(definitions)) {
-    rootValues[kind] = async args => selected(await rowsFor(kind, args), args);
+    rootValues[kind] = async args => selected(await rowsFor(kind, args, true), args);
     rootValues[kind + "_aggregate"] = async args =>
-      aggregate(await prepared(await rowsFor(kind, args), args), args);
+      aggregate(await prepared(await rowsFor(kind, args, args.limit != null), args), args,
+        kind === "bundle" ? checkAggregate : null);
     rootValues[kind + "_by_pk"] = async args => {
       const where = kind === "patch_package" ?
         { package_fk: { _eq: args.package_fk }, patch_fk: { _eq: args.patch_fk } } :
@@ -888,15 +1080,79 @@ async function executeQuery(catalog, payload, options) {
       return (await rowsFor(kind, { where })).find(row => matches(row, where)) ?? null;
     };
   }
+  function onlyPatchIds(where) {
+    return Object.entries(where ?? {}).every(([key, value]) => value == null || key === "id" ||
+      (key === "_not" && onlyPatchIds(value)) ||
+      ((key === "_and" || key === "_or") && value.every(onlyPatchIds)));
+  }
+  function patchOptions(args) {
+    // Empty orders default to ascending ID. Patch IDs are unique and never null.
+    const order = sortKeys(args.order_by);
+    const simpleOrder = order.every(({path}) => path.length === 1 && path[0] === "id");
+    const reverse = order[0]?.direction.startsWith("desc") ?? false;
+    const plan = catalog.graphPatchPlan?.(simpleOrder ? {...args, order_by:{id:reverse ? "desc" : "asc"}} : args);
+    return {simpleOrder, reverse, plan};
+  }
+  async function patchPage(plan) {
+    const rows = await plan.page();
+    // A SQL relationship predicate does not mean the caller wants the graph.
+    // Hydrate the page once, only if a node actually selects a relationship.
+    let joined;
+    const graph = () => joined ??= ensureGraph().then(() =>
+      joinPatches(rows.map(row => ({...row, id:row.catalog_id, legacy_id:row.id}))));
+    return rows.map((row, i) => ({...row,
+      compatiblePackages: () => catalog.patchCompatibility(row, chargeShards),
+      bundle: async () => (await graph())[i].bundle,
+      patch_packages: async () => (await graph())[i].patch_packages
+    }));
+  }
+  let scannedPatchRows = 0;
+  function chargePatchRows(count) {
+    scannedPatchRows += count;
+    if (scannedPatchRows > 100000) throw new CatalogError("Query exceeds database budget",422);
+  }
   const defaultPatchRoot = rootValues.patch;
-  rootValues.patch = async args => {
-    const order = args.order_by ?? [{id:"asc"}];
-    const simpleOrder = order.length === 1 && Object.keys(order[0]).length === 1 &&
-      ["asc","desc"].includes(order[0].id);
-    const idOnly = !args.where || !Object.keys(args.where).length ||
-      (Object.keys(args.where).length === 1 && Object.hasOwn(args.where,"id"));
+  const textWindows = new Map();
+  rootValues.patch = args => {
+    // Share the bounded result across aliases, not each intermediate keyset page.
+    if (!args.q) return patchWindow(args);
+    const key = JSON.stringify(args);
+    if (!textWindows.has(key)) textWindows.set(key, patchWindow(args));
+    return textWindows.get(key);
+  };
+  async function verifiedPatchWindow(args, reverse, index, ids, all = false) {
+    if (ids?.length === 0) return [];
+    const {limit, offset} = all ? {limit: Infinity, offset: 0} : pagination(args);
+    const scope = indexedPages(index, ids);
+    let pages = scope ? index.pages.filter(page => scope.has(page)) : index.pages;
+    if (args.package_name && (index.packages || index.packageBundles)) {
+      const postings = new Set(packagePages(index, args.package_name));
+      pages = pages.filter(page => postings.has(page));
+    }
+    if (all) checkPatchShardCount(pages.length);
+    if (pages.length) await ensureGraph();
+    const idOnly = onlyPatchIds(args.where);
+    const found = [];
+    for (const page of reverse ? pages.slice().reverse() : pages) {
+      let rows = await verifiedShard(page);
+      if (args.package_name) rows = rows.filter(row => row.packages.some(pkg => pkg.name === args.package_name));
+      if (args.where && idOnly) {
+        rows = rows.filter(row => matches({id: row.legacy_id}, args.where));
+      } else if (args.where) {
+        const batch = await joinPatches(rows, false);
+        await prepared(batch, args);
+        rows = rows.filter((_, i) => matches(batch[i], args.where));
+      }
+      found.push(...(reverse ? rows.slice().reverse() : rows));
+      if (found.length >= offset + limit) break;
+    }
+    return joinPatches(found.slice(offset, offset + limit));
+  }
+  async function patchWindow(args) {
+    const {simpleOrder, reverse, plan} = patchOptions(args);
+    if (plan) return patchPage(plan);
     const nameList = mandatoryIn(args.where ?? {}, ["name"]);
-    if (!args.q && !args.package_name && !args.bundle_id && !args.patch_ids &&
+    if (!catalog.rows && !args.q && !args.package_name && !args.bundle_id && !args.patch_ids &&
         !args.distinct_on?.length && simpleOrder && Array.isArray(nameList) &&
         nameList.every(name => typeof name === "string") &&
         catalog.manifest.files["patch-name-ids.json"]) {
@@ -905,7 +1161,10 @@ async function executeQuery(catalog, payload, options) {
       const index = await catalog.file("patch-name-ids.json");
       const ids = [...new Set(nameList.flatMap(name =>
         Object.hasOwn(index,name) ? index[name] : []))].sort((a,b)=>a-b);
-      const ordered = order[0].id === "desc" ? ids.slice().reverse() : ids;
+      if (!ids.length) return [];
+      if (await needsPatchVisibilityCheck())
+        return verifiedPatchWindow(args, reverse, await catalog.patchIndex(), ids);
+      const ordered = reverse ? ids.slice().reverse() : ids;
       const exactOnly = Object.keys(args.where).length === 1 &&
         Object.keys(args.where.name ?? {}).length === 1 &&
         (Object.hasOwn(args.where.name, "_eq") || Object.hasOwn(args.where.name, "_in"));
@@ -920,25 +1179,33 @@ async function executeQuery(catalog, payload, options) {
       for (let i = 0; i < ordered.length && matched.length < offset + limit; i += 12) {
         const batch = await loadPatches({patch_ids:ordered.slice(i,i+12)});
         await prepared(batch,args);
-        batch.sort((a,b)=>order[0].id==="desc" ? b.id-a.id : a.id-b.id);
+        batch.sort((a,b)=>reverse ? b.id-a.id : a.id-b.id);
         matched.push(...batch.filter(row=>matches(row,args.where)));
       }
       return selected(matched,args);
     }
-    if ((args.q || args.package_name) && (!args.where || !Object.keys(args.where).length) &&
+    const searchRecords = args.q && catalog.rows && !catalog.document?.patchIndexesAligned;
+    if (!searchRecords && (args.q || args.package_name) && (!args.where || !Object.keys(args.where).length) &&
         !args.bundle_id && !args.distinct_on?.length &&
         simpleOrder) {
       if (args.limit === 0) return [];
+      if (args.package_name && !args.q && await needsPatchVisibilityCheck())
+        return verifiedPatchWindow(args, reverse, await catalog.patchIndex());
       await ensureGraph();
       const {limit,offset} = pagination(args);
+      if (catalog.rows && !args.q) {
+        // D1 applies the exact package filter before paging in numeric ID order.
+        const page = await readPatchRows({package:args.package_name, limit, page_cursor:offset,
+          reverse, compact:true, include_unverified:true});
+        return joinPatches(page.rows);
+      }
       const found = [];
       let cursor = 0;
       let skipped = 0;
-      if (args.package_name && !args.q &&
-          catalog.manifest.files["patch-package-counts.json"]) {
+      if (args.package_name && !args.q && catalog.manifest.files["patch-package-counts.json"]) {
         const counts = (await catalog.file("patch-package-counts.json"))[args.package_name] ?? {};
         const pages = Object.keys(counts).sort();
-        if (order[0].id === "desc") pages.reverse();
+        if (reverse) pages.reverse();
         for (const page of pages) {
           if (skipped + counts[page] > offset) break;
           skipped += counts[page];
@@ -948,10 +1215,10 @@ async function executeQuery(catalog, payload, options) {
       // Patch shards are sorted by legacy ID. Walk forward or backward to
       // fetch only the requested window, keeping the same budgets.
       while (found.length < limit + offset - skipped) {
-        const page = await catalog.patchRows({ q:args.q ?? "",
+        const page = await readPatchRows({ q:args.q ?? "",
           package:args.package_name, page_cursor:cursor,
           page_count:1, include_unverified:true, bundle_rows:bundleRows,
-          reverse_pages:order[0].id === "desc" });
+          reverse_pages:reverse });
         found.push(...page.rows);
         if (page.next_cursor == null) break;
         cursor = page.next_cursor;
@@ -959,28 +1226,155 @@ async function executeQuery(catalog, payload, options) {
       const rows = await joinPatches(found);
       return selected(rows,{...args,offset:offset-skipped});
     }
-    if (idOnly && !args.q && !args.package_name &&
+    if (!catalog.rows && onlyPatchIds(args.where) && !args.q && !args.package_name &&
         !args.bundle_id && !args.distinct_on?.length && simpleOrder) {
-      const index = await catalog.file("patch-index.json");
+      if (args.limit === 0) return [];
+      const index = await catalog.patchIndex();
+      const verify = await needsPatchVisibilityCheck();
+      if (verify && (!index.patch_ids || !Object.keys(args.where ?? {}).length))
+        return verifiedPatchWindow(args, reverse, index);
       if (index.patch_ids) {
-        if (args.limit === 0) return [];
         const {limit,offset} = pagination(args);
-        const ids = Object.keys(index.patch_ids).map(Number)
-          .filter(id => matches({id},args.where ?? {})).sort((a,b)=>a-b);
-        if (order[0].id === "desc") ids.reverse();
+        const required = mandatoryIn(args.where, ["id"]);
+        const candidates = required ? [...new Set(required)].filter(id => Object.hasOwn(index.patch_ids, id)) :
+          Object.keys(index.patch_ids).map(Number);
+        const ids = candidates.filter(id => matches({id},args.where ?? {})).sort((a,b)=>a-b);
+        if (verify) return verifiedPatchWindow(args, reverse, index, ids);
+        if (reverse) ids.reverse();
         const rows = await loadPatches({patch_ids:ids.slice(offset,offset+limit)});
         return selected(rows,{...args,offset:0});
       }
     }
+    if (catalog.rows && (searchRecords || !args.q && !args.package_name && !args.bundle_id) &&
+        !args.patch_ids && !args.distinct_on?.length &&
+        simpleOrder && !containsKey(args.where, "patches") &&
+        !containsKey(args.where, "patches_aggregate")) {
+      if (args.limit === 0) return [];
+      await ensureGraph();
+      const {limit,offset} = pagination(args);
+      const where = args.where ?? {};
+      const scope = patchBundleScope(args);
+      if (scope.bundle_ids?.length === 0 || scope.bundle_fks?.length === 0) return [];
+      const idBound = op => {
+        const bounds = [];
+        function collect(cond) {
+          if (!cond || typeof cond !== "object") return;
+          if (Number.isFinite(cond.id?.[op])) bounds.push(cond.id[op]);
+          for (const nested of cond._and ?? []) collect(nested);
+          if (Array.isArray(cond._or) && cond._or.length === 1) collect(cond._or[0]);
+        }
+        collect(where);
+        if (!bounds.length) return undefined;
+        return op === "_gt" ? Math.max(...bounds) : Math.min(...bounds);
+      };
+      const matched = [];
+      let skipped = 0;
+      const pkg = args.package_name ?? indexedPackage(where);
+      const patchIds = mandatoryIn(where, ["id"]);
+      let minId = idBound("_gt"), maxId = idBound("_lt");
+      while (matched.length < limit) {
+        const page = await readPatchRows({
+          q: args.q, ...scope, package: pkg, patch_ids: patchIds, patch_names: nameList,
+          limit: 1000, compact: true, keyset: true,
+          min_id: minId, max_id: maxId, reverse, include_unverified: true
+        });
+        chargePatchRows(page.scanned ?? page.rows.length);
+        // Only the returned window belongs in the shared graph. Predicates on
+        // reverse relationships still hydrate their full scope through prepared().
+        const batch = Object.keys(where).length ? await joinPatches(page.rows, false) : page.rows;
+        await prepared(batch, args);
+        for (const [index, row] of batch.entries()) {
+          if (!matches(row, where) || skipped++ < offset) continue;
+          matched.push(page.rows[index]);
+          if (matched.length === limit) break;
+        }
+        if (page.next_cursor == null) break;
+        if (reverse) maxId = page.next_cursor;
+        else minId = page.next_cursor;
+      }
+      return joinPatches(matched);
+    }
     return defaultPatchRoot(args);
-  };
-  const defaultPatchAggregate = rootValues.patch_aggregate;
+  }
+  const fallbackPatchAggregate = rootValues.patch_aggregate;
+  const patchStatistics = new Map();
   rootValues.patch_aggregate = async args => {
+    // Only an explicit limit bounds both nodes and statistics. The default
+    // node page must not truncate the count when the limit is omitted.
+    if (args.limit != null) {
+      const rows = args.limit === 0 ? [] : await rootValues.patch(args);
+      return { aggregate: aggregate(rows).aggregate, nodes: () => rows };
+    }
+    const {plan} = patchOptions(args);
+    if (!plan) return indexedPatchAggregate(args, fallbackPatchAggregate);
+    const key = JSON.stringify(args);
+    let full;
+    const filtered = () => full ??= plan.statRows().then(rows => {
+      chargePatchRows(rows.length);
+      return aggregate(rows);
+    });
+    const statistic = async op => {
+      if (!patchStatistics.has(key)) patchStatistics.set(key, indexedPatchAggregate(args, filtered, plan));
+      const value = (await patchStatistics.get(key)).aggregate[op];
+      return typeof value === "function" ? value() : value;
+    };
+    return {
+      aggregate: {count:plan.count, ...Object.fromEntries(["min", "max", ...numericOperations]
+        .map(op => [op, () => statistic(op)]))},
+      nodes: () => patchPage(plan)
+    };
+  };
+  function visiblePatchStatistics(plan, exactName, fallback) {
+    let totals, squares;
+    const extrema = new Map();
+    const binary = (regexContext.getStore()?.compare ?? defaultComparator).profile === "C";
+    const statistic = async (op, field) => {
+      if (exactName != null && field !== "id") {
+        if (field === "name") return await plan.count() ? exactName : null;
+        return (await fallback()).aggregate[op]?.[field] ?? null;
+      }
+      if (definitions.patch[field] === "String") {
+        if (!extrema.has(field)) extrema.set(field, plan.extrema(field, binary, chargePatchRows));
+        return (await extrema.get(field))[op];
+      }
+      const summary = await (totals ??= plan.summary());
+      const count = summary["count_" + field];
+      if (!count) return null;
+      if (op === "min" || op === "max" || op === "sum") return summary[op + "_" + field];
+      if (op === "avg") return summary["sum_" + field] / count;
+      const centered = await (squares ??= plan.summary(summary));
+      return varianceStatistic(op, count, centered[field]);
+    };
+    return Object.fromEntries(["min", "max", ...numericOperations].map(op => [op,
+      Object.fromEntries(Object.entries(definitions.patch)
+        .filter(([, type]) => type === "Int" || type === "String" && (op === "min" || op === "max"))
+        .map(([field]) => [field, () => statistic(op, field)]))]));
+  }
+  async function indexedPatchAggregate(args, defaultPatchAggregate, plan) {
     const exactName = args.where?.name?._eq;
-    if (typeof exactName === "string" && Object.keys(args).length === 1 &&
-        Object.keys(args.where).length === 1 &&
-        Object.keys(args.where.name).length === 1 &&
-        catalog.manifest.files["patch-name-ids.json"]) {
+    const byName = typeof exactName === "string" && Object.keys(args).length === 1 &&
+      Object.keys(args.where).length === 1 && Object.keys(args.where.name).length === 1 &&
+      catalog.manifest.files["patch-name-ids.json"];
+    const unfiltered = !Object.keys(args).length;
+    const all = unfiltered && catalog.manifest.files["patch-statistics.json"];
+    if ((unfiltered || byName) && await needsPatchVisibilityCheck()) return {
+      aggregate: async () => {
+        let ids;
+        if (byName) {
+          const names = await catalog.file("patch-name-ids.json");
+          if (!Object.hasOwn(names, exactName) || !names[exactName].length) return aggregate([]).aggregate;
+          ids = names[exactName];
+        }
+        const index = await catalog.patchIndex();
+        return aggregate(await verifiedPatchWindow(args, false, index, ids, true)).aggregate;
+      },
+      nodes: () => rootValues.patch(args)
+    };
+    // Older publications can have equal counts but different visible rows. Only reuse
+    // snapshot statistics when the publisher compared the entire public inventory.
+    if (plan && (all || byName) && !catalog.document?.patchIndexesAligned)
+      return {aggregate: visiblePatchStatistics(plan, byName ? exactName : null, defaultPatchAggregate)};
+    if (byName) {
       const index = await catalog.file("patch-name-ids.json");
       const ids = Object.hasOwn(index,exactName) ? index[exactName] : [];
       let fallback;
@@ -1018,7 +1412,7 @@ async function executeQuery(catalog, payload, options) {
         }
       },nodes:()=>rootValues.patch(args)};
     }
-    if (!Object.keys(args).length && catalog.manifest.files["patch-statistics.json"]) {
+    if (all) {
       const stats = await catalog.file("patch-statistics.json");
       const locale = String(catalog.regexLocale ?? site.postgres_locale ?? "en_US.utf8")
         .toLowerCase().replace(/[-_.]/g,"");
@@ -1042,7 +1436,7 @@ async function executeQuery(catalog, payload, options) {
       }}, nodes:()=>rootValues.patch({}) };
     }
     return defaultPatchAggregate(args);
-  };
+  }
   rootValues.release = rootValues.bundle;
   rootValues.catalog_generation = () => catalog.manifest.generation;
   rootValues.historical_releases = args => {
@@ -1054,16 +1448,16 @@ async function executeQuery(catalog, payload, options) {
   for (const [root,kind] of Object.entries({historical_bundles:"bundle",historical_patches:"patch",
     historical_packages:"package",historical_patch_packages:"patch_package"}))
     rootValues[root] = args => {
-      if (!catalog.rows) throw new CatalogError("Historical archive requires the D1 backend",503);
-      return catalog.rows(kind,{...args,include_archived:true});
+      if (!catalog.historicalRows) throw new CatalogError("Historical archive requires the D1 backend",503);
+      return catalog.historicalRows(kind,args,{graphRow,prepared,mandatoryIn});
     };
   rootValues.historical_apps = async args => {
     if (!catalog.rows) throw new CatalogError("Historical archive requires the D1 backend",503);
-    return (await catalog.rows("app",{...args,include_archived:true})).map(({__kind,__archived,...row})=>row);
+    return (await catalog.rows("app",{...args,include_archived:true,allowZeroLimit:true})).map(({__kind,__archived,...row})=>row);
   };
   rootValues.historical_sources = args => {
     if (!catalog.rows) throw new CatalogError("Historical archive requires the D1 backend",503);
-    return catalog.rows("history_source",args);
+    return catalog.rows("history_source",{...args,allowZeroLimit:true});
   };
   for (const kind of Object.keys(definitions)) {
     rootValues[kind + "_stream"] = async (args, info) => {
@@ -1085,7 +1479,7 @@ async function executeQuery(catalog, payload, options) {
       }
       // WITH TIES may return more rows than batch_size. Charge the full batch
       // before GraphQL expands its nested relationships.
-      enforceComplexity(document, operation, variables.coerced, {[key]:batch.data.length});
+      checkedOperationFields(document, operation, variables.coerced, {[key]:batch.data.length});
       if (batch.cursor) { streamState.cursor[key] = batch.cursor; streamState.empty = false; }
       return batch.data;
     };
@@ -1100,12 +1494,13 @@ async function executeQuery(catalog, payload, options) {
       if (info.parentType.name === "historical_release" && field === "document")
         return catalog.historyDocument(source.id,args);
       if (source?.__archived && catalog.historicalField) {
-        const resolved = await catalog.historicalField(source,args,info);
+        const resolved = await catalog.historicalField(source,args,info,{aggregate,selectRows,graphRow,prepared});
         if (resolved.handled) return resolved.value;
         return source[field];
       }
+      if (source?.__kind === "bundle" && field === "patch_count") await checkCounts([source]);
       if (source?.__kind === "bundle" && field === "description") {
-        if (descriptionsPromise) return source.description;
+        if (useD1Inventory || descriptionsPromise) return source.description;
         const shard = "graphql-descriptions/" + Math.floor(source.id / 400) + ".json";
         if (catalog.manifest.files[shard])
           return (await catalog.file(shard))[source.catalog_id] ?? null;
@@ -1128,8 +1523,9 @@ async function executeQuery(catalog, payload, options) {
             await loadPatches({where:{_and:[args.where ?? {}, {source_fk:{_eq:source.id}}]}},
                               undefined, undefined, "bundle");
           rows = source.bundles;
-        } else rows = source[relation];
-        return isAggregate ? aggregate(await prepared(rows, args), args) : selected(rows, args);
+        } else rows = typeof source[relation] === "function" ? await source[relation]() : source[relation];
+        return isAggregate ? aggregate(await prepared(rows, args), args,
+          relation === "bundles" ? checkAggregate : null) : selected(rows, args);
       }
       const value = source?.[field];
       return typeof value === "function" ? value(args) : value;

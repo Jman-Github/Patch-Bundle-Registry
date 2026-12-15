@@ -147,8 +147,8 @@ class PatchDisplayNameTest {
                 ?: System.getenv("JAVA_HOME_21_X64") ?: System.getProperty("java.home")
             val javaExecutable = File(workerHome,"bin/" + if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java")
             val process = ProcessBuilder(javaExecutable.path,"-cp",
-                installed.getValue("classpath").jsonPrimitive.content + File.pathSeparator + artifact.absolutePath,
-                source.path,artifact.absolutePath).redirectError(File(probe,"errors.txt")).redirectOutput(output).start()
+                installed.getValue("classpath").jsonPrimitive.content, source.path, artifact.absolutePath)
+                .restrictWorkerEnvironment().redirectError(File(probe,"errors.txt")).redirectOutput(output).start()
             try {
                 assertTrue(process.waitFor(60,java.util.concurrent.TimeUnit.SECONDS),"Upstream inventory timed out")
                 assertEquals(0,process.exitValue(),File(probe,"errors.txt").readText())

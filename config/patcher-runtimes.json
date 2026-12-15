@@ -499,12 +499,24 @@
       "fallback": true
     },
     {
-      "id": "morphe-latest",
+      "id": "morphe-2-8-2",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "app.morphe:morphe-patcher:2.8.2",
       "dependencies": [
         "app.morphe:morphe-patcher:2.8.2",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-latest",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "io.github.morpheapp:morphe-patcher:2.9.0",
+      "dependencies": [
+        "io.github.morpheapp:morphe-patcher:2.9.0",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": ">1.2.0",

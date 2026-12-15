@@ -47,6 +47,39 @@ def test_incremental_checkpoint_uploads_only_changed_content_and_complete_manife
     assert json.loads((folder / "one.json").read_bytes()) == {"one": 3}
 
 
+@pytest.mark.parametrize("rename", [False, True])
+def test_successive_checkpoints_keep_the_first_numbered_release(tmp_path, monkeypatch, rename):
+    from test_cloudflare_catalog import archive, db, fixture, release
+
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    fixture(tmp_path)
+    path = tmp_path / "internal/cache/history/archive.json"
+    original, = archive(tmp_path, [release(1, id=None)])["releases"].values()
+    db.build_database(tmp_path)
+    memory.publish()
+    document = memory.document(memory.active())
+
+    def interrupt(page):
+        pending = archive(tmp_path, page)["releases"]
+        memory.checkpoint()
+        memory.download_catalog(document, refresh_inputs=True)
+        memory.restore_checkpoint()
+        restored = json.loads(path.read_bytes())["releases"]
+        assert restored == pending
+        return restored
+
+    first = interrupt([release(1)])
+    assert first[original["id"]]["upstream_id"] == "1"
+    if rename:
+        interrupt([release(1, tag_name="renamed")])
+    current = release(2, tag_name="v1")
+    restored = interrupt([current])
+    assert restored[original["id"]]["availability"] == "unavailable"
+    assert {row["upstream_id"] for row in restored.values()} == {"1", "2"}
+    assert archive(tmp_path, [current])["releases"] == restored
+
+
 def test_interrupted_upload_does_not_replace_complete_checkpoint(tmp_path, monkeypatch):
     memory, folder = setup(tmp_path, monkeypatch)
     memory.checkpoint()
@@ -184,7 +217,7 @@ def test_checkpoint_preserves_remote_index_when_only_local_backup_survives(tmp_p
     memory.checkpoint()
     original = memory.objects.copy()
     index.unlink()
-    with pytest.raises(ValueError, match="releases.json"):
+    with pytest.raises(ValueError, match=r"releases\.json"):
         memory.checkpoint()
     assert memory.objects == original
     assert history_files.read_index(index) == observations

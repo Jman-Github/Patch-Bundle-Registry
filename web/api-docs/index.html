@@ -66,7 +66,7 @@
             const specResponse = await fetch(specUrl);
             if (!specResponse.ok) throw new Error("The OpenAPI document is unavailable");
             const spec = await specResponse.json();
-            if (config.explorer_api) spec.servers = [{ url: api }];
+            if (api) spec.servers = [{ url: new URL("/", api).href.replace(/\/$/, "") }];
             const accessibleOperations = () => ({
                 wrapComponents: {
                     // Keep the path as text inside the operation's disclosure button.

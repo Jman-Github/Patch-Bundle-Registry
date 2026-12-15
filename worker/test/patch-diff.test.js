@@ -87,6 +87,23 @@ test("Option descriptions only change the diff when their displayed text changes
     assert.deepEqual(comparePatchLists([after],[edited]).changed[0].fields, ["options"]);
 });
 
+test("A new key matching the existing option name does not change a release", () => {
+    const option = {name: "versionCode", type: "kotlin.String", required: true, default: "2147483647",
+        values: {Highest: "2147483647", Lowest: "1"}};
+    const withOption = value => patch("Change version code", {options: [value]});
+    const before = withOption(option);
+    const keyed = Object.freeze({...option, key: "versionCode"});
+    const after = withOption(keyed);
+    const unchanged = {added: [], removed: [], changed: []};
+    assert.deepEqual(comparePatchLists([before], [after]), unchanged);
+    assert.deepEqual(comparePatchLists([after], [before]), unchanged);
+    for (const edit of [{key: "other"}, {name: "renamed"}, {title: "Version code"},
+        {type: "kotlin.Int"}, {default: "1"}]) {
+        const edited = withOption({...keyed, ...edit});
+        assert.deepEqual(comparePatchLists([after], [edited]).changed, [{before: after, after: edited, fields: ["options"]}]);
+    }
+});
+
 test("Option comparison ignores invalid entries and blank descriptions", () => {
     const option = {key:"logo",title:"Logo",default:null};
     const before = patch("Logo", {options:[option]});

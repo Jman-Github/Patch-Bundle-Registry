@@ -30,6 +30,8 @@ export function patchCompatibility(patch) {
 
 function optionSignature(option) {
     const { description: rawDescription, ...fields } = option;
+    // Older ReVanced checkpoints stored the name without its identical key.
+    if (typeof fields.key === "string" && fields.key === fields.name) delete fields.key;
     const description = formatPatchDescription(rawDescription);
     if (description) fields.description = description;
     return JSON.stringify(canonical(fields));

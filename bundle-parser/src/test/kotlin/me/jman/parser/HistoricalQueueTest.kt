@@ -320,6 +320,43 @@ class HistoricalQueueTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun `verified checkpoints with stale options are queued only once`() {
+        try {
+            val folder = entry("options", null, null, true)
+            val patches = File(folder, "options-stable-patches-list.json")
+            patches.writeText("""{"version":"v1","patches":[{"name":"Patch","options":[{"name":""}]}],"metadata_schema_version":$PATCH_METADATA_SCHEMA_VERSION}""")
+            val marker = File(folder, "options-stable-extraction.json")
+            val record = Json.decodeFromString<ExtractionRecord>(marker.readText()).copy(patch_list_hash = sha256(patches))
+            marker.writeText(Json.encodeToString(record.copy(completeness_version = 4)))
+            assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+            marker.writeText(Json.encodeToString(record.copy(completeness_version = 5)))
+            assertEquals(emptyList(), historicalCandidates(directory, 1, "runtime"))
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `history distinguishes patcher 21 aliases from native patcher 22 names`() {
+        try {
+            val folder = entry("named", null, null, true)
+            val patches = File(folder, "named-stable-patches-list.json")
+            patches.writeText("""{"version":"v1","patches":[{"name":"Patch","options":[{"name":"appIcon"}]}],
+                "metadata_schema_version":$PATCH_METADATA_SCHEMA_VERSION}""")
+            val marker = File(folder, "named-stable-extraction.json")
+            val record = Json.decodeFromString<ExtractionRecord>(marker.readText()).copy(patch_list_hash = sha256(patches))
+            fun candidates(runtime: String, version: Int): List<File> {
+                marker.writeText(Json.encodeToString(record.copy(runtime = runtime, completeness_version = version)))
+                return historicalCandidates(directory, 1, "runtime")
+            }
+            val legacy = "app.revanced:revanced-patcher:21.1.0-dev.5"
+            assertEquals(listOf(folder), candidates(legacy, 4))
+            assertEquals(emptyList(), candidates(legacy, 5))
+            val modern = "app.revanced:patcher-jvm:22.1.0-dev.1"
+            assertEquals(listOf(folder), candidates(legacy, 3))
+            assertEquals(emptyList(), candidates(modern, 3))
+            assertEquals(listOf(folder), candidates(modern, 4))
+            assertEquals(emptyList(), candidates(modern, 5))
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun `old Morphe and legacy compatibility metadata is refreshed once`() {
         for (family in listOf("Morphe:V1", "ReVanced:v21", "ReVanced:v22")) {
             val folder = entry("schema", null, null, true)

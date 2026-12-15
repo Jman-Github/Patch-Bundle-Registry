@@ -36,6 +36,21 @@ internal fun workerJavaHome(): String =
         ?: System.getenv("JAVA_HOME_21_X64")?.takeIf(String::isNotBlank)
         ?: System.getProperty("java.home")
 
+internal fun normalizedWorkerJavaHome(): String {
+    val home = workerJavaHome()
+    val directory = File(home)
+    return if (directory.exists()) runCatching { directory.canonicalPath }.getOrDefault(home) else home
+}
+
+internal fun defaultRuntimeConfigFile(): File =
+    System.getProperty("catalog.runtime.config")?.let(::File)
+        ?: File(catalogProjectRoot(), "config/patcher-runtimes.json")
+
+internal fun defaultRuntimeManifestFile(): File =
+    System.getProperty("catalog.runtime.manifest")?.let(::File)
+        ?: File("build", "runtime-classpaths.json").takeIf(File::isFile)
+        ?: File(catalogProjectRoot(), "bundle-parser/build/runtime-classpaths.json")
+
 internal fun workerFailure(error: Throwable): Pair<String, String> {
     val chain = generateSequence(error) { it.cause }.take(10).toList()
     val status = when {

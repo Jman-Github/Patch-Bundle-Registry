@@ -22,12 +22,13 @@ const classes = {
   xdigit: c => /^[a-f0-9]$/i.test(c)
 };
 function similarPattern(pattern) {
-  let out = "(?:", bracket = false, quotes = 0;
+  let out = "(?:", bracket = false, bracketStart = -1, quotes = 0, depth = 0;
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
     if (c === "\\") {
       if (++i === pattern.length) fail("incomplete SIMILAR escape");
       if (pattern[i] === '"' && !bracket) {
+        if (depth !== 0) fail("unclosed group");
         if (++quotes > 2) fail("SIMILAR TO permits at most two escape-double-quote separators");
         out += ")(?:";
       } else out += "\\" + pattern[i];
@@ -35,14 +36,21 @@ function similarPattern(pattern) {
       const end = pattern.indexOf(pattern[i+1]+"]",i+2);
       if (end < 0) fail("unclosed bracket element");
       out += pattern.slice(i,end+2); i = end+1;
-    } else if (c === "[") { bracket = true; out += c; }
-    else if (c === "]") { bracket = false; out += c; }
+    } else if (!bracket && c === "[") {
+      bracket = true;
+      bracketStart = pattern[i+1] === "^" ? i + 2 : i + 1;
+      out += c;
+    } else if (bracket && c === "]" && i > bracketStart) { bracket = false; out += c; }
     else if (bracket) out += c;
     else if (c === "%") out += ".*";
     else if (c === "_") out += ".";
-    else if (c === "(") out += "(?:";
-    else out += ".^$".includes(c) ? "\\" + c : c;
+    else if (c === "(") { depth++; out += "(?:"; }
+    else if (c === ")") {
+      if (--depth < 0) fail("unbalanced parentheses");
+      out += ")";
+    } else out += ".^$".includes(c) ? "\\" + c : c;
   }
+  if (depth !== 0) fail("unclosed group");
   return "\\A(?:" + out + "))\\Z";
 }
 class Parser {
@@ -67,15 +75,21 @@ class Parser {
     }
     // BRE's grouping and bounds are escaped, while + ? | are ordinary.
     if (this.mode === "b") {
-      let converted = "", bracket = false;
+      let converted = "", bracket = false, bracketStart = -1;
       for (let i = 0; i < pattern.length; i++) {
         const c = pattern[i];
         if (c === "\\" && !bracket) {
           const next = pattern[++i]; if (next === undefined) fail("trailing escape");
           converted += "(){}".includes(next) ? next : "\\" + next;
+        } else if (bracket && c === "[" && ":.=".includes(pattern[i+1] ?? "")) {
+          const end = pattern.indexOf(pattern[i+1]+"]",i+2);
+          if (end < 0) fail("unclosed bracket element");
+          converted += pattern.slice(i,end+2); i = end+1;
         } else {
-          if (c === "[") bracket = true;
-          if (c === "]") bracket = false;
+          if (!bracket && c === "[") {
+            bracket = true;
+            bracketStart = pattern[i+1] === "^" ? i + 2 : i + 1;
+          } else if (bracket && c === "]" && i > bracketStart) bracket = false;
           const ordinary = !bracket && ("()+?|{}".includes(c) ||
             (c === "^" && i !== 0 && pattern.slice(i-2,i) !== "\\(") ||
             (c === "$" && i !== pattern.length-1 && pattern.slice(i+1,i+3) !== "\\)") ||
@@ -285,6 +299,49 @@ function capturesWithin(node) {
   ];
   return node.captureIndexes;
 }
+function lengthBounds(node) {
+  if (!node.lengthBounds) {
+    switch (node.type) {
+      case "literal": case "dot": case "class":
+        node.lengthBounds = [1, 1]; break;
+      case "anchor": case "look":
+        node.lengthBounds = [0, 0]; break;
+      case "capture":
+        node.lengthBounds = lengthBounds(node.node); break;
+      case "seq": {
+        let min = 0, max = 0;
+        for (const child of node.nodes) {
+          const [cMin, cMax] = lengthBounds(child);
+          min += cMin;
+          max = max === Infinity || cMax === Infinity ? Infinity : max + cMax;
+        }
+        node.lengthBounds = [min, max]; break;
+      }
+      case "alt": {
+        let min = Infinity, max = 0;
+        for (const child of node.nodes) {
+          const [cMin, cMax] = lengthBounds(child);
+          if (cMin < min) min = cMin;
+          if (cMax > max) max = cMax;
+        }
+        node.lengthBounds = [min === Infinity ? 0 : min, max]; break;
+      }
+      case "repeat": {
+        const [cMin, cMax] = lengthBounds(node.node);
+        // A zero repeat or zero-width child consumes nothing, even for an
+        // unbounded counterpart. Multiplying zero by Infinity produces NaN.
+        node.lengthBounds = [
+          node.min === 0 ? 0 : node.min * cMin,
+          node.max === 0 || cMax === 0 ? 0 : node.max * cMax
+        ];
+        break;
+      }
+      default:
+        node.lengthBounds = [0, Infinity];
+    }
+  }
+  return node.lengthBounds;
+}
 function resetCaptures(state,node) {
   const indexes = capturesWithin(node);
   if (!indexes.some(index => Object.hasOwn(state.captures,index))) return state;
@@ -337,9 +394,14 @@ function testPattern(parsed, value, budget, locale) {
         let found = false;
         if (node.kind.endsWith("Ahead") || node.kind === "ahead")
           found = !run(node.node,state).next().done;
-        else for (let start = 0; start <= pos && !found; start++)
-          for (const next of run(node.node,{...state,pos:start}))
-            if (next.pos === pos) { found = true; break; }
+        else {
+          const [minLen, maxLen] = lengthBounds(node.node);
+          const minStart = maxLen === Infinity ? 0 : Math.max(0, pos - maxLen);
+          const maxStart = pos - minLen;
+          for (let start = minStart; start <= maxStart && !found; start++)
+            for (const next of run(node.node,{...state,pos:start}))
+              if (next.pos === pos) { found = true; break; }
+        }
         if (found !== node.kind.startsWith("not")) yield state;
         return;
       }

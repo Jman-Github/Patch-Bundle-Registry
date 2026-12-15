@@ -12,11 +12,10 @@ package com.android.tools.smali.dexlib2.immutable.reference;
 
 import com.android.tools.smali.dexlib2.base.reference.BaseMethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
-import com.android.tools.smali.dexlib2.immutable.util.CharSequenceConverter;
-import com.android.tools.smali.util.ImmutableUtils;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.List;
 
 public class ImmutableMethodReference extends BaseMethodReference implements ImmutableReference {
@@ -37,20 +36,22 @@ public class ImmutableMethodReference extends BaseMethodReference implements Imm
     ) {
         this.definingClass = definingClass;
         this.name = name;
-        this.parameters = CharSequenceConverter.immutableStringList(parameters);
+        // Older Smali utilities return Guava types, changing their JVM method descriptors.
+        List<String> types = new ArrayList<>();
+        if (parameters != null) {
+            for (CharSequence parameter : parameters) types.add(parameter.toString());
+        }
+        this.parameters = List.copyOf(types);
         this.returnType = returnType;
     }
 
     public ImmutableMethodReference(
         @Nonnull String definingClass,
         @Nonnull String name,
-        @Nullable List<String> parameters,
+        @Nullable List<? extends CharSequence> parameters,
         @Nonnull String returnType
     ) {
-        this.definingClass = definingClass;
-        this.name = name;
-        this.parameters = ImmutableUtils.nullToEmptyList(parameters);
-        this.returnType = returnType;
+        this(definingClass, name, (Iterable<? extends CharSequence>) parameters, returnType);
     }
 
     @Nonnull

@@ -36,7 +36,7 @@ class PatcherRuntimeSelectionTest {
 
     @Test fun shippedMorpheTriesDeclaredRuntimeThenNewestToOldest() {
         val config = shipped()
-        val newestFirst = listOf("morphe-latest", "morphe-2-8-1", "morphe-2-8-0", "morphe-2-7-0", "morphe-2-6-0",
+        val newestFirst = listOf("morphe-latest", "morphe-2-8-2", "morphe-2-8-1", "morphe-2-8-0", "morphe-2-7-0", "morphe-2-6-0",
             "morphe-2-5-0", "morphe-2-4-0", "morphe-2-3-0", "morphe-2-2-0", "morphe-2-1-0", "morphe-2-0-1",
             "morphe-2-0-0", "morphe-1-15-1", "morphe-1-15-0", "morphe-1-14-1", "morphe-1-14-0",
             "morphe-1-13-0", "morphe-1-12-0", "morphe-1-11-0", "morphe-1-10-0", "morphe-1-9-0", "morphe-1-8-0",
@@ -56,8 +56,8 @@ class PatcherRuntimeSelectionTest {
             "1.15.1" to "morphe-1-15-1", "2.0.0" to "morphe-2-0-0", "2.0.1" to "morphe-2-0-1",
             "2.1.0" to "morphe-2-1-0", "2.2.0" to "morphe-2-2-0", "2.3.0" to "morphe-2-3-0",
             "2.4.0" to "morphe-2-4-0", "2.5.0" to "morphe-2-5-0", "2.6.0" to "morphe-2-6-0",
-            "2.7.0" to "morphe-2-7-0", "2.8.0" to "morphe-2-8-0", "2.8.1" to "morphe-2-8-1",
-            "2.8.2" to "morphe-latest", "1.16.0" to "morphe-latest", "2.9.0" to "morphe-latest")
+            "2.7.0" to "morphe-2-7-0", "2.8.0" to "morphe-2-8-0", "2.8.1" to "morphe-2-8-1", "2.8.2" to "morphe-2-8-2",
+            "1.16.0" to "morphe-latest", "2.9.0" to "morphe-latest", "2.10.0" to "morphe-latest")
         for ((declaration, first) in preferred) {
             assertEquals(listOf(first) + newestFirst.filter { it != first },
                 selectRuntimes(config, "Morphe:V1", declaration).map { it.id })

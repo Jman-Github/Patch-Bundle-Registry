@@ -1,5 +1,5 @@
-import {CatalogError, canonicalBundleType, selectRows} from "../../shared/catalog.js";
-import {catalogIdColumn} from "./d1-catalog.js";
+import {CatalogError, canonicalBundleType, mayHaveInternalPatches, packageQueryMatcher, selectRows} from "../../shared/catalog.js";
+import {bundleFamilyColumn, catalogIdColumn} from "./d1-catalog.js";
 import {latestReleaseIds} from "../../shared/site.js";
 
 // App browsing reads filtered D1 relationships, never the full R2 bundle/app indexes.
@@ -15,8 +15,9 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     " AND COALESCE(json_extract(b.data,'$.availability'),'available')<>'unavailable'";
   const equal = (expression,value) => {filter+=" AND "+expression+"=?";bindings.push(value);};
   if (packageName !== null) equal("a.record_key",packageName);
-  for (const field of ["ecosystem","bundle_type","version","metadata_status"]) if (params.has(field))
-    equal("json_extract(b.data,'$."+field+"')",field==="bundle_type"?canonicalBundleType(params.get(field)):params.get(field));
+  for (const field of ["ecosystem","version","metadata_status"]) if (params.has(field))
+    equal("json_extract(b.data,'$."+field+"')",params.get(field));
+  if (params.has("bundle_type")) equal(bundleFamilyColumn("b"),canonicalBundleType(params.get("bundle_type")));
   if (params.get("include_unverified") !== "true") equal("json_extract(b.data,'$.metadata_status')","verified");
   if (release === "latest") {
     const fields=["catalog_id","source_id","created_at","channels","is_latest"];
@@ -41,17 +42,24 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     filter+=" AND (json_extract(ref.value,'$.unrestricted')=1 OR EXISTS("+
       "SELECT 1 FROM json_each(ref.value,'$.versions') WHERE value=?))";bindings.push(version);
   }
-  for (const term of q.toLowerCase().trim().split(/\s+/).filter(Boolean)) {
-    if (!/^[\x00-\x7f]*$/.test(term)) continue;
-    const text="COALESCE(json_extract(a.data,'$.app_name'),'')||' '||json_extract(a.data,'$.package_name')";
-    filter+=" AND (instr(lower("+text+"),?)>0 OR "+text+" GLOB '*[^ -~]*')";
-    bindings.push(term);
+  const terms = [...new Set(q.toLowerCase().trim().split(/\s+/).filter(Boolean))];
+  const asciiTerms = terms.filter(item => /^[\x00-\x7f]*$/.test(item)).slice(0, 16);
+  const appText = "COALESCE(json_extract(a.data,'$.app_name'),'')||' '||json_extract(a.data,'$.package_name')";
+  if (asciiTerms.length) {
+    for (const term of asciiTerms) {
+      filter += " AND (instr(lower(" + appText + "),?)>0 OR " + appText + " GLOB '*[^ -~]*')";
+      bindings.push(term);
+    }
+  } else if (terms.length) {
+    filter += " AND " + appText + " GLOB '*[^ -~]*'";
   }
   // SQL lower() is ASCII-only. Version matching below uses exact JS semantics
   // through a bounded projection whenever a package/version query is supplied.
+  const legacy = await catalog.legacyAppIndex();
   const links = "SELECT a.record_key AS app_key,json_extract(a.data,'$.package_name') AS package_name,"+
     "json_extract(a.data,'$.app_name') AS app_name,json_extract(a.data,'$.icon_url') AS icon_url,"+
     "json_extract(a.data,'$.metadata_source') AS metadata_source,ref.value AS reference,"+
+    (legacy ? "json_extract(b.data,'$.bundle_type') AS bundle_type," : "")+
     "json_extract(b.data,'$.source_id') AS source_id,json_extract(b.data,'$.metadata_status') AS metadata_status "+
     // Keep json_each before its keyed joins: reordering b before ref scans every
     // bundle for every app and times out once the historical catalog grows.
@@ -59,19 +67,30 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     "CROSS JOIN catalog_records b ON b.kind='bundle' AND b.record_key=json_extract(ref.value,'$.bundle_id') "+
     "CROSS JOIN catalog_records s ON s.kind='source' AND s.record_key=json_extract(b.data,'$.source_id') "+
     "WHERE a.kind='app' AND "+filter;
-  const terms=q.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const [packagePart,exactVersion]=packageQuery.toLowerCase().split("@",2);
+  const matchesPackage = packageQueryMatcher(packageQuery);
   let summaries;
-  if (packageQuery || bundlesOnly) {
+  if (legacy || packageQuery.trim() || bundlesOnly) {
     const rows=(await catalog.db.prepare("WITH links AS ("+links+") SELECT * FROM links ORDER BY app_key")
       .bind(...bindings).all()).results;
+    const candidates = new Map();
+    const matches = (row, ref) => matchesPackage(row.package_name, row.app_name, ref.versions ?? [], ref.unrestricted);
+    // Legacy references are a superset. Narrow the patch lookup first, then
+    // recheck both selectors after removing internal versions and wildcards.
+    for (const row of rows) {
+      row.reference = JSON.parse(row.reference);
+      if (legacy && mayHaveInternalPatches(row.bundle_type) && matches(row, row.reference) &&
+          terms.every(term => (row.app_name + " " + row.package_name).toLowerCase().includes(term))) {
+        const id = row.reference.bundle_id;
+        candidates.set(id, {id, bundle_type: row.bundle_type});
+      }
+    }
+    const verified = await catalog.bundleInventory([...candidates.values()]);
     const grouped=new Map();
     for (const row of rows) {
-      const reference=JSON.parse(row.reference), nameMatches=row.package_name.toLowerCase().includes(packagePart);
-      const versions=reference.versions??[];
-      if (packageQuery && !(exactVersion!==undefined ? nameMatches &&
-        (!exactVersion || reference.unrestricted || versions.some(v=>String(v).toLowerCase()===exactVersion)) :
-        nameMatches || versions.some(v=>String(v).toLowerCase().includes(packagePart)))) continue;
+      const prior = row.reference, apps = verified.get(prior.bundle_id)?.apps;
+      const reference = apps ? apps.get(row.package_name) : prior;
+      if (!reference || !matches(row, reference) ||
+          (version && !reference.unrestricted && !reference.versions.includes(version))) continue;
       if (!grouped.has(row.app_key)) grouped.set(row.app_key,{...row,references:[]});
       grouped.get(row.app_key).references.push({...reference,source_id:row.source_id,metadata_status:row.metadata_status});
     }
@@ -95,7 +114,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   summaries=summaries.filter(row=>/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(row.package_name) &&
     terms.every(term=>(row.app_name+" "+row.package_name).toLowerCase().includes(term)))
     .sort((a,b)=>a.app_name.localeCompare(b.app_name)||a.package_name.localeCompare(b.package_name));
-  const clean=row=>{const {app_key,reference,references,source_id,metadata_status,...rest}=row;return rest;};
+  const clean=row=>{const {app_key,reference,references,source_id,metadata_status,bundle_type,...rest}=row;return rest;};
   if (packageName !== null) {
     const app=summaries[0];
     if (!app) throw new CatalogError("App not found",404);
@@ -109,7 +128,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     const candidates=(await catalog.db.prepare("SELECT "+projection+" AS data FROM catalog_records b WHERE kind='bundle' AND "+
       catalog.visible("b")+" AND "+catalogIdColumn("bundle","b")+" IN (SELECT value FROM json_each(?))")
       .bind(JSON.stringify(ids)).all()).results.map(item=>{const row=JSON.parse(item.data);return {...row,id:row.catalog_id};});
-    const page=selectRows(candidates,args);
+    const page=selectRows(candidates.map(row=>catalog.checkedBundle(row)),args);
     // Hydrate the selected page with one bundle batch and one source batch.
     const bundles=await catalog.hydratedBundles(page.data.map(row=>row.id));
     page.data=page.data.map(row=>{

@@ -28,11 +28,12 @@ internal fun processDirectories(
                 val directory = directories[dispatched++]
                 completion.submit(java.util.concurrent.Callable {
                     try { process(directory) }
-                    catch (error: Exception) {
+                    catch (error: Throwable) {
                         if (error is InterruptedException) {
                             Thread.currentThread().interrupt()
                             throw error
                         }
+                        if (error is VirtualMachineError) throw error
                         Logger.error("Failed processing ${directory.name}: ${error.javaClass.simpleName}")
                     }
                     Unit

@@ -4,6 +4,13 @@ import { createPostgresMatcher } from "../src/postgres-regex.js";
 
 const check = (value, pattern, expected = true, operator = "_regex") =>
   assert.equal(createPostgresMatcher()(value,pattern,operator),expected,JSON.stringify({value,pattern,operator}));
+test("lookbehind treats zero repetitions of an unbounded group as empty", () => {
+  check("b","(?<=(?:a*){0})b");
+  check("ab","(?<!(?:a+){0,0})b",false);
+  check("bb","(?<=(?:a*){0}b)b");
+  check("b","(?<=(?:a*){0}b)b",false);
+});
+
 test("PostgreSQL ARE backreferences, lookaround, word boundaries and escapes", () => {
   check("bb","([bc])\\1"); check("bc","([bc])\\1",false);
   check("word word","(\\w+) \\1");

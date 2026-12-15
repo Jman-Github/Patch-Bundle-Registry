@@ -5,7 +5,7 @@ import re
 import shutil
 
 try:
-    from scripts.app_catalog import build_apps
+    from scripts.app_catalog import build_apps, bundle_packages
     from scripts.catalog_records import encode
     from scripts.extraction_policy import is_internal_patch
     from scripts.git_hosts import (
@@ -18,10 +18,11 @@ try:
     )
     from scripts.historical_cache import load_history_indexes
     from scripts.history_files import write_history_indexes, write_index
+    from scripts.release_assets import canonical_bundle_type
     from scripts.release_cache import checkpoint_paths, valid_page_entries
     from scripts.source_policy import legacy_channel_inputs, source_channels
 except ModuleNotFoundError:
-    from app_catalog import build_apps
+    from app_catalog import build_apps, bundle_packages
     from catalog_records import encode
     from extraction_policy import is_internal_patch
     from git_hosts import (
@@ -34,6 +35,7 @@ except ModuleNotFoundError:
     )
     from historical_cache import load_history_indexes
     from history_files import write_history_indexes, write_index
+    from release_assets import canonical_bundle_type
     from release_cache import checkpoint_paths, valid_page_entries
     from source_policy import legacy_channel_inputs, source_channels
 
@@ -164,6 +166,10 @@ def clean_inputs(root):
         for key, row in archive["releases"].items()
         if row["source_url"].lower() in configured
     }
+    if "rollback" in archive:
+        scans = archive["rollback"]["scans"]
+        for url in scans.keys() - configured:
+            del scans[url]
     if archive_path.exists():
         write(archive_path, archive)
     retained_registry = {
@@ -220,7 +226,7 @@ def clean_inputs(root):
         folder_aliases.setdefault(bundles / f"{base}-patch-bundles", set()).add(alias)
     for alias, row in registry.items():
         folder_aliases.setdefault((root / row["cache_path"]).parent, set()).add(alias)
-    component = re.compile(r"(.+)-(patches-bundle|patches-list|extraction)\.json")
+    component = re.compile(r"(.+)-(patches-bundle|patches-list|extraction|history-deferred)\.json")
     for tree in (bundles, history):
         resolved_tree = tree.resolve()
         if not resolved_tree.is_relative_to(root.resolve()):
@@ -265,7 +271,9 @@ def filter_records(root, records):
     patches = {
         key: row
         for (kind, key), row in records.items()
-        if kind == "patch" and row["bundle_id"] in bundles and not is_internal_patch(row)
+        if kind == "patch" and row["bundle_id"] in bundles and not is_internal_patch(
+            row, canonical_bundle_type(bundles[row["bundle_id"]].get("bundle_type"))
+        )
     }
     associations = {
         key: row
@@ -302,7 +310,7 @@ def filter_records(root, records):
     return retained
 
 
-def clean_snapshots(root):
+def clean_snapshots(root, *, retained_packages=()):
     """Discard old local snapshots containing sources absent from configuration."""
     configured, _ = configured_sources(root)
     manifest = read(root / "database/manifest.json", {})
@@ -329,9 +337,12 @@ def clean_snapshots(root):
     apps = {row["package_name"] for row in read(root / "database" / current / "apps.json", [])} | {
         row["name"] for row in read(root / "database" / current / "packages.json", [])
     }
+    apps.update(retained_packages)
     metadata_path = root / "database/app-metadata.json"
     if metadata_path.exists():
         metadata = read(metadata_path, {})
+        if metadata.get("apps", {}).keys() - apps:
+            apps.update(bundle_packages(read(root / "database" / current / "bundles.json", [])))
         metadata["apps"] = {
             key: row for key, row in metadata.get("apps", {}).items() if key in apps
         }

@@ -6,12 +6,20 @@ from datetime import UTC, datetime
 
 try:
     from scripts.catalog_records import encode
-    from scripts.extraction_policy import valid_extraction_record, valid_patch_list
+    from scripts.extraction_policy import (
+        INVENTORY_RETIREMENT_PENDING,
+        valid_extraction_record,
+        valid_patch_list,
+    )
     from scripts.git_hosts import normalize_source
     from scripts.history_files import read_index
 except ModuleNotFoundError:
     from catalog_records import encode
-    from extraction_policy import valid_extraction_record, valid_patch_list
+    from extraction_policy import (
+        INVENTORY_RETIREMENT_PENDING,
+        valid_extraction_record,
+        valid_patch_list,
+    )
     from git_hosts import normalize_source
     from history_files import read_index
 
@@ -108,7 +116,10 @@ def extraction_issues(root, started_at):
             current = False
         if current and status.get("status") != "verified":
             count = status.get("fallback_patch_count")
-            fallback = type(count) is int and 0 <= count <= 50000
+            fallback = (
+                status.get("status") != INVENTORY_RETIREMENT_PENDING
+                and type(count) is int and 0 <= count <= 50000
+            )
             if fallback:
                 list_path = path.with_name(
                     path.name.replace("-extraction.json", "-patches-list.json")

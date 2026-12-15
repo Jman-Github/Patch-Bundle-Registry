@@ -71,8 +71,16 @@ def test_git_host_endpoints_and_token_scope(tmp_path, monkeypatch):
         "Bearer scoped-token"
     )
     assert "Authorization" not in auth_headers("codeberg.org/owner/repo", tmp_path)
+    assert "Authorization" not in auth_headers("http://gitea.example.test/owner/repo", tmp_path)
     with pytest.raises(ValueError):
         normalize_source("https://unconfigured.example.test/owner/repo", tmp_path)
+
+
+def test_http_release_headers_never_include_credentials(monkeypatch):
+    monkeypatch.setenv("GIT_HOST_TOKENS", '{"github.com":"test", "gitlab.com":"test"}')
+    for host, header in (("github.com", "Authorization"), ("gitlab.com", "PRIVATE-TOKEN")):
+        assert header not in auth_headers(f"http://{host}/owner/repo")
+        assert header in auth_headers(f"https://{host}/owner/repo")
 
 
 @pytest.mark.parametrize("keep_page_size", [True, False])

@@ -50,6 +50,8 @@ class Refresh:
         self.cloudflare = cloudflare
         self.interval = max(300, interval) if cloudflare else interval
         self.last_publish = 0
+        self.next_checkpoint_retry = 0
+        self._cloud = None
         self.jobs = []
         self.run_id = os.environ.get("GITHUB_RUN_ID", str(uuid.uuid4()))
         self.run_attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
@@ -80,23 +82,38 @@ class Refresh:
         temp.write_bytes(encoded(self.jobs))
         temp.replace(path)
 
+    def _cloud_client(self):
+        if self._cloud is None:
+            from scripts.cloudflare_catalog import Cloud
+
+            self._cloud = Cloud()
+        return self._cloud
+
+    def close(self):
+        if self._cloud is not None and hasattr(self._cloud, "close"):
+            self._cloud.close()
+        self._cloud = None
+
     def checkpoint(self, force=False):
-        if not force and time.monotonic() - self.last_publish < self.interval:
+        now = time.monotonic()
+        if not force and (
+            now - self.last_publish < self.interval or now < self.next_checkpoint_retry
+        ):
             return
         self.save_jobs()
         if self.cloudflare:
-            from scripts.cloudflare_catalog import Cloud
-
             # Publication and the final checkpoint handle orphan cleanup under
             # the same workflow lock. Keep intermediate checkpoints lightweight.
-            Cloud().checkpoint(cleanup_obsolete=False)
+            self._cloud_client().checkpoint(cleanup_obsolete=False)
             self.last_publish = time.monotonic()
+            self.next_checkpoint_retry = 0
             return
         build_database(self.root, restore=False)
         validate(self.root)
         if self.publish:
             self.push()
         self.last_publish = time.monotonic()
+        self.next_checkpoint_retry = 0
 
     def push(self):
         executable = shutil.which("git")
@@ -174,6 +191,7 @@ class Refresh:
                     self.checkpoint()
                 except Exception as error:
                     checkpoint_error = error
+                    self.next_checkpoint_retry = time.monotonic() + min(self.interval, 60)
                     print(
                         "Intermediate publication failed; the next checkpoint will retry.",
                         file=sys.stderr,
@@ -212,6 +230,8 @@ class Refresh:
             except Exception:
                 print("Final progress publication failed.", file=sys.stderr)
             raise
+        finally:
+            self.close()
 
     def _run(self):
         try:
@@ -234,8 +254,15 @@ class Refresh:
             [python, "scripts/refresh_source_metadata.py"], cwd=self.root, check=False
         )
         write_extraction_policy(self.root)
-        if self.cloudflare:
-            from scripts.prepare_refresh import prepare_extraction
+        if (
+            self.cloudflare
+            or os.environ.get("CATALOG_SOURCE", "").strip()
+            or os.environ.get("CATALOG_FORCE") == "true"
+        ):
+            if __package__:
+                from .prepare_refresh import prepare_extraction
+            else:
+                from prepare_refresh import prepare_extraction
 
             prepare_extraction(self.root)
         wrapper = self.root / "bundle-parser" / ("gradlew.bat" if os.name == "nt" else "gradlew")

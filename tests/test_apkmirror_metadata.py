@@ -243,6 +243,104 @@ def test_unavailable_apkmirror_does_not_negative_cache_or_clear_existing_name(
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308, 404, 410])
+def test_search_listing_only_caches_permanent_misses(tmp_path, monkeypatch, status):
+    prepare(tmp_path, [PACKAGE])
+    monkeypatch.setattr(metadata, "REPOSITORIES", ())
+    monkeypatch.setattr(metadata.time, "monotonic", lambda: 0)
+    write(tmp_path / "database/app-metadata.json", {"apps": play_miss()})
+    calls = []
+
+    def handler(request):
+        assert request.url.host == "www.apkmirror.com"
+        calls.append(request.url.path)
+        if request.url.path == "/":
+            return httpx.Response(200, text=search(LISTING))
+        return httpx.Response(status, headers={"Location": "https://untrusted.example/page"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        state = metadata.refresh(tmp_path, client, now=NOW, max_play=0, max_apkmirror=3, delay=0)
+    assert calls == ["/", LISTING]
+    assert "apkmirror_retry_after" not in state
+    app = state["apps"][PACKAGE]
+    if status in {302, 303, 307}:
+        assert "apkmirror_checked_at" not in app
+        assert app["apkmirror_retry_after"] == (NOW + timedelta(minutes=10)).isoformat()
+    else:
+        assert app["apkmirror_checked_at"] == NOW.isoformat()
+        assert "apkmirror_retry_after" not in app
+
+
+@pytest.mark.parametrize(("status", "target"), [
+    (301, LISTING), (308, "https://www.apkmirror.com:443" + LISTING),
+])
+def test_permanent_listing_move_verifies_and_remembers_destination(
+    tmp_path, monkeypatch, status, target
+):
+    prepare(tmp_path, [PACKAGE])
+    monkeypatch.setattr(metadata, "REPOSITORIES", ())
+    write(tmp_path / "database/app-metadata.json", {"apps": play_miss()})
+    calls = []
+
+    def handler(request):
+        assert request.url.host == "www.apkmirror.com"
+        calls.append(request.url.path)
+        if request.url.path == "/":
+            return httpx.Response(200, text=search(SIMILAR))
+        if request.url.path == SIMILAR:
+            return httpx.Response(status, headers={"Location": target})
+        assert request.url.path == LISTING
+        return httpx.Response(200, text=listing(PACKAGE))
+
+    # The destination is a separate request. Exhausting the budget is not a miss.
+    app = run(tmp_path, handler, max_play=0, max_apkmirror=2)["apps"][PACKAGE]
+    assert calls == ["/", SIMILAR] and "apkmirror_checked_at" not in app
+    calls.clear()
+    app = run(tmp_path, handler, max_play=0, max_apkmirror=3)["apps"][PACKAGE]
+    assert calls == ["/", SIMILAR, LISTING]
+    assert app["apkmirror_path"] == LISTING and app["app_name"] == "Sync & Friends"
+
+
+@pytest.mark.parametrize("target", [
+    "/", LISTING, "http://www.apkmirror.com" + SIMILAR,
+    "https://www.apkmirror.com:8443" + SIMILAR,
+])
+def test_invalid_listing_move_is_not_followed_or_negative_cached(tmp_path, monkeypatch, target):
+    prepare(tmp_path, [PACKAGE])
+    monkeypatch.setattr(metadata, "REPOSITORIES", ())
+    cached = play_miss()
+    cached[PACKAGE]["apkmirror_path"] = LISTING
+    write(tmp_path / "database/app-metadata.json", {"apps": cached})
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(308, headers={"Location": target})
+
+    app = run(tmp_path, handler, max_play=0, max_apkmirror=4)["apps"][PACKAGE]
+    assert calls == ["https://www.apkmirror.com" + LISTING]
+    assert "apkmirror_checked_at" not in app and app["apkmirror_retry_after"]
+
+
+@pytest.mark.parametrize("status", [301, 302, 308, 404, 410])
+def test_listing_retry_after_takes_priority_over_a_missing_listing(tmp_path, monkeypatch, status):
+    prepare(tmp_path, [PACKAGE])
+    monkeypatch.setattr(metadata, "REPOSITORIES", ())
+    cached = play_miss()
+    cached[PACKAGE]["apkmirror_path"] = LISTING
+    write(tmp_path / "database/app-metadata.json", {"apps": cached})
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(status, headers={"Retry-After": "7200", "Location": "/"})
+
+    state = run(tmp_path, handler, max_play=0, max_apkmirror=3)
+    assert calls == [LISTING]
+    assert datetime.fromisoformat(state["apkmirror_retry_after"]) >= NOW + timedelta(hours=2)
+    assert "apkmirror_checked_at" not in state["apps"][PACKAGE]
+
+
 def test_one_failed_apkmirror_lookup_does_not_block_later_packages(tmp_path, monkeypatch):
     following = "org.example.next"
     prepare(tmp_path, [PACKAGE, following])

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import worker from "../src/index.js";
 import { fixture } from "./fixture.js";
+import { d1Fixture } from "./d1-fixture.js";
 import { filterApps } from "../../shared/apps.js";
 import { latestReleaseIds, matchesReleaseFilter, countLabel, patchMatchesSearch, patchDisplayName } from "../../shared/site.js";
 import { renderPatchOptions } from "../../shared/detail-browser.js";
@@ -54,6 +55,19 @@ test("App API lists names/icons and counts only matching verified relationships"
   assert.equal((await call(state, "/apps?limit=101")).response.status, 400);
   assert.equal((await call(state, "/apps?release=bad")).response.status, 400);
   assert.equal((await call(state, "/apps?sort=bad")).response.status, 400);
+});
+
+test("Package selectors match app labels and exact versions in both catalogs", async () => {
+  const state = appFixture(), d1 = d1Fixture();
+  try {
+    d1.add("app", info.package_name, {...info, bundles:refs});
+    for (const [query, total] of [["Video App",1], [" video APP@1.0 ",1], ["Video App@1",0],
+      ["Video App@3.0",0], ["com.video@1.0",1], ["Video App@1.0@x",0]]) {
+      const path = "/apps?package=" + encodeURIComponent(query);
+      assert.equal((await call(state, path)).body.total, total, query);
+      assert.equal((await d1.request(path)).total, total, query);
+    }
+  } finally { d1.sqlite.close(); }
 });
 
 test("App details, per-bundle apps and paginated supporting releases agree", async () => {
@@ -126,7 +140,7 @@ test("Old snapshots show unknown per-bundle versions instead of global compatibi
 
 test("Apps rendering includes historical matches and opens a details window", async () => {
   const source = await readFile(new URL("../../web/app.js",import.meta.url),"utf8");
-  const code = source.slice(source.indexOf("function renderFilteredApps("),source.indexOf("\nfunction renderStats("));
+  const code = source.slice(source.indexOf("function eligibleAppBundles("),source.indexOf("\nfunction renderStats("));
   const nodes = [];
   const summaries = [{id:stable,source_id:"s1",source:{url:"https://github.com/owner/repo"},
     is_latest:false,is_prerelease:false,bundle_type:"ReVanced:v22",metadata_status:"verified"}];
@@ -136,9 +150,9 @@ test("Apps rendering includes historical matches and opens a details window", as
     const node = {innerHTML:"",querySelector:() => ({addEventListener:(event,fn)=>{handlers[event]=fn;}}),handlers};
     nodes.push(node);return node;
   }, scrollingElement:{}},summaries,applications:[{...info,bundles:[refs[0]]}],filterApps,
-    currentSourceUrl:"",currentBundleType:"",currentFilter:"all",currentSearchQuery:"",
+    currentSourceUrl:"",currentBundleType:"",currentBundleVersion:"",currentFilter:"all",currentSearchQuery:"",
     currentPackageFilter:"",matchesReleaseFilter,countLabel,
-    transformBundle:b=>({...b,isLatest:latest.has(b.id),isPrerelease:b.is_prerelease}),
+    currentLatestIds:latest,
     filteredBundles:[],clearVirtualizer(){},setupVirtualizer(){},updateStatus(){},
     status:{},escapeHtml:String,installAvatarFallback(){},input:{},packageFilter:{},
     detailsBrowser:{activateCard(card,fn){card.openDetails=fn;},openApp(app){context.openedApp=app;}},
@@ -235,6 +249,114 @@ test("App routes exclude disabled sources and paginate large bundle app lists", 
   assert.equal((await call(disabled,"/bundles/" + stable + "/apps")).response.status,404);
 });
 
+
+test("Legacy compact indexes verify only the requested bundle for details and apps", async () => {
+  const base = fixture();
+  const [source] = JSON.parse(base.bodies["sources.json"]);
+  const rows = Array.from({length: 45}, (_, i) => ({id: String(i + 1).padStart(24, "0"),
+    source_id: i === 2 ? "disabled" : source.id, metadata_status: "verified"}));
+  const [active, retired, disabled] = rows;
+  const columns = Object.keys(active);
+  const page = "patches/00000.json";
+  const [patch] = JSON.parse(base.bodies[page]);
+  const state = fixture({
+    "sources.json": [source, {...source, id: "disabled", enabled: false}],
+    "app-bundles.json": rows,
+    "graphql-bundles.json": {columns, rows: rows.map(row => columns.map(key => row[key]))},
+    ...Object.fromEntries(rows.map(row => ["bundles/" + row.id + ".json", {...base.bundle, ...row,
+      availability: row === retired ? "unavailable" : "available"}])),
+    "patch-index.json": {pages: [page], bundles: {[active.id]: [page], [retired.id]: [page]},
+      packages: {"com.video": [page]}},
+    [page]: [active, retired].map(({id}, i) => ({...patch, id: id + ":0", legacy_id: i + 1, bundle_id: id})),
+    ["bundle-apps/" + active.id + ".json"]: [{...info, ...refs[0], bundle_id: active.id}]
+  });
+  state.manifest.files["bundles.json"].bytes = 13 * 1024 * 1024;
+  for (const prefix of ["", "/api/v1"]) for (const suffix of ["", "/apps"]) {
+    const path = id => prefix + "/bundles/" + id + suffix;
+    state.requests.length = 0;
+    const {response, body} = await call(state, path(active.id));
+    assert.equal(response.status, 200, path(active.id) + ": " + JSON.stringify(body));
+    if (suffix) assert.equal(body.data[0].bundle_id, active.id);
+    else assert.equal(body.description, base.bundle.description);
+    assert.deepEqual(state.requests.filter(url => url.includes("/bundles/")).map(url => url.split("/").at(-1)),
+      [active.id + ".json"]);
+    // The base fixture has a detail file for stable, but it is absent from the index.
+    for (const id of [retired.id, disabled.id, stable])
+      assert.equal((await call(state, path(id))).response.status, 404, path(id));
+  }
+  for (const path of ["/bundles/" + active.id + "/patches", "/patches?bundle_id=" + active.id,
+    "/apps/com.video/patches?bundle_id=" + active.id]) {
+    const {response, body} = await call(state, path);
+    assert.equal(response.status, 200, path);
+    assert.deepEqual(body.data.map(row => row.bundle.description), [base.bundle.description]);
+  }
+  assert.deepEqual((await call(state, "/bundles/" + retired.id + "/patches")).body.data, []);
+  delete state.manifest.files["bundle-apps/" + active.id + ".json"];
+  const fallback = await call(state, "/bundles/" + active.id + "/apps");
+  assert.equal(fallback.response.status, 200, JSON.stringify(fallback.body));
+  assert.equal(fallback.body.data[0].bundle_id, active.id);
+  assert.equal((await call(state, "/apps")).response.status, 422);
+  assert.ok(!state.requests.some(url => url.endsWith("/bundles.json")));
+});
+
+test("Legacy bundle details fit even when the full index would consume the remaining budget", async t => {
+  const base = fixture();
+  const active = {...base.bundle, availability: "available"};
+  const retired = {...base.dev, availability: "unavailable"};
+  const compact = [active, retired].map(({id, source_id}) => ({id, source_id}));
+  const full = [active, {...retired, description: ""}];
+  full[1].description = "x".repeat(12 * 1024 * 1024 - base.manifest.files["sources.json"].bytes -
+    Buffer.byteLength(JSON.stringify(compact)) - Buffer.byteLength(JSON.stringify(full)));
+  const detail = "bundles/" + stable + ".json";
+  const state = fixture({"app-bundles.json": compact, "bundles.json": full,
+    [detail]: active, ["bundles/" + dev + ".json"]: retired});
+  const {response, body} = await call(state, "/bundles/" + stable);
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(body.description, active.description);
+  assert.equal(state.requests.filter(url => url.endsWith(detail)).length, 1);
+  assert.equal((await call(state, "/api/v1/bundles/" + dev)).response.status, 404);
+  for (const path of ["/bundles/" + stable + "/patches", "/patches?bundle_id=" + stable,
+    "/apps/com.video/patches?bundle_id=" + stable]) await t.test(path, async () => {
+    const start = state.requests.length;
+    const {response, body} = await call(state, path);
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.deepEqual(body.data.map(patch => patch.bundle.description), [active.description]);
+    assert.equal(state.requests.slice(start).filter(url => url.endsWith(detail)).length, 1);
+  });
+  const hidden = await call(state, "/patches?bundle_id=" + dev + "&include_unverified=true");
+  assert.equal(hidden.response.status, 200, JSON.stringify(hidden.body));
+  assert.deepEqual(hidden.body.data, []);
+  assert.ok(!state.requests.some(url => url.endsWith("/bundles.json")));
+});
+
+test("Incomplete legacy details and non-detail lookups still use indexed visibility", async () => {
+  const {bundle, dev: other} = fixture();
+  const state = fixture({"app-bundles.json": [bundle, other],
+    "bundles.json": [{...bundle, availability: "unavailable"}, other],
+    ["bundle-apps/" + dev + ".json"]: [{...info, ...refs[1]}]});
+  assert.equal((await call(state, "/bundles/" + stable)).response.status, 404);
+  state.requests.length = 0;
+  const hidden = await call(state, "/bundles/" + stable + "/patches");
+  assert.equal(hidden.response.status, 200);
+  assert.deepEqual(hidden.body.data, []);
+  assert.ok(state.requests.some(url => url.endsWith("/bundles.json")));
+  state.requests.length = 0;
+  const {response, body} = await call(state, "/bundles/" + dev + "/apps");
+  assert.equal(response.status, 200);
+  assert.equal(body.data[0].bundle_id, dev);
+  assert.ok(!state.requests.some(url => url.includes("/bundles/")));
+});
+
+test("Disabled sources suppress exact patch reads even with available bundle details", async () => {
+  const {bundle, bodies} = fixture();
+  const [source] = JSON.parse(bodies["sources.json"]);
+  const state = fixture({"sources.json": [{...source, enabled: false}], "app-bundles.json": [bundle],
+    ["bundles/" + stable + ".json"]: {...bundle, availability: "available"}});
+  const {response, body} = await call(state, "/patches?bundle_id=" + stable);
+  assert.equal(response.status, 200);
+  assert.deepEqual(body.data, []);
+  assert.ok(!state.requests.some(url => url.includes("/bundles/")));
+});
 
 test("App lookups avoid release indexes larger than the Worker read budget", async () => {
   const base = appFixture();

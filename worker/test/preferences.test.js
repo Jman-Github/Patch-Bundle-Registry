@@ -3,7 +3,10 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { createBrowsePreferences } from "../../shared/preferences.js";
-import { countLabel, matchesReleaseFilter } from "../../shared/site.js";
+import { countLabel, latestReleaseIds, matchesReleaseFilter } from "../../shared/site.js";
+import { appBundleIds, filterApps } from "../../shared/apps.js";
+import { ApiCatalog } from "../../shared/api-catalog.js";
+import { readSiteRoute, siteRouteUrl } from "../../shared/site-navigation.js";
 import { compareReleaseDates } from "../../shared/catalog.js";
 
 function storage() {
@@ -15,12 +18,17 @@ test("Browsing preferences survive reload with independent tab searches and filt
     prefs.save("bundles", {search:"Hide Ads", package:"com.video@19.16", source:"https://github.com/a/b",
         version:"v1", type:"Morphe:V1", release:"all", grid:false});
     prefs.activate("apps");
-    prefs.save("apps", {search:"Video App", package:"20.0", type:"Reseam", release:"latest", grid:true, version:"ignored"});
+    prefs.save("apps", {search:"Video App", package:"20.0", type:"ReSeam:v1", release:"latest", grid:true, version:"ignored"});
+    prefs.save("changelogs", {type:"ReVanced:V4"});
     const reload = createBrowsePreferences(() => saved);
     assert.equal(reload.activeTab, "apps");
     assert.equal(reload.read("bundles").search, "Hide Ads");
     assert.equal(reload.read("bundles").version, "v1");
     assert.equal(reload.read("apps").search, "Video App");
+    assert.equal(reload.read("apps").type, "Reseam");
+    assert.equal(reload.read("changelogs").type, "ReVanced:v22");
+    prefs.save("changelogs", {type:"ReVanced:V3"});
+    assert.equal(prefs.read("changelogs").type, "ReVanced:v21");
     assert.equal(reload.read("apps").version, "");
     assert.equal(reload.read("apps").release, "latest");
     reload.read("bundles").search = "mutated";
@@ -100,8 +108,9 @@ async function frontend(prefs, suppliedSummaries) {
         navigationReady:true,navigationRevision:0,navigation:{read:()=>null,write(){return true;}},
         detailsBrowser:{close(){},openApp(){},async openBundle(){}},
         searchSequence:0,searchRetry:node(),resetFilters:node(),
+        virtualizer:null, repaintChangelogs:undefined, displayedChangelogFilters:undefined, filterApps,
         sourceSelection:0,sourcePicker:{sync(){}}, browsePreferences:prefs,currentTab:prefs.activeTab,currentSourceUrl:"",
-        summaries,latestBundles:[transformBundle(summaries[0])],sourceVersions:[],allBundles:[],catalog:{},
+        summaries,currentLatestIds:latestReleaseIds(summaries),latestBundles:[transformBundle(summaries[0])],sourceVersions:[],allBundles:[],catalog:{},
         transformBundle,compareReleaseDates,matchesReleaseFilter,bundleTypeLabel:x=>x,
         Option: function(label,value) { this.label=label; this.value=value; },
         populateSourceOptions(){},clearVirtualizer(){},renderFilteredBundles(options={}){context.saveBrowsePreferences({updateUrl:options.updateUrl !== false,userAction:options.userAction === true});}};
@@ -110,10 +119,25 @@ async function frontend(prefs, suppliedSummaries) {
     // Exercise the production selection/reconciliation functions, not a parallel implementation.
     runInNewContext(source.slice(source.indexOf("function reconcileSourceSelection("),
         source.indexOf("\nfunction installAvatarFallback(")), context);
+    runInNewContext(source.slice(source.indexOf("function eligibleAppBundles("),
+        source.indexOf("\nfunction renderFilteredApps(")), context);
     runInNewContext(source.slice(source.indexOf("function saveBrowsePreferences("),
         source.indexOf("\nvoid loadBundles();")), context);
+    runInNewContext(source.slice(source.indexOf("filterButtons.forEach(btn =>"),
+        source.indexOf("\nviewToggle.addEventListener(")), context);
     return {context,tabs};
 }
+test("A versioned link keeps its family selected when the type picker loads", async () => {
+    for (const [type, family] of [["ReSeam:v1", "Reseam"], ["Reseam:2-beta", "Reseam"], ["Morphe:v2", "Morphe:V1"]]) {
+        const saved = storage(), prefs = createBrowsePreferences(() => saved);
+        prefs.save("bundles", {type});
+        const {context} = await frontend(createBrowsePreferences(() => saved), [
+            {id:"new", version:"v2", source:{url:"https://github.com/a/b"}, bundle_type:family, is_latest:true}
+        ]);
+        assert.equal(context.currentBundleType, family, type);
+        assert.equal(context.bundleTypeFilter.value, family, type);
+    }
+});
 test("Switching tabs restores controls and a selected historical release", async () => {
     const prefs = createBrowsePreferences(() => storage());
     prefs.save("bundles", {search:"Bundle Search",package:"com.video",source:"https://github.com/a/b",
@@ -649,4 +673,269 @@ test("User navigation during catalog recovery cancels the earlier shared detail"
     await pending;
     assert.equal(c.currentTab,"apps");
     assert.equal(opened.length,0);
+});
+
+test("Returning to a cleared changelog tab reloads its saved source and feed", async () => {
+    const prefs = createBrowsePreferences(() => storage());
+    const source = "https://github.com/a/b";
+    prefs.save("changelogs", {source});
+    prefs.activate("changelogs");
+    const {context:c, tabs} = await frontend(prefs);
+    const reads = [], renders = [];
+    c.catalog.historyBundles = async url => { reads.push(url); return []; };
+    c.renderFilteredBundles = () => renders.push(c.currentTab);
+    c.releaseFeed.querySelector = () => null;
+    c.displayedChangelogFilters = JSON.stringify([source, "", "", "all", ""]);
+    c.repaintChangelogs = () => {};
+    tabs[0].click();
+    tabs[2].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads, [source]);
+    assert.deepEqual(renders, ["bundles", "changelogs"]);
+});
+
+test("Back from a broken shared link restores the previous browse status without repainting", async () => {
+    const {context:c} = await frontend(createBrowsePreferences(() => storage()));
+    c.virtualizer = {};
+    c.status.textContent = "2 bundles";
+    c.recoverGeneration = async () => false;
+    c.renderFilteredBundles = () => assert.fail("The browse view should be reused");
+    const failed = {tab:"bundles", browse:{}, detail:{kind:"bundle", id:"missing"}};
+    const back = {tab:"bundles", browse:{}, detail:null};
+    await c.restoreNavigation(failed);
+    assert.match(c.status.textContent, /Unable to open shared link/);
+    await c.restoreNavigation(back);
+    assert.equal(c.status.textContent, "2 bundles");
+    await c.restoreNavigation(failed);
+    c.status.textContent = "3 bundles";
+    await c.restoreNavigation(back);
+    assert.equal(c.status.textContent, "3 bundles");
+});
+
+test("Detail-only navigation prefers an exact historical ID over a matching release tag", async () => {
+    const {context:c} = await frontend(createBrowsePreferences(() => storage()));
+    const source = "https://github.com/a/b", opened = [], reads = [];
+    const stable = {id:"aa", source:{url:source}, version:"v1", bundle_type:"Morphe:V1", is_prerelease:false};
+    c.summaries = [stable];
+    c.virtualizer = {};
+    c.renderFilteredBundles = () => assert.fail("The browse view should be reused");
+    c.catalog = {
+        async file(path) { reads.push(path); return {...stable, id:"bb", is_prerelease:true}; },
+        async historyBundles() { assert.fail("The exact ID should not require loading history"); }
+    };
+    c.detailsBrowser.openBundle = async bundle => opened.push(bundle.id);
+    await c.restoreNavigation({tab:"bundles", browse:{}, detail:{kind:"bundle", id:"bb", source, version:"v1"}});
+    assert.deepEqual(opened, ["bb"]);
+    assert.deepEqual(reads, ["bundles/bb.json"]);
+});
+
+test("Detail-only navigation preserves rendered cards and resolves a replaced historical ID", async () => {
+    const {context:c} = await frontend(createBrowsePreferences(() => storage()));
+    const source = "https://github.com/a/b", opened = [];
+    c.virtualizer = {};
+    c.renderFilteredBundles = () => assert.fail("The browse view should be reused");
+    c.catalog = {
+        async file() { throw Object.assign(new Error("Missing bundle"), {status:404}); },
+        async historyBundles(url) {
+            assert.equal(url, source);
+            return [{id:"replacement", source:{url}, version:"v0", bundle_type:"Morphe:V1"}];
+        }
+    };
+    c.recoverGeneration = async () => false;
+    c.detailsBrowser.openBundle = async bundle => opened.push(bundle.id);
+    await c.restoreNavigation({tab:"bundles", browse:{}, detail:{kind:"bundle", id:"retired", source, version:"v0"}});
+    await c.restoreNavigation({tab:"bundles", browse:{}, detail:null});
+    assert.deepEqual(opened, ["replacement"]);
+});
+
+test("Shared app details respect the requested release channel and package version", async () => {
+    const {context:c} = await frontend(createBrowsePreferences(() => storage()));
+    const app = {package_name:"com.video", app_name:"Video", bundles:[
+        {bundle_id:"new", versions:["2"], patch_count:1}, {bundle_id:"old", versions:["1"], patch_count:1}
+    ]};
+    c.applications = [app];
+    const opened = [];
+    c.detailsBrowser.openApp = selected => opened.push(selected.bundles.map(row => row.bundle_id));
+    const detail = {kind:"app", package:app.package_name};
+    await c.restoreNavigation({tab:"apps", browse:{release:"prerelease"}, detail});
+    await c.restoreNavigation({tab:"apps", browse:{release:"all", package:"com.video@1"}, detail});
+    assert.deepEqual(opened.map(ids => Array.from(ids)), [[], ["old"]]);
+});
+
+async function appView(f, applications) {
+    const catalog = new ApiCatalog("https://api.test");
+    catalog.manifest = f.old.manifest;
+    const requests = [], opened = [];
+    catalog.fetcher = async input => {
+        const url = new URL(input);
+        const page = await f.request(url.pathname + url.search);
+        requests.push(page.data.map(row => row.id));
+        return Response.json(page);
+    };
+    const { context: c } = await frontend(createBrowsePreferences(() => storage()), await catalog.bundles());
+    Object.assign(c, { catalog, applications, appBundleIds, filteredBundles:[], setupVirtualizer(){}, updateStatus(){},
+        resetResultsScroll(){}, recoverGeneration:async () => false });
+    c.detailsBrowser.openApp = app => opened.push(Array.from(app.bundles, row => row.bundle_id));
+    const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+    runInNewContext(source.slice(source.indexOf("async function renderFilteredBundles("),
+        source.indexOf("\nfunction renderApp(")), c);
+    return { c, requests, opened };
+}
+
+test("Static app history offers historical types only in the relevant view and restores a saved choice", async () => {
+    const saved = storage(), source = {url:"https://github.com/a/b"}, other = {url:"https://github.com/c/d"};
+    const summaries = [
+        {id:"new", source, bundle_type:"ReVanced:v22", is_latest:true},
+        {id:"old", source, bundle_type:"ReVanced:v21", is_latest:false},
+        {id:"other", source:other, bundle_type:"ReVanced:v22", is_latest:true}
+    ];
+    const {context:c} = await frontend(createBrowsePreferences(() => saved), summaries);
+    const hasOld = () => c.bundleTypeFilter.options.some(option => option.value === "ReVanced:v21");
+    await c.restoreNavigation({tab:"apps", browse:{release:"latest"}});
+    assert.equal(hasOld(), false);
+    c.filterButtons.find(button => button.dataset.filter === "all").click();
+    assert.equal(hasOld(), true);
+    await c.selectSource(other.url);
+    assert.equal(hasOld(), false);
+    await c.selectSource(source.url);
+    assert.equal(hasOld(), true);
+    await c.restoreNavigation({tab:"apps", browse:{release:"all", type:"ReVanced:v21"}});
+    const {context:reload} = await frontend(createBrowsePreferences(() => saved), summaries);
+    assert.equal(reload.bundleTypeFilter.value, "ReVanced:v21");
+    assert.deepEqual(Array.from(reload.eligibleAppBundles(), bundle => bundle.id), ["old"]);
+    reload.filterButtons.find(button => button.dataset.filter === "latest").click();
+    assert.equal(reload.bundleTypeFilter.value, "ReVanced:v21");
+    assert.equal(reload.eligibleAppBundles().length, 0);
+});
+
+async function historicalTypeView(t, oldOnly = false) {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const old = f.old.bundle.id, latest = f.old.dev.id;
+    f.sqlite.prepare("UPDATE catalog_records SET data=json_set(data,'$.is_latest',json('false')," +
+        "'$.bundle_type','ReVanced:v21') WHERE kind='bundle' AND record_key=?").run(old);
+    const bundles = [{bundle_id:old, versions:["1"], patch_count:1}];
+    if (!oldOnly) bundles.push({bundle_id:latest, versions:["2"], patch_count:1});
+    const view = await appView(f, [{package_name:"com.video", app_name:"Video", bundles}]);
+    return {...view, old, latest};
+}
+
+test("App links retain their historical type while API history is pending and when filters exclude it", async t => {
+    const {c, requests, opened, old, latest} = await historicalTypeView(t);
+    const link = "https://example.test/?tab=apps&release=all&type=ReVanced:v21&app=com.video";
+    await c.restoreNavigation(readSiteRoute(link + "&package=com.video@2"));
+    assert.deepEqual(requests, [[latest]]);
+    assert.equal(c.filteredBundles.length, 0);
+    const load = c.restoreNavigation(readSiteRoute(link));
+    const pending = [c.bundleTypeFilter.value, c.browsePreferences.read("apps").type];
+    await load;
+    assert.deepEqual(pending, ["ReVanced:v21", "ReVanced:v21"]);
+    assert.equal(c.bundleTypeFilter.value, "ReVanced:v21");
+    assert.deepEqual(c.filteredBundles[0].bundles.map(row => row.bundle_id), [old]);
+    assert.deepEqual(opened, [[], [old]]);
+    assert.deepEqual(requests, [[latest], [old]]);
+});
+
+test("Shared app details follow bundle version changes without pinning the Apps tab", async t => {
+    const {c, opened, old, latest} = await historicalTypeView(t);
+    const source = c.summaries[0].source.url, detail = {kind:"app", package:"com.video"};
+    const navigate = (tab, version, release = "all") => {
+        const url = siteRouteUrl("https://example.test/", {tab, browse:{source, version, release}, detail});
+        return c.restoreNavigation(readSiteRoute(url));
+    };
+    await navigate("bundles", "v1");
+    assert.deepEqual(Array.from(c.filteredBundles, row => row.id), [old]);
+    await navigate("bundles", "v2-dev");
+    assert.deepEqual(Array.from(c.filteredBundles, row => row.id), [latest]);
+    await navigate("apps", "v2-dev");
+    assert.equal(c.currentBundleVersion, "");
+    await navigate("bundles", "v1", "latest");
+    assert.equal(c.browsePreferences.read("bundles").version, "");
+    assert.deepEqual(opened, [[old], [latest], [old, latest], [latest]]);
+});
+
+test("App links from Bundles keep the historical type without loading other apps", async t => {
+    const {c, opened, old} = await historicalTypeView(t);
+    c.applications.push({package_name:"com.other", app_name:"Other", bundles:[{bundle_id:"c".repeat(24), versions:["1"]}]});
+    const load = c.catalog.appHistory.bind(c.catalog), reads = [];
+    c.catalog.appHistory = (ids, current) => { reads.push(Array.from(ids)); return load(ids, current); };
+    await c.restoreNavigation(readSiteRoute("https://example.test/?tab=bundles&release=all&type=ReVanced:v21&app=com.video"));
+    assert.deepEqual(reads, [[old]]);
+    assert.deepEqual(opened, [[old]]);
+    assert.equal(c.bundleTypeFilter.value, "ReVanced:v21");
+});
+
+test("Latest app links exclude historical-only bundles before and after visiting All", async t => {
+    const {c, requests, opened, old, latest} = await historicalTypeView(t, true);
+    const route = readSiteRoute("https://example.test/?tab=apps&release=latest&app=com.video");
+    await c.restoreNavigation(route);
+    assert.deepEqual(requests, [[latest]]);
+    await c.restoreNavigation({...route, browse:{release:"all"}});
+    const types = c.bundleTypeFilter.options.map(option => option.value);
+    await c.restoreNavigation(route);
+    assert.deepEqual(opened, [[], [old], []]);
+    assert.deepEqual(requests, [[latest], [old]]);
+    assert.deepEqual(types, ["", "ReVanced:v21", "ReVanced:v22"]);
+    assert.deepEqual(c.bundleTypeFilter.options.map(option => option.value), ["", "ReVanced:v22"]);
+});
+
+test("A shared all-source app restores historical cards and details without unrelated history", async () => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    try {
+        const old = f.old.bundle.id, latest = f.old.dev.id;
+        f.sqlite.prepare("UPDATE catalog_records SET data=json_set(data,'$.is_latest',json('false')) WHERE kind='bundle' AND record_key=?").run(old);
+        const ref = (bundle_id, version) => ({bundle_id, versions:[version], patch_count:1});
+        const unrelated = Array.from({length:161}, (_, i) => {
+            const id = i.toString(16).padStart(24, "0");
+            f.add("bundle", id, {...f.old.bundle, catalog_id:id, id:i+3, source_fk:1, is_latest:false});
+            return ref(id, "3");
+        });
+        const apps = [{package_name:"com.video", app_name:"Video", bundles:[ref(latest,"2"), ref(old,"1"), ...unrelated]}];
+        const { c } = await appView(f, apps);
+        await c.restoreNavigation({tab:"apps", browse:{source:c.summaries[0].source.url, release:"all"}});
+        c.packageFilter.value = c.currentPackageFilter = "com.video@1";
+        await c.selectSource("");
+        assert.deepEqual(c.filteredBundles[0].bundles.map(row => row.bundle_id), [old]);
+        const url = siteRouteUrl("https://example.test/", {tab:"apps", browse:c.browsePreferences.read("apps"),
+            detail:{kind:"app", package:c.filteredBundles[0].package_name}});
+        assert.equal(url.searchParams.has("source"), false);
+        const fresh = await appView(f, apps);
+        await fresh.c.restoreNavigation(readSiteRoute(url));
+        assert.deepEqual(fresh.c.filteredBundles.map(app => app.package_name), ["com.video"]);
+        assert.deepEqual(fresh.opened, [[old]]);
+        assert.deepEqual(fresh.requests, [[latest], [old]]);
+        await fresh.c.renderFilteredBundles();
+        assert.equal(fresh.requests.length, 2);
+        fresh.c.packageFilter.value = fresh.c.currentPackageFilter = "";
+        await fresh.c.renderFilteredBundles();
+        assert.equal(fresh.c.filteredBundles[0].bundle_count, 163);
+        assert.deepEqual(fresh.requests.slice(2).map(page => page.length), [80,80,1]);
+        fresh.c.currentFilter = "latest";
+        await fresh.c.renderFilteredBundles();
+        assert.deepEqual(fresh.c.filteredBundles[0].bundles.map(row => row.bundle_id), [latest]);
+    } finally { f.sqlite.close(); }
+});
+
+test("Leaving all-source app history stops further pages and ignores the pending results", async () => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    try {
+        const refs = Array.from({length:161}, (_, i) => ({bundle_id:i.toString(16).padStart(24,"0"), versions:["1"], patch_count:1}));
+        const { c, requests, opened } = await appView(f, [{package_name:"com.video", app_name:"Video", bundles:refs}]);
+        await c.restoreNavigation({tab:"apps", browse:{release:"latest"}});
+        assert.equal(requests.length, 1);
+        let resume, calls = 0;
+        const pending = new Promise(resolve => { resume = resolve; });
+        c.catalog.fetcher = () => { calls++; return pending; };
+        const load = c.restoreNavigation({tab:"apps", browse:{release:"all"}, detail:{kind:"app", package:"com.video"}});
+        assert.equal(calls, 1);
+        await c.restoreNavigation({tab:"apps", browse:{release:"latest"}});
+        resume(Response.json({data:[{...c.summaries[0], id:refs[0].bundle_id, is_latest:false}], total:1}));
+        await load;
+        assert.equal(calls, 1);
+        assert.equal(c.summaries.length, 2);
+        assert.deepEqual(opened, []);
+    } finally { f.sqlite.close(); }
 });

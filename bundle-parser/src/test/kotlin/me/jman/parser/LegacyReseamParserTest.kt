@@ -4,6 +4,7 @@ import java.io.File
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
+import java.util.concurrent.TimeUnit
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.zip.ZipEntry
@@ -16,7 +17,8 @@ import kotlinx.serialization.json.*
 class LegacyReseamParserTest {
     private fun artifact(root: File, tampered: Boolean = false, laterSdk: Boolean = false,
                          empty: Boolean = false, unnamedDependency: Boolean = false,
-                         oversizedClass: Boolean = false): File {
+                         oversizedClass: Boolean = false, booleanOption: Boolean = false,
+                         nullableDefault: Boolean = false): File {
         val api = File(root, "src/app/reseam/patch/ReseamPatch.java").apply {
             parentFile.mkdirs()
             writeText("""
@@ -42,7 +44,9 @@ class LegacyReseamParserTest {
                     public boolean getEnabled() { return false; }
                     public List<Object> getCompatibleWith() { return List.of(new Compatible()); }
                     public List<String> getDependencies() { return List.of("Dependency"); }
-                    public List<Object> getOptions() { return List.of(new Option()); }
+                    public List<Object> getOptions() {
+                      return List.of(new ${if (booleanOption) "Toggle" else "Option"}());
+                    }
                   }
                   public static class Compatible {
                     public String getName() { return "com.older"; }
@@ -56,6 +60,13 @@ class LegacyReseamParserTest {
                     public String getDefaultString() { return "old-value"; }
                     public List<String> getValidValues() { return List.of("old-value"); }
                     public boolean getRequired() { return false; }
+                  }
+                  public static class Toggle extends Option {
+                    public String getType() { return "Boolean"; }
+                    public String getDefaultString() { return ""; }
+                    ${if (nullableDefault) "public Boolean getDefaultBool() { return null; }"
+                        else "public boolean getDefaultBool() { return false; }"}
+                    public List<String> getValidValues() { return List.of(); }
                   }
                 }
             """.trimIndent().let { code ->
@@ -141,6 +152,84 @@ class LegacyReseamParserTest {
             assertEquals("old-value", patch.getValue("options").jsonArray.single().jsonObject
                 .getValue("default").jsonPrimitive.content)
         } finally { root.deleteRecursively() }
+    }
+
+    @Test fun typedBooleanDefaultBeatsAnEmptyStringAndReceivesFreshProof() {
+        val root = createTempDirectory("legacy-reseam-boolean-").toFile()
+        try {
+            val file = artifact(root, booleanOption = true)
+            val body = inspectLegacyReseam(file, File(root, "inspection"))
+            val result = parseReseamInspection(body.toString(), sha256(file), "builtin:reseam-jvm-inspector:1")
+            val option = result.patches!!.single().jsonObject.getValue("options").jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive(false), option["default"])
+            assertEquals(5, result.completenessVersion)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun nullableBooleanDefaultDoesNotReadTheInactiveString() {
+        val root = createTempDirectory("legacy-reseam-nullable-").toFile()
+        try {
+            val file = artifact(root, booleanOption = true, nullableDefault = true)
+            val body = inspectLegacyReseam(file, File(root, "inspection"))
+            val raw = body.getValue("patches").jsonArray.single().jsonObject.getValue("options").jsonArray.single()
+            assertEquals(JsonNull, raw.jsonObject["default_value"])
+            val result = parseReseamInspection(body.toString(), sha256(file), "builtin:reseam-jvm-inspector:1")
+            val option = result.patches!!.single().jsonObject.getValue("options").jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive("boolean"), option["type"])
+            assertEquals(JsonNull, option["default"])
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun installedParserPassesConfiguredReaderToLegacyWorker() {
+        val root = createTempDirectory("installed-reseam-test-").toFile()
+        try {
+            val file = artifact(root)
+            val config = File("../config/patcher-runtimes.json").canonicalFile
+            val installed = File(root, "installed.json").apply {
+                writeText("""{"reseam-jvm-legacy":{"available":true}}""")
+            }
+            val output = File(root, "result.json")
+            val log = File(root, "parser.log")
+            val parser = ProcessBuilder(
+                File(System.getProperty("java.home"), "bin/java").absolutePath,
+                "-Dcatalog.runtime.config=$config", "-Dcatalog.runtime.manifest=$installed",
+                "-Dcatalog.diagnostics.directory=$root", "-Djava.io.tmpdir=$root",
+                "-cp", "lib/*", "me.jman.parser.MainKt", "--extract-one", file.absolutePath,
+                "modern", output.absolutePath, "--patch-names"
+            ).directory(File("build/install/bundle-parser")).restrictWorkerEnvironment()
+                .redirectErrorStream(true).redirectOutput(log).start()
+            try {
+                assertTrue(parser.waitFor(30, TimeUnit.SECONDS), "Installed parser timed out")
+                assertEquals(0, parser.exitValue(), log.readText())
+                val result = Json.parseToJsonElement(output.readText()).jsonObject
+                assertEquals(JsonPrimitive("verified"), result["status"], result.toString())
+                assertEquals(JsonArray(listOf(JsonPrimitive("Old patch"))), result["patch_names"])
+            } finally {
+                if (parser.isAlive) {
+                    parser.toHandle().descendants().forEach { it.destroyForcibly() }
+                    parser.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+                }
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun configuredCheckoutDoesNotFallBackToAnotherCheckoutsReader() {
+        val root = createTempDirectory("reseam-without-reader-").toFile()
+        val key = "catalog.runtime.config"
+        val previous = System.getProperty(key)
+        try {
+            val config = File(root, "config/patcher-runtimes.json")
+            File("../config/patcher-runtimes.json").copyTo(config)
+            val file = artifact(root)
+            System.setProperty(key, config.absolutePath)
+            val failure = assertFailsWith<IllegalStateException> {
+                inspectLegacyReseam(file, File(root, "inspection"))
+            }
+            assertEquals("Legacy Reseam container reader is missing", failure.message)
+        } finally {
+            if (previous == null) System.clearProperty(key) else System.setProperty(key, previous)
+            root.deleteRecursively()
+        }
     }
 
     @Test fun laterJvmSdkRetainsObjectDependenciesAndGenericOptionDefaults() {

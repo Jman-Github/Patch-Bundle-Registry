@@ -3,11 +3,13 @@ from email.message import Message
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import httpx
+import pytest
 from test_generate_database import db, fixture, write
 
-from scripts.preview_site import prepare_preview, preview_handler
+from scripts.preview_site import _SameOriginRedirectHandler, prepare_preview, preview_handler
 
 
 def test_preview_generates_app_indexes_without_changing_tracked_catalog(tmp_path, monkeypatch):
@@ -46,6 +48,11 @@ def test_preview_generates_app_indexes_without_changing_tracked_catalog(tmp_path
             config = client.get("/config.json").json()
             assert config["explorer_api"] == str(client.base_url).rstrip("/")
             assert config["live_data"] is False
+            spoofed = client.get("/config.json", headers={"Host": "evil.example"}).json()
+            assert spoofed["explorer_api"] == f"http://localhost:{server.server_port}"
+            head_resp = client.head("/config.json")
+            assert head_resp.status_code == 200
+            assert head_resp.text == ""
             assert client.get("/database/manifest.json").json() == manifest
 
             upstream_requests = []
@@ -56,7 +63,7 @@ def test_preview_generates_app_indexes_without_changing_tracked_catalog(tmp_path
                 headers["Retry-After"] = "60"
                 raise HTTPError(request.full_url, 503, "Unavailable", headers, BytesIO(b"busy"))
 
-            monkeypatch.setattr("urllib.request.urlopen", unavailable)
+            monkeypatch.setattr("scripts.preview_site._SAME_ORIGIN_OPENER.open", unavailable)
             history = client.get("/history/bundles?limit=1")
             assert upstream_requests == [config["api"] + "/history/bundles?limit=1"]
             assert history.status_code == 503
@@ -67,3 +74,15 @@ def test_preview_generates_app_indexes_without_changing_tracked_catalog(tmp_path
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_proxy_redirect_preserves_head_and_origin(status):
+    handler = _SameOriginRedirectHandler()
+    request = Request("https://preview.test/history", method="HEAD")
+    location = "https://preview.test/history/"
+    redirected = handler.redirect_request(request, None, status, "", Message(), location)
+    assert redirected.full_url == location
+    assert redirected.get_method() == "HEAD"
+    with pytest.raises(HTTPError, match="Cross-origin"):
+        handler.redirect_request(request, None, status, "", Message(), "https://other.test/")

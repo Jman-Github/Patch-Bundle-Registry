@@ -12,15 +12,56 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 
 try:
-    from scripts.generate_database import packages_for, timestamp_rank
+    from scripts.generate_database import packages_for, public_patch_options, timestamp_rank
 except ModuleNotFoundError:
-    from generate_database import packages_for, timestamp_rank
+    from generate_database import packages_for, public_patch_options, timestamp_rank
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _notification_options(options):
+    rows = public_patch_options(options)
+    if not isinstance(rows, list) or len(rows) < 2:
+        return rows
+
+    # Recovery projects keyed objects as lists. Only unique keys make order immaterial.
+    seen = set()
+    for row in rows:
+        key = row.get("key") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key.strip() or key in seen:
+            return rows
+        seen.add(key)
+    return sorted(rows, key=lambda row: row["key"])
+
+
+def notification_inventory(patches):
+    """Compare extraction entries and public rows without catalog IDs or app enrichment."""
+    generated = {
+        "id", "legacy_id", "bundle_id", "source_id", "packages", "metadata_status",
+        "patch_metadata_version", "universal",
+    }
+    serialized = []
+    packages = set()
+    names = set()
+    for patch in patches:
+        content = {key: value for key, value in patch.items() if key not in generated}
+        if "options" in content:
+            content["options"] = _notification_options(content["options"])
+        content.setdefault("hidden", False)
+        content.setdefault("name", None)
+        # Recovery can serialize an omitted universal restriction as JSON null.
+        content.setdefault("compatiblePackages", None)
+        serialized.append(json.dumps(content, sort_keys=True, ensure_ascii=False))
+        names.add(patch.get("name") or "Unnamed patch")
+        packages.update(package["name"] for package in packages_for(patch))
+    return {
+        "fingerprint": hashlib.sha256(json.dumps(sorted(serialized)).encode()).hexdigest(),
+        "names": sorted(names), "packages": sorted(packages),
+    }
 
 
 def capture(root):
@@ -30,7 +71,10 @@ def capture(root):
     snapshot = read(manifest_path)["snapshot"]
     if not re.fullmatch(r"snapshots/[a-f0-9]{24}", snapshot):
         raise ValueError("Invalid catalog snapshot")
-    folder = root / "database" / snapshot
+    return capture_snapshot(root / "database" / snapshot)
+
+
+def capture_snapshot(folder):
     sources = {row["id"]: row for row in read(folder / "sources.json") if row["enabled"]}
     history = read(folder / "history.json")
     app_index = folder / "apps.json"
@@ -38,19 +82,23 @@ def capture(root):
         {app["package_name"]: app for app in read(app_index)} if app_index.exists() else {}
     )
 
-    def applications(patches):
+    def applications(inventory):
         return {
-            package["name"]: app_metadata.get(package["name"], {}).get("app_name")
-            or package["name"]
-            for patch in patches
-            for package in packages_for(patch)
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", package["name"])
+            name: app_metadata.get(name, {}).get("app_name") or name
+            for name in inventory["packages"]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", name)
         }
+
+    def verified(item):
+        return item["bundle"]["metadata_status"] == "verified" or "notification_inventory" in item
+
+    def comparison(item):
+        return item.get("notification_inventory") or notification_inventory(item["patches"])
 
     verified_history = {}
     for item in history.values():
         bundle = item["bundle"]
-        if bundle["source_id"] not in sources or bundle["metadata_status"] != "verified":
+        if bundle["source_id"] not in sources or not verified(item):
             continue
         category = (bundle["source_id"], bool(bundle["is_prerelease"]))
         previous = verified_history.get(category)
@@ -64,21 +112,18 @@ def capture(root):
         source = sources.get(bundle["source_id"])
         if source is None or not bundle["is_latest"]:
             continue
-        verified = bundle["metadata_status"] == "verified"
-        patches = item["patches"] if verified else []
-        # Positions and object key order are not patch changes.
-        serialized = sorted(
-            json.dumps(patch, sort_keys=True, ensure_ascii=False) for patch in patches
-        )
-        fingerprint = hashlib.sha256(json.dumps(serialized).encode()).hexdigest()
+        available = verified(item)
+        inventory = comparison(item) if available else notification_inventory([])
+        apps = applications(inventory)
         category = "prerelease" if bundle["is_prerelease"] else "release"
-        prior = verified_history.get((source["id"], bool(bundle["is_prerelease"])))
+        previous = verified_history.get((source["id"], bool(bundle["is_prerelease"])))
+        prior = comparison(previous) if not available and previous is not None else None
         releases[f"{source['id']}/{category}"] = {
             "name": f"{source['namespace']}/{source['repo']}",
             "category": category,
             "url": source.get("url"),
             "release_url": bundle.get("release_url") or source.get("url"),
-            "apps": applications(patches),
+            "apps": apps,
             "app_urls": {
                 package: (
                     "https://f-droid.org/packages/"
@@ -88,20 +133,15 @@ def capture(root):
                     else "https://play.google.com/store/apps/details?id="
                 )
                 + quote(package, safe="")
-                for package in applications(patches)
+                for package in apps
                 for info in [app_metadata.get(package, {})]
             },
-            "previous_apps": applications(prior["patches"]) if not verified and prior else None,
+            "previous_apps": applications(prior) if prior is not None else None,
             "version": bundle["version"],
-            "verified": verified,
-            "fingerprint": fingerprint,
-            "names": sorted({patch.get("name") or "Unnamed patch" for patch in patches}),
-            # Retain a known comparison if extraction finishes in a later refresh.
-            "previous_names": sorted(
-                {patch.get("name") or "Unnamed patch" for patch in prior["patches"]}
-            )
-            if not verified and prior is not None
-            else None,
+            "verified": available,
+            "fingerprint": inventory["fingerprint"],
+            "names": inventory["names"],
+            "previous_names": prior["names"] if prior is not None else None,
         }
     return releases
 
@@ -322,6 +362,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("capture", "notify"))
     parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--published", type=Path)
     args = parser.parse_args()
     if args.action == "capture":
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
@@ -334,10 +375,13 @@ def main():
         from scripts.refresh_issues import read_issues
     except ModuleNotFoundError:
         from refresh_issues import read_issues
-    after = capture(ROOT)
-    before = read(args.baseline) if args.baseline.exists() else after
-    if os.environ.get("CATALOG_REFRESH_FAILED") == "true":
-        after = before  # Failed publication must not announce unpublished changes.
+    before = read(args.baseline) if args.baseline.exists() else None
+    if before is None or os.environ.get("CATALOG_REFRESH_FAILED") == "true":
+        before = after = {}  # No reliable comparison, but still report refresh issues.
+    elif args.published is not None:
+        after = read(args.published) if args.published.is_file() else before
+    else:
+        after = capture(ROOT)
     contents = messages(
         before, after, read(ROOT / "config/site.json")["website"], read_issues(ROOT)
     )

@@ -130,7 +130,9 @@ internal fun completePatchMetadata(
     for (patch in loaded) {
         if (!converted.containsKey(patch)) {
             val raw = rawMetadata(patch)
-            unmatchedLoaded.getOrPut(raw) { ArrayDeque() }.addLast(patches.size)
+            // Reserve exact export identities first. An omitted export with identical metadata
+            // must not consume the occurrence belonging to a later, returned static field.
+            if (!labels.containsKey(patch)) unmatchedLoaded.getOrPut(raw) { ArrayDeque() }.addLast(patches.size)
             if (namespace == "app/morphe/patcher" &&
                 (raw["name"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank())
                 throw IncompletePatchInventory("Morphe public loader returned a patch without a name")
@@ -142,10 +144,10 @@ internal fun completePatchMetadata(
     // derived display labels must not turn those instances into duplicate patches.
     val seenExports = IdentityHashMap<Any, Boolean>()
     for (patch in exports) {
-        if (seenExports.put(patch, true) != null) continue
+        if (converted.containsKey(patch) || seenExports.put(patch, true) != null) continue
         val matches = unmatchedLoaded[rawMetadata(patch)]
         if (!matches.isNullOrEmpty()) matches.removeFirst()
-        else if (!converted.containsKey(patch)) patches += helperMetadata(patch)
+        else patches += helperMetadata(patch)
     }
     return JsonArray(patches)
 }

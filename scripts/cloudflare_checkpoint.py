@@ -10,6 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
+from scripts.catalog_reconciliation import rediscovered_releases
 from scripts.cloudflare_storage import BlobCache
 from scripts.history_files import (
     HISTORY_INDEX_NAMES,
@@ -93,6 +94,26 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _catalog_state(cloud):
+    active_fn = getattr(cloud, "active", None)
+    sql_fn = getattr(cloud, "sql", None)
+    if not callable(active_fn) or not callable(sql_fn):
+        return None
+    active = active_fn()
+    if not active:
+        return None
+    tips = sql_fn(
+        "SELECT seq,generation FROM catalog_generations"
+        " WHERE status='ready' ORDER BY seq DESC LIMIT 1"
+    )
+    tip = tips[0] if tips else active
+    # Rebuilds reuse sequence numbers, even for unrelated generations.
+    return {
+        "catalog_state": [active["seq"], tip["seq"]],
+        "catalog_generations": [active["generation"], tip["generation"]],
+    }
+
+
 def document(cloud, root):
     try:
         body = cloud.get(MANIFEST_KEY)
@@ -104,6 +125,19 @@ def document(cloud, root):
     if (result.get("format_version") not in (2, 3) or not isinstance(result.get("files"), dict)
             or not isinstance(result.get("blocks"), dict)):
         raise ValueError("Invalid checkpoint manifest")
+    if "catalog_state" in result and (
+        not isinstance(result["catalog_state"], list)
+        or len(result["catalog_state"]) != 2
+        or any(type(item) is not int or item < 1 for item in result["catalog_state"])
+    ):
+        raise ValueError("Invalid checkpoint catalog state")
+    if "catalog_generations" in result and (
+        "catalog_state" not in result
+        or not isinstance(result["catalog_generations"], list)
+        or len(result["catalog_generations"]) != 2
+        or not all(isinstance(item, str) and item for item in result["catalog_generations"])
+    ):
+        raise ValueError("Invalid checkpoint generation identities")
     for name in result["files"]:
         target(root, name)
     for digest in list(result["files"].values()) + list(result["blocks"].values()):
@@ -169,7 +203,13 @@ def save(cloud, root, *, cleanup_obsolete=True):
                     continue
                 name = path.relative_to(root).as_posix()
                 target(root, name)
-                body = validate_payload(name, path.read_bytes())
+                try:
+                    raw = path.read_bytes()
+                except FileNotFoundError:
+                    if name in HISTORY_DOCUMENTS:
+                        raise
+                    continue
+                body = validate_payload(name, raw)
                 files[name] = hashlib.sha256(body).hexdigest()
                 group = bucket(name)
                 if group not in streams:
@@ -209,6 +249,9 @@ def save(cloud, root, *, cleanup_obsolete=True):
             with (Path(temporary) / group).open("rb") as stream:
                 blocks[group] = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = {"format_version": 3, "files": files, "blocks": blocks}
+        state = _catalog_state(cloud)
+        if state is not None:
+            manifest.update(state)
         if manifest == previous:
             print("Checkpoint unchanged; no uploads", flush=True)
             if cleanup_obsolete:
@@ -295,6 +338,13 @@ def payloads(cloud, root, current):
 
 def restore(cloud, root, merge_ids, clean_inputs):
     current = document(cloud, root)
+    # Unbound archives can bootstrap an empty database, but cannot override
+    # a published catalog whose lineage cannot be established.
+    state = _catalog_state(cloud) or {}
+    if any((current or {}).get(key) != state.get(key)
+           for key in ("catalog_state", "catalog_generations")):
+        print("Skipping stale or unbound checkpoint for this catalog generation", flush=True)
+        return
     restored = {}
     if current is None:
         with legacy_archive(cloud) as archive:
@@ -316,6 +366,43 @@ def restore(cloud, root, merge_ids, clean_inputs):
         restored[ids_path] = encode(merge_ids(published, json.loads(restored[ids_path])))
     # Check every hash, path and ID conflict before the first local write.
     history_dir = (root / "internal/cache/history").resolve()
+    archive_path = history_dir / "archive.json"
+    manifest_path = root / "database/manifest.json"
+    if (state and archive_path in restored and archive_path.is_file() and manifest_path.is_file()
+            and json.loads(manifest_path.read_bytes()).get("generation")
+            == state["catalog_generations"][0]):
+        # A post-publish checkpoint may predate rollback reconciliation. Keep missing
+        # identities from the downloaded generation, but prefer newer discovery edits.
+        published = json.loads(archive_path.read_bytes())
+        pending = json.loads(restored[archive_path])
+        # Never carry a previous rollback's identity observations past activation.
+        if pending.get("rollback", {}).get("generations") != state["catalog_generations"]:
+            pending.pop("rollback", None)
+            if "rollback" in published:
+                pending["rollback"] = published["rollback"]
+        # Publication can reassign IDs without changing the source observation.
+        # The same scan's tombstones can be newer than its unchanged live rows.
+        # For that scan the generation already has the authoritative identities.
+        reconciled = {
+            key for key, row in pending["sources"].items()
+            if row.get("verified_at") and row == published["sources"].get(key)
+        }
+        pending["releases"] = {
+            key: row for key, row in pending["releases"].items()
+            if row["source_url"].lower() not in reconciled
+        }
+        updates = rediscovered_releases(published["releases"], pending["releases"])
+        for key in updates:
+            del pending["releases"][key]
+        for row in updates.values():
+            if row is None:
+                continue
+            if row["id"] in pending["releases"]:
+                raise ValueError("Conflicting recovered release identities")
+            pending["releases"][row["id"]] = row
+        for section in ("sources", "releases"):
+            pending[section] = {**published[section], **pending[section]}
+        restored[archive_path] = encode(pending)
     history_documents = {
         name: restored.pop(history_dir / name)
         for name in (*HISTORY_INDEX_NAMES, HISTORY_INDEX_UPDATE) if history_dir / name in restored

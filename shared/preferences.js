@@ -1,3 +1,5 @@
+import { canonicalBundleType } from "./catalog.js";
+
 // Save independent browsing preferences without requiring browser storage.
 const KEY = "patch-bundle-registry:browsing:v1";
 function normalize(value, grid, tab) {
@@ -5,7 +7,8 @@ function normalize(value, grid, tab) {
     const text = key => typeof state[key] === "string" ? state[key].slice(0, 512) : "";
     return {
         search: text("search"), package: text("package"), source: text("source"),
-        version: tab === "apps" ? "" : text("version"), type: text("type").replace(/^ReSeam/, "Reseam"),
+        version: tab === "apps" ? "" : text("version"),
+        type: canonicalBundleType(text("type")),
         release: normalizeReleaseFilter(state.release, tab),
         grid: typeof state.grid === "boolean" ? state.grid : grid
     };

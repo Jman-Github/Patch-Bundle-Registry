@@ -616,6 +616,211 @@ def test_force_refresh_marks_a_readable_deeply_nested_record(
     assert json.dumps(updated["extra"]).encode() == nested
 
 
+@pytest.mark.parametrize("scenario", [
+    "timeout", "digest_mismatch", "legacy_retry", "migration", "tampered", "different_owner",
+    "embedded", "bad_count", "unattributed", "unattributed_history",
+    "publishing", "publishing_embedded", "before_rename", "edited_after_rename",
+])
+def test_private_list_ownership_survives_snapshot_without_promoting_proof(tmp_path, scenario):
+    from test_generate_database import db, fixture, snapshot, write
+
+    folder = fixture(tmp_path, metadata_schema_version=2 if scenario == "migration" else 3)
+    owner = "a" * 64
+    observed = None if scenario in {"timeout", "digest_mismatch", "tampered"} else owner
+    for proof in folder.glob("*-extraction.json"):
+        row = db.read_json(proof)
+        row["bundle_type"] = "ReVanced:v22"
+        if scenario != "migration":
+            row.update(
+                status="runtime_parsing_failure" if observed else "artifact_download_timeout",
+                file_hash=observed, retained_audit_list_hash=row.pop("patch_list_hash"),
+            )
+            if scenario != "legacy_retry":
+                row["retained_audit_file_hash"] = owner
+        if scenario in {
+            "publishing", "publishing_embedded", "before_rename", "edited_after_rename",
+        }:
+            checksum = row["retained_audit_list_hash"]
+            row["pending_inventory"] = {
+                "list_hash": "0" * 64 if scenario == "before_rename" else checksum,
+                "fallback_patch_count": 1 if scenario == "publishing_embedded" else None,
+                "completeness_version": 0,
+            }
+            if scenario != "before_rename":
+                row["retained_audit_list_hash"] = "0" * 64
+            if scenario == "edited_after_rename":
+                row["pending_inventory"]["list_hash"] = "1" * 64
+        if scenario in {"unattributed", "unattributed_history", "tampered"}:
+            row.update(runtime=None, retained_audit_unattributed=True)
+        if scenario in {"embedded", "bad_count"}:
+            row["fallback_patch_count"] = 1 if scenario == "embedded" else 2
+        if scenario == "digest_mismatch":
+            row["status"] = "artifact_digest_mismatch"
+        if scenario == "tampered":
+            row["retained_audit_list_hash"] = "0" * 64
+        if scenario == "different_owner":
+            row["retained_audit_file_hash"] = "b" * 64
+        write(proof, row)
+    folder, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundle["metadata_status"] == "unverified"
+    assert bundle["file_hash"] == observed
+    assert all(b"retained_audit" not in file.read_bytes() for file in folder.rglob("*.json")
+               if file.name != "history.json")
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    history_only = scenario in {"timeout", "embedded", "unattributed_history"}
+    if history_only:
+        db.build_database(tmp_path, restore=False)
+    db.restore_catalog_cache(tmp_path)
+    proofs = list((tmp_path / "internal/cache").glob("*/*/*-extraction.json"))
+    assert len(proofs) == (1 if history_only else 3)
+    for proof in proofs:
+        restored = db.read_json(proof)
+        assert restored["file_hash"] == observed
+        assert restored["patch_list_hash"] is None
+        assert restored.get("retained_audit_unattributed", False) is scenario.startswith(
+            "unattributed"
+        )
+        if scenario in {"tampered", "different_owner", "edited_after_rename"}:
+            assert not restored.get("retained_audit_file_hash")
+            assert not restored.get("retained_audit_list_hash")
+        else:
+            patches = proof.with_name(proof.name.replace("-extraction", "-patches-list"))
+            assert restored["retained_audit_file_hash"] == owner
+            assert restored["retained_audit_list_hash"] == db.digest(patches.read_bytes())
+            assert restored["status"] == row["status"]
+            embedded = scenario in {"embedded", "publishing_embedded"}
+            assert restored.get("fallback_patch_count") == (1 if embedded else None)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_late_cooldown_survives_clean_runner_until_next_extraction(tmp_path, verified):
+    from test_generate_database import db, fixture, snapshot, write
+
+    current = fixture(tmp_path)
+    history = tmp_path / "internal/cache/history"
+    folder = history / "old-patch-bundles"
+    raw = folder / "old-stable-patches-bundle.json"
+    url = "https://example.test/old.rvp"
+    write(raw, {"version": "v0", "download_url": url})
+    write_index(history / "sources.json", {"old-stable": {
+        "patches": "https://github.com/owner/demo", "historical": True, "alias": "demo",
+        "cache_path": raw.relative_to(tmp_path).as_posix(),
+    }})
+    observed = "2025-01-01T00:00:00Z" if verified else None
+    if verified:
+        patches = folder / "old-stable-patches-list.json"
+        write(patches, {**db.read_json(current / "demo-stable-patches-list.json"), "version": "v0"})
+        write(folder / "old-stable-extraction.json", {
+            **db.read_json(current / "demo-stable-extraction.json"), "version": "v0",
+            "download_url": url, "attempted_at": observed,
+            "patch_list_hash": db.digest(patches.read_bytes()),
+            "force_pending": True, "completeness_version": 5, "bundle_type": "ReVanced:v22",
+        })
+    deferred = "2026-01-02T03:04:05.123456789Z"
+    write(folder / "old-stable-history-deferred.json", deferred)
+    stale = folder / "removed-stable-history-deferred.json"
+    write(stale, deferred)
+    base, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    old = next(row for row in rows if row["version"] == "v0")
+    assert old["patch_refresh_attempted_at"] == observed
+    assert all(b"history_deferred_at" not in file.read_bytes() for file in base.rglob("*.json")
+               if file.name != "history.json")
+    assert db.read_json(base / "history.json")[old["id"]]["history_deferred_at"] == deferred
+    assert not stale.exists()
+
+    (tmp_path / "internal").rename(tmp_path / "first-runner")
+    db.build_database(tmp_path, restore=False)
+    db.restore_catalog_cache(tmp_path)
+    marker, = history.glob("*/*-history-deferred.json")
+    assert db.read_json(marker) == deferred
+    proof = marker.with_name(marker.name.replace("-history-deferred", "-extraction"))
+    status = db.read_json(proof)
+    assert status["attempted_at"] == observed
+    assert (status.get("force_pending") is True) == verified
+    assert status["file_hash"] == ("a" * 64 if verified else None)
+    assert not list((tmp_path / "internal/cache/bundles").rglob("*-history-deferred.json"))
+
+    marker.unlink()
+    status.pop("force_pending", None)
+    write(proof, {**status, "attempted_at": "2026-01-03T00:00:00Z"})
+    db.build_database(tmp_path)
+    (tmp_path / "internal").rename(tmp_path / "second-runner")
+    db.restore_catalog_cache(tmp_path)
+    assert not list(history.glob("*/*-history-deferred.json"))
+
+
+@pytest.mark.parametrize("outcome", ["complete", "replace"])
+def test_deferred_force_survives_clean_runner_until_processed(tmp_path, monkeypatch, outcome):
+    from test_generate_database import db, fixture, snapshot, write
+
+    from scripts.prepare_refresh import prepare_extraction
+    from scripts.source_policy import write_extraction_policy
+
+    current = fixture(tmp_path)
+    source = "https://github.com/owner/demo"
+    directory = tmp_path / "internal/cache/history"
+    registry = {}
+    for version in ("v0", "v1"):
+        key = f"archive-{version}-stable"
+        folder = directory / f"archive-{version}-patch-bundles"
+        raw = folder / f"{key}-patches-bundle.json"
+        url = f"https://example.test/{version}.rvp" if version == "v0" else "https://example.test/demo.rvp"
+        write(raw, {"version": version, "download_url": url})
+        registry[key] = {
+            "patches": source, "historical": True, "alias": "demo",
+            "cache_path": raw.relative_to(tmp_path).as_posix(),
+        }
+        patches = folder / f"{key}-patches-list.json"
+        write(patches, {
+            **db.read_json(current / "demo-stable-patches-list.json"), "version": version,
+        })
+        proof = folder / f"{key}-extraction.json"
+        write(proof, {
+            **db.read_json(current / "demo-stable-extraction.json"),
+            "version": version, "download_url": url, "bundle_type": "ReVanced:v22",
+            "completeness_version": 5, "patch_list_hash": db.digest(patches.read_bytes()),
+        })
+    write_index(directory / "sources.json", registry)
+    write_extraction_policy(tmp_path)
+    monkeypatch.setenv("CATALOG_FORCE", "true")
+    prepare_extraction(tmp_path)
+    monkeypatch.delenv("CATALOG_FORCE")
+    for proof in (tmp_path / "internal/cache").glob("*/*/*-extraction.json"):
+        status = db.read_json(proof)
+        assert status["force_pending"] is True
+        if status["version"] == "v1":
+            status.pop("force_pending")
+            write(proof, status)
+    folder, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert {row["version"] for row in rows} == {"v0", "v1"}
+    assert all(row["metadata_status"] == "verified" for row in rows)
+    assert all(b"force_pending" not in file.read_bytes() for file in folder.rglob("*.json")
+               if file.name != "history.json")
+    (tmp_path / "internal").rename(tmp_path / "prior-runner")
+    if outcome == "complete":
+        # A snapshot-only checkpoint must not acknowledge unprocessed work.
+        db.build_database(tmp_path, restore=False)
+    db.restore_catalog_cache(tmp_path)
+    proofs = {db.read_json(p)["version"]: p for p in directory.glob("*/*-extraction.json")}
+    assert not db.read_json(proofs["v1"]).get("force_pending")
+    pending = db.read_json(proofs["v0"])
+    assert pending.pop("force_pending", None) is True
+    assert pending["status"] == "verified"
+    if outcome == "replace":
+        pending["file_hash"] = "b" * 64
+    write(proofs["v0"], pending)
+    db.restore_catalog_cache(tmp_path)
+    assert db.read_json(proofs["v0"]) == pending
+    db.build_database(tmp_path, restore=False)
+    (tmp_path / "internal").rename(tmp_path / "second-runner")
+    db.restore_catalog_cache(tmp_path)
+    restored = [db.read_json(p) for p in directory.glob("*/*-extraction.json")]
+    assert {row["version"]: row["file_hash"] for row in restored} == {
+        "v0": pending["file_hash"], "v1": "a" * 64,
+    }
+    assert not any(row.get("force_pending") for row in restored)
+
+
 def test_force_refresh_selects_both_folders_for_shared_alias(
     tmp_path, shared_alias_cache, monkeypatch
 ):

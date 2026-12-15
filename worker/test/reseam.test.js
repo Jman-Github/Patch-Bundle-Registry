@@ -20,6 +20,44 @@ test("old catalog family names migrate after integrity verification", async () =
   assert.equal(bundleTypeLabel("Morphe:V1"), "Morphe");
   assert.equal(bundleTypeLabel("Morphe:V2"), "Morphe");
 });
+test("Versioned filters select canonical families on snapshots and D1", async () => {
+  const {canonicalBundleType} = await import("../../shared/catalog.js");
+  const {d1Fixture} = await import("./d1-fixture.js");
+  for (const [type, family] of [["ReSeam:v1", "Reseam"], ["Reseam:2-beta.3", "Reseam"], ["Morphe:v2_1", "Morphe:V1"],
+    ["ReVanced:V4", "ReVanced:v22"], ["ReSeam", "Reseam"]]) {
+    const old = {...fixture().bundle, bundle_type:type};
+    const state = fixture({"bundles.json":[old], "app-bundles.json":[old], ["bundles/"+old.id+".json"]:old});
+    const d1 = d1Fixture();
+    try {
+      d1.add("app", "com.video", {package_name:"com.video",app_name:"Video",
+        bundles:[{bundle_id:d1.old.bundle.id,patch_count:1,versions:["1.0"]}]});
+      const store = d1.sqlite.prepare("UPDATE catalog_records SET data=json_set(data,'$.bundle_type',?) WHERE kind='bundle'");
+      for (const stored of [family, type]) {
+        store.run(stored);
+        for (const filter of [family, type]) {
+          const query = "?bundle_type=" + encodeURIComponent(filter);
+          const list = await d1.request("/bundles" + query);
+          assert.ok(list.total > 0, stored + " as " + filter);
+          assert.equal(list.data[0].bundle_type, family);
+          assert.equal((await d1.request("/bundles" + query + "&q=")).total, list.total);
+          assert.ok((await d1.request("/patches" + query)).data.length);
+          assert.equal((await d1.request("/apps" + query)).total, 1);
+        }
+      }
+      const list = await call(state, "/bundles?bundle_type="+type);
+      assert.equal(list.status, 200);
+      assert.ok(list.body.data.length, type);
+      assert.ok(list.body.data.every(row=>row.bundle_type===family), type);
+      assert.ok((await call(state, "/patches?bundle_type="+type)).body.data.length, type);
+      assert.equal((await d1.request("/history/bundles")).data[0].bundle_type, type);
+      store.run(type + "/");
+      assert.equal((await d1.request("/bundles?bundle_type="+family)).total, 0);
+    } finally { d1.sqlite.close(); }
+  }
+  for (const invalid of ["ReSeam:", "Reseam:bad value", "Morphe:x:y", "ReSeam:v2/"])
+    assert.equal(canonicalBundleType(invalid), invalid);
+});
+
 test("Reseam imports use the signed publisher's native index, with channel and pinning", async () => {
   const original = fixture();
   const publisher = { name: "patches", author: "Example", description: "Apps", public_key: "a".repeat(64) };
@@ -136,6 +174,24 @@ test("Reseam native index only follows trusted release-asset redirects and rejec
     ...index,releases:[{...index.releases[0],prerelease:"false"}]
   });
   assert.equal((await call(state,path)).status,502);
+});
+
+test("native imports select versioned Reseam releases before sorting mixed families", async () => {
+  const {bundle:other}=fixture();
+  const publisher={name:"patches",author:"owner",description:"",public_key:"a".repeat(64)};
+  for (const type of ["Reseam:v1","ReSeam:v1"]) {
+    const bundle={...other,id:"b".repeat(24),bundle_type:type,reseam_bundle:publisher};
+    const state=fixture({"bundles.json":[other,bundle],["bundles/"+bundle.id+".json"]:bundle});
+    const index={bundle:publisher,releases:[{version:bundle.version,created_at:"2026-10-17T12:00:00Z",
+      description:"Notes",download_url:"https://github.com/owner/repo/releases/download/v1/patches.reseam",
+      prerelease:false,patches:[]}]};
+    state.env.RESEAM_RELEASE_FETCH=async()=>Response.json(index);
+    for (const route of ["bundle","patches.json"]) {
+      const result=await call(state,"/api/reseam/"+route+"?source_url=https://github.com/owner/repo&version="+bundle.version);
+      assert.equal(result.status,200,type+" "+route);
+      assert.equal(result.body.bundle.public_key,publisher.public_key);
+    }
+  }
 });
 
 test("manager imports read only their compact source index and selected release", async () => {

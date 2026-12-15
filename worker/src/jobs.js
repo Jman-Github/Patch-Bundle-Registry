@@ -94,6 +94,17 @@ export class RefreshStatus {
     this.inFlight.set(key,pending);
     try { return (await pending).clone(); } finally { this.inFlight.delete(key); }
   }
+  async evictOldestIfFull(key) {
+    const entries = await this.ctx.storage.list({prefix:"job:",limit:100});
+    if (entries.size >= 100 && !entries.has(key)) {
+      let oldestKey = null, oldestExpires = Infinity;
+      for (const [entryKey, value] of entries) {
+        const exp = value?.expires ?? 0;
+        if (exp < oldestExpires) { oldestExpires = exp; oldestKey = entryKey; }
+      }
+      if (oldestKey !== null) await this.ctx.storage.delete(oldestKey);
+    }
+  }
   async read(key,id) {
     const now = Date.now();
     let entry = await this.ctx.storage.get(key);
@@ -103,17 +114,24 @@ export class RefreshStatus {
       // Reusing a list entry must not restart its freshness window. A newer
       // list also supersedes an older individual response for the same job.
       if (known && recent.expires >= (entry?.expires ?? 0)) return Response.json([known]);
-      if (entry?.expires > now) return Response.json(entry.rows);
+      if (entry?.expires > now) {
+        if (entry.notFound) return Response.json({error:"Refresh job not found"},{status:404});
+        return Response.json(entry.rows);
+      }
       const rows = await fetchJobs({...this.env,STATUS_GATE:()=>this.reserve(Boolean(id))},id ?? undefined);
       entry = { rows, expires: Date.now() + (this.env.GITHUB_STATUS_TOKEN ? 15000 : 120000) };
       // Keep a bounded cache of individual lookups.
-      if (id) {
-        const entries = await this.ctx.storage.list({prefix:"job:",limit:100});
-        if (entries.size >= 100 && !entries.has(key)) await this.ctx.storage.delete(entries.keys().next().value);
-      }
+      if (id) await this.evictOldestIfFull(key);
       await this.ctx.storage.put(key,entry);
       return Response.json(rows);
     } catch(error) {
+      if (id && error?.status === 404) {
+        await this.evictOldestIfFull(key);
+        await this.ctx.storage.put(key, {
+          notFound: true,
+          expires: Date.now() + (this.env.GITHUB_STATUS_TOKEN ? 15000 : 120000)
+        });
+      }
       if (Number.isFinite(error.retryAt)) await this.ctx.storage.put("github-cooldown",error.retryAt);
       return Response.json({error:error.message},{status:error.status ?? 503});
     }

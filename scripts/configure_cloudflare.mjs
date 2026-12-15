@@ -4,6 +4,7 @@ const backend = process.env.CATALOG_BACKEND ?? "legacy";
 if (!["legacy","d1"].includes(backend)) throw new Error("Invalid CATALOG_BACKEND");
 const config = JSON.parse(readFileSync(new URL("../worker/wrangler.jsonc",import.meta.url),"utf8"));
 const target = config.env.production;
+target.workers_dev = staging;
 target.vars = {...target.vars,CATALOG_BACKEND:backend};
 for (const name of ["CATALOG_SUBSCRIPTION_MAX_CONNECTIONS","CATALOG_SUBSCRIPTION_CONNECTIONS_PER_IP"])
   if (process.env[name]) {

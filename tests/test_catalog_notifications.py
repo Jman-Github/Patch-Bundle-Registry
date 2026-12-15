@@ -192,6 +192,99 @@ def test_capture_uses_public_latest_releases_and_survives_snapshot_pruning(tmp_p
     assert notify.changes(before, after)[1] == []
 
 
+@pytest.mark.parametrize("recovered", [False, True])
+def test_keyed_option_order_does_not_notify(tmp_path, recovered):
+    keyed = {"color": {"default": "blue"}, "alias": {"key": "enabled", "default": False}}
+    catalog(tmp_path, keyed)
+    before = notify.capture(tmp_path)
+
+    reordered = dict(reversed(keyed.items()))
+    if recovered:
+        reordered = [{"key": "enabled", "default": False}, {"key": "color", "default": "blue"}]
+    catalog(tmp_path, reordered)
+    after = notify.capture(tmp_path)
+    assert notify.messages(before, after, "") == []
+    assert after == before
+
+    catalog(tmp_path, {**keyed, "color": {"default": "red"}})
+    updated, added = notify.changes(after, notify.capture(tmp_path))
+    assert len(updated) == 1 and "patches updated" in updated[0] and not added
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        [{"key": "mode", "default": 1}, {"key": "mode", "default": 2}],
+        [{"key": "mode"}, {"default": 2}],
+        [{"key": "mode"}, {"key": " "}],
+        [{"key": "mode"}, {"key": None}],
+        [{"key": "mode"}, "legacy"],
+    ],
+)
+def test_ambiguous_option_rows_keep_order_and_duplicates(options):
+    def fingerprint(rows):
+        return notify.notification_inventory([{"options": rows}])["fingerprint"]
+
+    assert fingerprint(options) != fingerprint(options[::-1])
+    assert fingerprint(options) != fingerprint([*options, options[-1]])
+
+
+def test_keyed_option_comparison_preserves_inputs_and_other_lists():
+    options = [{"key": "z", "default": [1, 2]}, {"key": "a"}]
+    patch = {"options": options, "compatiblePackages": ["com.b", "com.a"]}
+    original = json.dumps(patch)
+    inventory = notify.notification_inventory([patch])
+    assert json.dumps(patch) == original
+    for change in (
+        {"options": [{**options[0], "default": [2, 1]}, options[1]]},
+        {"compatiblePackages": ["com.a", "com.b"]},
+    ):
+        updated = notify.notification_inventory([{**patch, **change}])
+        assert updated["fingerprint"] != inventory["fingerprint"]
+
+
+def test_recovered_universal_patch_does_not_notify_on_implicit_null():
+    original = {"name": "Universal"}
+    recovered = {**original, "compatiblePackages": None}
+    assert notify.notification_inventory([original]) == notify.notification_inventory([recovered])
+    restricted = {**original, "compatiblePackages": {"com.empty": []}}
+    assert notify.notification_inventory([restricted]) != notify.notification_inventory([recovered])
+
+
+def test_recovered_notification_inventory_preserves_options_and_compatibility():
+    patch = {"name": "A", "options": [{"default": False}], "compatiblePackages": {"com.a": ["1"]}}
+    inventory = notify.notification_inventory([patch])
+    public = {**patch, "hidden": False, "legacy_id": 4, "metadata_status": "verified",
+              "id": "bundle:0", "packages": [{"app_name": "A"}]}
+    assert notify.notification_inventory([public]) == inventory
+    for change in ({"options": [{"default": True}]}, {"compatiblePackages": {"com.a": ["2"]}}):
+        updated = notify.notification_inventory([{**public, **change}])
+        assert updated["fingerprint"] != inventory["fingerprint"]
+
+
+@pytest.mark.parametrize("outcome", ["active", "failed", "missing"])
+def test_cloud_notifications_read_only_the_activated_comparison(tmp_path, monkeypatch, outcome):
+    before = tmp_path / "before.json"
+    published = tmp_path / "published.json"
+    write(before, {"s/release": release()})
+    if outcome != "missing":
+        write(published, {"s/release": release("v2")})
+    write(tmp_path / "config/site.json", {"website": "https://example.test"})
+    delivered = []
+    monkeypatch.setattr(notify, "ROOT", tmp_path)
+    monkeypatch.setattr(notify, "send", lambda _url, contents: delivered.extend(contents))
+    monkeypatch.setattr(notify, "capture", lambda _: pytest.fail("Read unpublished local build"))
+    monkeypatch.setattr("sys.argv", ["notify", "notify", "--baseline", str(before),
+                                    "--published", str(published)])
+    monkeypatch.setenv("WEBHOOK_URL", "https://example.invalid")
+    monkeypatch.setenv("CATALOG_REFRESH_FAILED", str(outcome == "failed").lower())
+    notify.main()
+    if outcome == "active":
+        assert "v2" in delivered[0]["embeds"][0]["fields"][0]["value"]
+    else:
+        assert not delivered
+
+
 def test_delivery_splits_safely_and_respects_discord_retry_after(monkeypatch):
     requests, sleeps = [], []
 
@@ -250,12 +343,43 @@ def test_workflow_captures_before_any_published_checkpoint():
     assert workflow.index("notify_catalog_update.py notify") > workflow.index("HEAD:bundles")
     assert workflow.count('--baseline "$RUNNER_TEMP/catalog-before.json"') == 4
     cloud = workflow.split("  cloudflare:", 1)[1]
+    assert '--notification-output "$RUNNER_TEMP/catalog-published.json"' in cloud
+    assert '--published "$RUNNER_TEMP/catalog-published.json"' in cloud
     assert cloud.index("notify_catalog_update.py capture") < cloud.index(
         "scripts.run_catalog_refresh"
     )
     assert cloud.index("notify_catalog_update.py notify") > cloud.index(
         "scripts.cloudflare_catalog publish"
     )
+
+
+def test_targeted_inputs_are_local_to_the_refresh_step():
+    workflow = (notify.ROOT / ".github/workflows/catalog-updater.yml").read_text(encoding="utf-8")
+    legacy = workflow.split("  cloudflare:", 1)[0]
+    before, refresh = legacy.split("      - name: Refresh and publish catalog progress", 1)
+    step, after = refresh.split("      - name: Build and validate catalog", 1)
+    for variable in ("CATALOG_SOURCE", "CATALOG_FORCE"):
+        assert f"          {variable}:" in step
+        assert variable not in before and variable not in after
+
+
+def test_cloud_upload_excludes_sites_using_legacy_storage():
+    workflow = (notify.ROOT / ".github/workflows/catalog-updater.yml").read_text(encoding="utf-8")
+    cloud_job = workflow.split("  cloudflare:", 1)[1]
+    step = cloud_job.split("- name: Upload catalog for Pages", 1)[1].split("uses:", 1)[0]
+    assert "vars.CATALOG_PAGES_ENABLED == 'true'" in step
+    assert "vars.CATALOG_BACKEND == 'd1'" in step
+
+
+def test_pages_accounts_for_already_pushed_checkpoints():
+    workflow = (notify.ROOT / ".github/workflows/catalog-updater.yml").read_text(encoding="utf-8")
+    git_job = workflow.split("  cloudflare:", 1)[0]
+    assert git_job.index("base=$(git rev-parse HEAD)") < git_job.index("run_catalog_refresh.py")
+    assert "BASE_COMMIT: ${{ steps.refresh.outputs.base }}" in git_job
+    assert 'git diff --quiet "$BASE_COMMIT" HEAD -- database' in git_job
+    push, upload = git_job.split("- name: Upload catalog for Pages", 1)
+    assert "if: steps.commit.outputs.changed == 'true'" in push
+    assert "if: steps.commit.outputs.site_changed == 'true'" in upload
 
 
 def test_delayed_extraction_reports_additions_against_last_verified_release(tmp_path):

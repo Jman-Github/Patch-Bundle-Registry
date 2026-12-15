@@ -1,6 +1,6 @@
 import test from "node:test";
 import { importFormatAction } from "../../shared/actions.js";
-import { reseamNativeImportPath } from "../../shared/catalog.js";
+import { bundleImages, bundleImportPath, reseamNativeImportPath } from "../../shared/catalog.js";
 import assert from "node:assert/strict";
 import {
   latestReleaseIds, catalogStats, historicalCatalogStats, patchMatchesSearch, repositoryNames, matchesReleaseFilter, countLabel
@@ -80,7 +80,7 @@ test("Repository labels suppress case-only duplicates and retain actual renames"
 // Exercise the real card event handlers without a browser or network requests.
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { iconAction } from "../../shared/actions.js";
+import { iconAction, safeExternalUrl } from "../../shared/actions.js";
 
 function cardHarness(bundleType = "ReVanced:v21", overrides = {}, fetchChangelog = async () => "Full release notes") {
   const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
@@ -110,11 +110,11 @@ function cardHarness(bundleType = "ReVanced:v21", overrides = {}, fetchChangelog
     }
   };
   const context = {
-    iconAction, importFormatAction, reseamNativeImportPath,
+    iconAction, importFormatAction, reseamNativeImportPath, safeExternalUrl,
     bindActions() {}, URL, siteConfig:{api:"https://api.test"},
     document, detailsBrowser:{activateCard(card,fn){card.openDetails=fn;},openBundle(...args){opened.push(args);}}, escapeHtml: value => String(value || ""), repositoryNames,
     releaseTagUrl: () => "", bundleTypeLabel: type => type,
-    formatDate: () => "", bundleImportPath: () => "/v3/bundle",
+    formatDate: () => "", bundleImportPath,
     currentBundleVersion: "", cachedMarkdown: (id, key, value) => { markdown.push(value); return "Rendered: " + value; },
     changelogViews: new Map(), RENDER_CACHE_LIMIT: 500,
     bundleChangelog: bundle => { reads.push(bundle.id); return fetchChangelog(bundle); },
@@ -232,4 +232,41 @@ test("Bundle cards show app counts and compact labeled actions", () => {
   assert.doesNotMatch(cardHarness("Morphe:V1").render().innerHTML,/aria-label="Download bundle"/);
   assert.match(card.innerHTML,/aria-label="Copy remote bundle URL"/);
   assert.doesNotMatch(card.innerHTML,/Explore apps and patch options/);
+});
+
+test("Website entrypoint parses cleanly as an ES module", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const appPath = fileURLToPath(new URL("../../web/app.js", import.meta.url));
+  execFileSync(process.execPath, ["--check", appPath], { stdio: "pipe" });
+});
+
+test("Card import links pin historical releases but follow a channel's current release", () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const context = {bundleImages, currentLatestIds:new Set()};
+  runInNewContext(source.slice(source.indexOf("function transformBundle("),
+    source.indexOf("async function renderReleaseFeed(")), context);
+  for (const is_latest of [false, true]) {
+    const row = {id:"a", source:{url:"https://github.com/team/patches"}, bundle_type:"ReSeam:v1",
+      version:"v1+beta", is_latest, is_prerelease:true, metadata_status:"verified"};
+    const card = cardHarness(row.bundle_type, context.transformBundle(row)).render();
+    const links = Array.from(card.innerHTML.matchAll(/data-copy-text="([^"]+)"/g), match => new URL(match[1]));
+    assert.deepEqual(links.map(url => url.pathname), ["/api/reseam/bundle", "/api/reseam/patches.json"]);
+    for (const url of links) {
+      assert.equal(url.searchParams.get("source_url"), row.source.url);
+      assert.equal(url.searchParams.get("version"), is_latest ? "latest" : row.version);
+      assert.equal(url.searchParams.get("channel"), "prerelease");
+    }
+  }
+  assert.doesNotMatch(cardHarness("reseam:v1").render().innerHTML, /data-copy-text="https:\/\/api\.test\/null"/);
+});
+
+test("GraphiQL preview sends HTTP to the preview proxy but subscriptions to the WebSocket API", () => {
+  const page = readFileSync(new URL("../../web/graphiql/index.html", import.meta.url), "utf8");
+  const code = page.slice(page.indexOf("const config = await response.json();") + "const config = await response.json();".length,
+    page.indexOf("const sharedQuery ="));
+  const config = {api:"https://api.test", explorer_api:"http://localhost:8790"};
+  const fetcher = runInNewContext(code + "fetcher", {config, URL, GraphiQL:{createFetcher:options => options}});
+  assert.equal(fetcher.url, "http://localhost:8790/v1/graphql");
+  assert.equal(fetcher.subscriptionUrl, "wss://api.test/v1/graphql");
 });

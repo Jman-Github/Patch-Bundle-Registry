@@ -32,26 +32,30 @@ def stable_id(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
+def tag_lookup_rank(row):
+    # Older archives used True for the first fallback. A position preserves the
+    # order of earlier owners when the current owner moves to another tag.
+    return (
+        -row.get("identity_tag_fallback", 0),
+        row.get("availability") == "available",
+        timestamp_rank(row.get("last_verified_at")),
+        timestamp_rank(row.get("first_seen_at")),
+    )
+
+
 class ArchiveReleaseIds:
     def __init__(self, records):
         self.records = records
         self.by_upstream_id = {}
         self.by_tag = {}
 
-        def rank(row):
-            return (
-                row.get("availability") == "available",
-                timestamp_rank(row.get("last_verified_at")),
-                timestamp_rank(row.get("first_seen_at")),
-            )
-
         for identity, row in records.items():
             source = row["source_url"].lower()
             if row.get("upstream_id") is not None:
                 self.by_upstream_id[source, str(row["upstream_id"])] = identity
-            if tag := row.get("tag"):
+            if tag := row.get("identity_tag", row.get("tag")):
                 previous = self.by_tag.get((source, tag))
-                if previous is None or rank(row) > rank(records[previous]):
+                if previous is None or tag_lookup_rank(row) > tag_lookup_rank(records[previous]):
                     self.by_tag[source, tag] = identity
 
     def identify(self, source, releases):
@@ -146,11 +150,15 @@ def reconcile_archive(root, inventory, release_sets):
                 state["checked_at"] = now
             continue
         seen = set()
+        rollback = archive.get("rollback")
+        observations, displaced = [], {}
         previous_releases = releases_by_source.get(source_id, {})
         for release, identity in release_ids.identify(canonical, releases):
             upstream_id = release.get("id")
             tag = release.get("tag_name")
             seen.add(identity)
+            if rollback:
+                observations.append([identity, upstream_id, tag])
             keys = (
                 "id",
                 "node_id",
@@ -172,6 +180,12 @@ def reconcile_archive(root, inventory, release_sets):
             )
             raw = {key: release[key] for key in keys if key in release}
             previous = archive["releases"].get(identity, {})
+            if rollback and rollback["scans"].get(canonical) and previous and (
+                previous.get("tag") != tag
+                or previous.get("raw_metadata", {}).get("id") != upstream_id
+            ):
+                # Only save a prior row when a new binding would overwrite its metadata.
+                displaced[identity] = previous
             text = publisher_release_notes(release)
             reseam_asset = reseam_metadata_asset(url, release)
             reseam_revision = (
@@ -243,6 +257,12 @@ def reconcile_archive(root, inventory, release_sets):
                 }:
                     record["last_verified_at"] = previous.get("last_verified_at", now)
             archive["releases"][identity] = record
+        if rollback:
+            # A checkpoint may survive several successful scans of a rolled-back
+            # catalog. A later ID-less page can erase evidence of a tag rename.
+            scans = rollback["scans"].setdefault(canonical, [])
+            if not scans or scans[-1][1] != observations:
+                scans.append([now, observations, displaced])
         releases_changed = any(identity not in previous_releases for identity in seen)
         for identity, previous in previous_releases.items():
             if identity not in seen:
@@ -270,6 +290,10 @@ def reconcile_archive(root, inventory, release_sets):
         else:
             state["checked_at"] = now
             state["verified_at"] = now
+    if "rollback" in archive:
+        scans = archive["rollback"]["scans"]
+        for url in scans.keys() - configured:
+            del scans[url]
     archive["sources"] = {key: row for key, row in archive["sources"].items() if key in configured}
     archive["releases"] = {
         key: row

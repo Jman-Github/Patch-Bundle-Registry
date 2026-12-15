@@ -37,6 +37,10 @@ internal data class RuntimeConfiguration(
 internal data class InstalledRuntime(val classpath: String = "", val available: Boolean = false,
                                      val executable: String = "")
 @Serializable
+internal data class PendingInventory(
+    val list_hash: String, val fallback_patch_count: Int? = null, val completeness_version: Int = 0
+)
+@Serializable
 internal data class ExtractionRecord(
     val version: String, val download_url: String, val status: String,
     val file_hash: String? = null, val runtime: String? = null,
@@ -48,7 +52,15 @@ internal data class ExtractionRecord(
     val parser_revision: String? = null, val completeness_version: Int = 0,
     val runtime_attempts: List<RuntimeAttempt> = emptyList(),
     val fallback_patch_count: Int? = null,
-    val force_pending: Boolean = false
+    val force_pending: Boolean = false,
+    // Binds a retry to the untouched list. Only patch_list_hash can attest a verified extraction.
+    val retained_audit_list_hash: String? = null,
+    val retained_audit_file_hash: String? = null,
+    val retained_audit_unattributed: Boolean = false,
+    // A completed deletion no longer owns a list. Other channels can still have older proof.
+    val retired_inventories: Map<String, String?> = emptyMap(),
+    val pending_inventory: PendingInventory? = null,
+    val artifact_observed_at: String? = null
 )
 internal data class RuntimeResult(val patches: JsonArray?, val status: String,
                                   val hash: String? = null, val runtime: String? = null,
@@ -156,7 +168,7 @@ internal fun prioritizeReseamEngine(candidates: List<RuntimeDefinition>, require
     val wanted = if (required.isBlank()) null else {
         runCatching { PatcherVersion.parse(required) }.getOrNull() ?: return candidates
     }
-    if (wanted == null || wanted < PatcherVersion.parse("0.8.0")) {
+    if (wanted == null || wanted < firstNativeReseamEngine) {
         candidates.firstOrNull { it.loader == "reseam-jvm" }?.let { preferred ->
             return listOf(preferred) + candidates.filter { it.id != preferred.id }
         }
@@ -173,16 +185,11 @@ internal fun prioritizeReseamEngine(candidates: List<RuntimeDefinition>, require
         listOf(preferred) + candidates.filter { it.id != preferred.id }
 }
 
-private fun loadRuntimeConfiguration(): RuntimeConfiguration {
-    val path = System.getProperty("catalog.runtime.config")
-        ?: File("..", "config/patcher-runtimes.json").absolutePath
-    return runtimeJson.decodeFromString(File(path).readText())
-}
-private fun installedRuntimes(): Map<String, InstalledRuntime> {
-    val path = System.getProperty("catalog.runtime.manifest")
-        ?: File("build", "runtime-classpaths.json").absolutePath
-    return runtimeJson.decodeFromString(File(path).readText())
-}
+private fun loadRuntimeConfiguration(): RuntimeConfiguration =
+    runtimeJson.decodeFromString(defaultRuntimeConfigFile().readText())
+
+private fun installedRuntimes(): Map<String, InstalledRuntime> =
+    runtimeJson.decodeFromString(defaultRuntimeManifestFile().readText())
 internal fun sha256(bytes: ByteArray): String =
     HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
@@ -241,6 +248,32 @@ private fun retainWorkerLog(log: File, hash: String, runtime: String) = synchron
     Unit
 }
 
+// Downloads and publication run in the parent. Inspection workers may run
+// publisher code, so they must not inherit CI credentials or command files.
+private val workerEnvironment = setOf(
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ", "JAVA_HOME", "CLASSPATH",
+    "PYTHON", "PYTHONHOME", "PYTHONPATH", "PYTHONUTF8", "VIRTUAL_ENV",
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"
+)
+
+internal fun ProcessBuilder.restrictWorkerEnvironment(): ProcessBuilder = apply {
+    environment().keys.removeIf { it.uppercase() !in workerEnvironment }
+}
+
+internal fun runtimeLoaderArguments(loader: String, classpath: String): List<String> {
+    // Pass only one classpath. Repeating it can exceed the Windows command line limit.
+    val property = when (loader) {
+        "reseam-jvm" -> return listOf("-Dcatalog.runtime.config=${defaultRuntimeConfigFile().absoluteFile.normalize()}")
+        "revanced-modern" -> "revanced.patcher22.classpath"
+        "revanced-v3", "revanced-legacy" -> "revanced.patcher21.classpath"
+        "morphe" -> "morphe.patcher.classpath"
+        else -> return emptyList()
+    }
+    return listOf("-Djava.system.class.loader=${WorkerSystemClassLoader::class.java.name}", "-D$property=$classpath")
+}
+
 /** Independently implements upstream worker restart/deadline behavior.
  * Reference: https://github.com/brosssh/revanced-external-bundles/blob/3a59398d667c83cd7033f859f3cb59237da92b3f/src/main/kotlin/me/brosssh/bundles/workers/PatchWorkerClient.kt
  */
@@ -254,7 +287,7 @@ private fun extractWithRuntime(
         if (System.nanoTime() >= deadline) return RuntimeResult(null, "runtime_timeout", hash)
         val output = File.createTempFile("catalog-result", ".json")
         val log = File.createTempFile("catalog-worker", ".log")
-        val workspace = File(output.parentFile, output.name + ".jars")
+        val workspace = File(output.parentFile, output.name + ".jars").apply { mkdirs() }
         var process: Process? = null
         var successful = false
         try {
@@ -268,27 +301,22 @@ private fun extractWithRuntime(
                 }
                 ProcessBuilder(arguments).redirectOutput(output).redirectError(log)
             } else {
-                // Repeating a long classpath for unrelated loaders can exceed
-                // Windows' process command limit before the worker even starts.
-                val property = when (runtime.loader) {
-                    "revanced-modern" -> "revanced.patcher22.classpath"
-                    "revanced-v3", "revanced-legacy" -> "revanced.patcher21.classpath"
-                    "morphe" -> "morphe.patcher.classpath"
-                    else -> null
-                }
-                val command = mutableListOf(java, "-Xmx${settings.max_heap}")
+                val command = mutableListOf(
+                    java,
+                    "-Xmx${settings.max_heap}",
+                    "-Djava.io.tmpdir=${workspace.absolutePath}"
+                )
                 for (key in listOf("catalog.download.max_bytes", "catalog.download.timeout_seconds"))
                     System.getProperty(key)?.let { command += "-D$key=$it" }
-                if (property != null) command += "-D$property=${installation.classpath}"
+                command += runtimeLoaderArguments(runtime.loader, installation.classpath)
                 command += listOf(
-                    "-cp", listOf(System.getProperty("java.class.path"), installation.classpath, artifact.absolutePath)
-                        .filter(String::isNotBlank).joinToString(File.pathSeparator),
+                    "-cp", System.getProperty("java.class.path"),
                     "me.jman.parser.MainKt", "--runtime-worker", runtime.loader,
                     artifact.absolutePath, output.absolutePath
                 )
                 ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log)
             }
-            process = builder.start()
+            process = builder.restrictWorkerEnvironment().start()
             while (true) {
                 val remaining = deadline - System.nanoTime()
                 if (remaining <= 0) return RuntimeResult(null, "runtime_timeout", hash)
@@ -309,6 +337,9 @@ private fun extractWithRuntime(
                         parseReseamInspection(output.readText(), hash, runtime.coordinate).also {
                             successful = it.status == "verified"
                         }
+                    } catch (incomplete: IncompletePatchInventory) {
+                        RuntimeResult(null, "incomplete_patch_inventory", hash, terminal = true,
+                            cause = workerFailure(incomplete).second)
                     } catch (_: Exception) {
                         RuntimeResult(null, "invalid_patch_metadata", hash, terminal = true)
                     }
@@ -332,7 +363,8 @@ private fun extractWithRuntime(
                     if (!isUsablePatchArray(patches))
                         return RuntimeResult(null, "invalid_patch_metadata", hash, terminal = true)
                     successful = true
-                    return RuntimeResult(patches, "verified", hash, runtime.coordinate, completenessVersion = 4)
+                    return RuntimeResult(patches, "verified", hash, runtime.coordinate,
+                        completenessVersion = AUDITED_EXPORT_COMPLETENESS)
                 }
                 else -> failure = "runtime_initialization_failure"
             }
@@ -344,6 +376,7 @@ private fun extractWithRuntime(
             failure = "runtime_initialization_failure"
         } finally {
             if (process?.isAlive == true) {
+                runCatching { process.toHandle().descendants().forEach { it.destroyForcibly() } }
                 process.destroyForcibly()
                 try { process.waitFor(5, TimeUnit.SECONDS) }
                 catch (_: InterruptedException) { Thread.currentThread().interrupt() }
@@ -359,9 +392,13 @@ private fun extractWithRuntime(
     return RuntimeResult(null, failure, hash)
 }
 
+private fun RuntimeResult.satisfiesExportAudit(auditHash: String?): Boolean =
+    auditHash == null || hash != auditHash || completenessVersion >= AUDITED_EXPORT_COMPLETENESS
+
 internal fun extractWithRuntimes(
     uri: URI, legacy: Boolean, familyHint: String? = null, previous: ExtractionRecord? = null,
-    force: Boolean = System.getenv("CATALOG_FORCE") == "true", providerDigest: String? = null
+    force: Boolean = System.getenv("CATALOG_FORCE") == "true", providerDigest: String? = null,
+    exportAuditHash: String? = null
 ): RuntimeResult {
     val hint = canonicalBundleFamily(familyHint)
     val family = when (hint) {
@@ -377,22 +414,33 @@ internal fun extractWithRuntimes(
     }
     // Only a content digest lets another request reuse this URL's verified download.
     val checksum = providerSha256(providerDigest)
-        ?: return extractArtifact(uri, family, previous, force, providerDigest)
+        ?: return extractArtifact(uri, family, previous, force, providerDigest, exportAuditHash)
     val cacheKey = "$force:$family:$uri|$checksum"
     return synchronized(runtimeLocks[Math.floorMod(cacheKey.hashCode(), runtimeLocks.size)]) {
-        runtimeResults[cacheKey] ?: extractArtifact(uri, family, previous, force, providerDigest).also {
+        val cached = runtimeResults[cacheKey]?.let { prior ->
+            // Another URL may have audited these bytes since this download was cached.
+            if (prior.completenessVersion >= AUDITED_EXPORT_COMPLETENESS) prior
+            else ExtractionCache.get(family, checksum, force)
+                ?.takeIf { it.completenessVersion >= AUDITED_EXPORT_COMPLETENESS }
+                ?.also { runtimeResults[cacheKey] = it } ?: prior
+        }?.takeIf { it.satisfiesExportAudit(exportAuditHash) }
+        cached ?: extractArtifact(uri, family, previous, force, providerDigest, exportAuditHash).also {
             if (it.status == "verified") runtimeResults[cacheKey] = it
         }
     }
 }
 
 private fun extractArtifact(
-    uri: URI, family: String, previous: ExtractionRecord?, force: Boolean, providerDigest: String?
+    uri: URI, family: String, previous: ExtractionRecord?, force: Boolean, providerDigest: String?,
+    exportAuditHash: String?
 ): RuntimeResult {
     val artifact = File.createTempFile("catalog-bundle", ".jar")
+    var observedHash: String? = null
     return try {
         try {
             downloadToFile(uri.toURL(), artifact)
+        } catch (_: ProviderCooldown) {
+            return RuntimeResult(null, "provider_cooldown", paused = true)
         } catch (error: Exception) {
             val status = when {
                 error is java.net.SocketTimeoutException || error.message == "Bundle download deadline exceeded" -> "artifact_download_timeout"
@@ -403,7 +451,8 @@ private fun extractArtifact(
         }
         val hash = sha256(artifact)
         if (!matchesProviderDigest(providerDigest, hash, providerDigest))
-            return RuntimeResult(null, "artifact_digest_mismatch", hash)
+            return RuntimeResult(null, "artifact_digest_mismatch")
+        observedHash = hash
         // Still download and hash to detect replacements at unchanged URLs.
         if (!force && previous?.terminal == true && previous.status != "verified" && previous.file_hash.equals(hash, ignoreCase = true) &&
             canonicalBundleFamily(previous.bundle_type) == family &&
@@ -411,15 +460,16 @@ private fun extractArtifact(
             return RuntimeResult(null, previous.status, hash, terminal = true, paused = true)
         }
         val result = ExtractionCache.withArtifact(family, hash) {
-            ExtractionCache.get(family, hash, force) ?: extractDownloadedArtifact(artifact, hash, family).also {
+            val cached = ExtractionCache.get(family, hash, force)?.takeIf { it.satisfiesExportAudit(exportAuditHash) }
+            cached ?: extractDownloadedArtifact(artifact, hash, family).also {
                 ExtractionCache.put(family, it)
             }
         }
-        if (result.patches == null && family != "Reseam" && !Thread.currentThread().isInterrupted) {
+        if (!result.paused && result.patches == null && family != "Reseam" && !Thread.currentThread().isInterrupted) {
             result.copy(embeddedMetadata = embeddedPatchMetadata(artifact))
         } else result
     } catch (_: Exception) {
-        RuntimeResult(null, "runtime_initialization_failure")
+        RuntimeResult(null, "runtime_initialization_failure", observedHash)
     } finally {
         artifact.delete()
     }
@@ -451,7 +501,9 @@ private fun extractDownloadedArtifact(artifact: File, hash: String, family: Stri
     }
     if (candidates.isEmpty()) return RuntimeResult(null, "missing_compatible_runtime", hash, terminal = true)
     val support = try { supportArtifacts(config,hash) }
-        catch (_: IllegalArgumentException) {
+        catch (_: ProviderCooldown) {
+            return RuntimeResult(null, "provider_cooldown", hash, paused = true)
+        } catch (_: IllegalArgumentException) {
             return RuntimeResult(null,"runtime_configuration_failure",hash,terminal=true)
         } catch (_: Exception) {
             return RuntimeResult(null,"runtime_support_unavailable",hash,
@@ -461,7 +513,8 @@ private fun extractDownloadedArtifact(artifact: File, hash: String, family: Stri
     var failure = "runtime_initialization_failure"
     var allRejected = true
     val attempts = mutableListOf<RuntimeAttempt>()
-    var remaining = candidates
+    var remaining = if (family == "Reseam" && isLegacyJvmReseamContainer(artifact))
+        prioritizeReseamEngine(candidates, "") else candidates
     while (remaining.isNotEmpty()) {
         val runtime = remaining.first()
         remaining = remaining.drop(1)
@@ -487,16 +540,23 @@ private fun extractDownloadedArtifact(artifact: File, hash: String, family: Stri
 
 internal fun recordExtraction(
     output: File, version: String, uri: URI, result: RuntimeResult,
-    providerDigest: String? = null, family: String? = null, publishedList: ByteArray? = null
-) {
+    providerDigest: String? = null, family: String? = null, publishedList: ByteArray? = null,
+    retained: InventoryBinding? = null, retirements: Map<String, String?> = emptyMap(),
+    publishing: PendingInventory? = null
+): ExtractionRecord {
     val listHash = if (result.status == "verified") sha256(requireNotNull(publishedList)) else null
     val record = ExtractionRecord(version, uri.toString(), result.status, result.hash,
                                   result.runtime, listHash,
                                   java.time.Instant.now().toString(),
                                   if (result.status == "verified") null else runtimeFingerprint(), providerDigest,
                                   result.terminal, family, runtimeConfigHash(), result.reseamBundle,
-                                  parserRevision(), result.completenessVersion, result.attempts.take(40), result.fallbackPatchCount)
+                                  parserRevision(), result.completenessVersion, result.attempts.take(40), result.fallbackPatchCount,
+                                  retained_audit_list_hash = retained?.listHash,
+                                  retained_audit_file_hash = retained?.fileHash,
+                                  retained_audit_unattributed = retained?.unattributed == true,
+                                  retired_inventories = retirements, pending_inventory = publishing)
     atomicWriteText(output, runtimeJson.encodeToString(record) + "\n")
+    return record
 }
 
 internal fun runtimeWorker(args: Array<String>) {
@@ -541,7 +601,7 @@ internal fun runtimeWorker(args: Array<String>) {
 
 private val sha256Pattern = Regex("[a-f0-9]{64}")
 
-private fun providerSha256(value: String?): String? =
+internal fun providerSha256(value: String?): String? =
     value?.trim()?.lowercase()?.removePrefix("sha256:")?.takeIf(sha256Pattern::matches)
 
 /** Provider SHA-256 hashes invalidate proof when an artifact changes at its URL. */

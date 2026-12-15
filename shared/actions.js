@@ -6,9 +6,20 @@ const paths = {
     repository: '<path d="M5 3h14v18H5zM8 7h8M8 11h8M8 15h4"/>',
     signature: '<path d="m12 3 8 4v5c0 5-8 9-8 9s-8-4-8-9V7zM8 12l3 3 5-6"/>'
 };
+export function safeExternalUrl(value) {
+    if (!value) return "";
+    try {
+        const url = new URL(String(value));
+        return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? String(value) : "";
+    } catch {
+        return "";
+    }
+}
 export function iconAction(kind, label, escape, {href, copy, disabled = false} = {}) {
-    const tag = href ? "a" : "button";
-    const target = href ? `href="${escape(href)}" target="_blank" rel="noopener noreferrer"` :
+    const safeHref = href !== undefined ? safeExternalUrl(href) : undefined;
+    if (href !== undefined && !safeHref) return "";
+    const tag = safeHref ? "a" : "button";
+    const target = safeHref ? `href="${escape(safeHref)}" target="_blank" rel="noopener noreferrer"` :
         `type="button" ${disabled ? "disabled" : ""} data-copy-text="${escape(copy ?? "")}"`;
     return `<${tag} class="icon-action" ${target} aria-label="${escape(label)}" data-tooltip="${escape(label)}">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[kind]}</svg>
@@ -40,27 +51,44 @@ export function bindActions(container) {
     const showFeedback = new Map();
     container.querySelectorAll(".copy-format-trigger").forEach(trigger => {
         if (!trigger.classList?.contains?.("copy-format-trigger")) return;
+        const options = trigger.parentElement.querySelector(".copy-format-options");
+        let removeOutsideListener = null;
+        const closeMenu = () => {
+            options.hidden = true;
+            trigger.setAttribute("aria-expanded", "false");
+            removeOutsideListener?.();
+            removeOutsideListener = null;
+        };
+        trigger._closeCopyFormatMenu = closeMenu;
         trigger.addEventListener("click", event => {
             event.preventDefault();
             event.stopPropagation();
-            const options = trigger.parentElement.querySelector(".copy-format-options");
-            options.hidden = !options.hidden;
-            trigger.setAttribute("aria-expanded", String(!options.hidden));
+            if (!options.hidden) {
+                closeMenu();
+                return;
+            }
+            options.hidden = false;
+            trigger.setAttribute("aria-expanded", "true");
+            if (globalThis.document?.addEventListener) {
+                const onOutside = pointerEvent => {
+                    if (trigger.parentElement.contains?.(pointerEvent.target)) return;
+                    closeMenu();
+                };
+                globalThis.document.addEventListener("pointerdown", onOutside, true);
+                removeOutsideListener = () => globalThis.document?.removeEventListener?.("pointerdown", onOutside, true);
+            }
         });
         trigger.parentElement.addEventListener("focusout", event => {
             if (trigger.parentElement.contains(event.relatedTarget)) return;
-            trigger.parentElement.querySelector(".copy-format-options").hidden = true;
-            trigger.setAttribute("aria-expanded", "false");
+            closeMenu();
         });
         // Escape must also work after keyboard focus moves into a copy option.
         trigger.parentElement.addEventListener("keydown", event => {
             if (event.key !== "Escape") return;
-            const options = trigger.parentElement.querySelector(".copy-format-options");
             if (options.hidden) return;
             event.preventDefault();
             event.stopPropagation();
-            options.hidden = true;
-            trigger.setAttribute("aria-expanded", "false");
+            closeMenu();
             trigger.focus();
         });
     });
@@ -132,9 +160,12 @@ export function bindActions(container) {
             catch { message = "Unable to copy"; }
             if (message === "Copied!" && action.classList.contains?.("copy-format-option")) {
                 const menu = action.closest(".copy-format-menu");
-                menu.querySelector(".copy-format-options").hidden = true;
                 const trigger = menu.querySelector(".copy-format-trigger");
-                trigger.setAttribute("aria-expanded", "false");
+                if (trigger._closeCopyFormatMenu) trigger._closeCopyFormatMenu();
+                else {
+                    menu.querySelector(".copy-format-options").hidden = true;
+                    trigger.setAttribute("aria-expanded", "false");
+                }
                 trigger.focus();
                 target = trigger;
             }

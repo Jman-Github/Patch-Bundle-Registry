@@ -1,5 +1,5 @@
-import { Catalog, CatalogError, bundleImages, normalizeSource, patchPackages, selectRows } from "../../shared/catalog.js";
-import { execute, getNamedType, TypeInfo, visit, visitWithTypeInfo, valueFromASTUntyped } from "graphql";
+import { ARCHIVE_OFFSET_BUDGET, Catalog, CatalogError, bundleImages, canonicalBundleType, compareValues, isInternalPatch, mayHaveInternalPatches, normalizeSource, pagination, patchMatchesText, patchPackages, selectRows } from "../../shared/catalog.js";
+import { execute, getNamedType, valueFromAST } from "graphql";
 
 const relations = {
   source: { bundles: ["bundle", "id", "source_fk"], source_metadatum: ["source_metadata", "id", "source_fk"] },
@@ -11,15 +11,45 @@ const relations = {
 };
 const kinds = new Set(["source", "source_metadata", "bundle", "patch", "package",
   "patch_package", "app", "refresh_jobs", "history_release", "history_source"]);
+const aggregateOperations = ["min","max","avg","sum","stddev","stddev_pop","stddev_samp","variance","var_pop","var_samp"];
 // Singular relationships resolve to exactly one visible row per parent value,
 // so concurrent GraphQL lookups can share one IN query per microtask.
 const singleRelations = new Set(["source:source_metadata", "source_metadata:source",
   "bundle:source", "patch:bundle", "patch_package:package", "patch_package:patch"]);
+const imageColumn = field => field === "icon_url" || field === "owner_avatar_url";
+function usesBundleImages(kind, expression) {
+  if (Array.isArray(expression)) return expression.some(item=>usesBundleImages(kind,item));
+  if (!expression || typeof expression !== "object") return false;
+  return Object.entries(expression).some(([key,value])=>{
+    if (kind === "bundle" && (imageColumn(key) ||
+        (["arguments","distinct_on"].includes(key) && Array.isArray(value) && value.some(imageColumn)))) return true;
+    const target = relations[kind]?.[key.replace(/_aggregate$/,"")]?.[0];
+    return usesBundleImages(target ?? kind,value);
+  });
+}
 const safe = /^[a-zA-Z_][a-zA-Z_0-9]*$/;
 const col = (alias, field) => {
   if (!safe.test(field)) throw new CatalogError("Invalid query field");
   return "json_extract(" + alias + ".data,'$." + field + "')";
 };
+// Public family filters must also match older rows published before normalization.
+// Keep the accepted suffix alphabet in sync with canonicalBundleType.
+export function bundleFamilyColumn(alias) {
+  const type = col(alias, "bundle_type");
+  const suffix = `substr(${type},8) NOT GLOB '*[^A-Za-z0-9._-]*'`;
+  return `(CASE WHEN ${type}='ReSeam' OR (${type} GLOB 'Re[Ss]eam:?*' AND ${suffix}) THEN 'Reseam'
+    WHEN ${type} GLOB 'Morphe:?*' AND ${suffix} THEN 'Morphe:V1'
+    WHEN ${type}='ReVanced:V3' THEN 'ReVanced:v21'
+    WHEN ${type}='ReVanced:V4' THEN 'ReVanced:v22' ELSE ${type} END)`;
+}
+function recordRow(data, kind, archived, patchCount) {
+  const row = JSON.parse(data);
+  if (patchCount !== undefined) row.patch_count = patchCount;
+  if (!archived && kind === "bundle") row.bundle_type = canonicalBundleType(row.bundle_type);
+  // Legacy imports copied the full version list onto every single-version row.
+  if (!archived && kind === "package") delete row.versions;
+  return {...row, __kind: kind, __archived: archived};
+}
 // These kinds store their public catalog ID as the primary-key record_key.
 // Matching the key column avoids scanning every visible row's JSON body.
 const keyedKinds = new Set(["source", "bundle", "patch"]);
@@ -27,6 +57,24 @@ export const catalogIdColumn = (kind, alias) =>
   keyedKinds.has(kind) ? alias + ".record_key" : col(alias, "catalog_id");
 class Unsupported extends CatalogError {
   constructor() {super("Historical query uses an unsupported filter or ordering; use equality, membership and numeric ordering",422);}
+}
+
+// SQLite lower() folds ASCII only. Keep non-ASCII candidates for the exact JS check.
+function patchTextFilter(q, bindings) {
+  if (q.length > 512) throw new CatalogError("Search text too long");
+  if (!q) return "";
+  const text = "COALESCE(" + col("r","name") + ",'')||' '||COALESCE(" + col("r","description") + ",'')";
+  const nonAscii = text + " GLOB '*[^ -~]*'";
+  if (/[^\x00-\x7f]/.test(q)) return " AND " + nonAscii;
+  bindings.push(q);
+  return " AND (instr(lower(" + text + "),?)>0 OR " + nonAscii + ")";
+}
+
+const MAX_PATCH_ROWS = 5000;
+function checkedPatchRows(rows, previous = 0) {
+  if (rows.length + previous > MAX_PATCH_ROWS)
+    throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter",422);
+  return rows;
 }
 
 const documentCaches = new WeakMap();
@@ -43,7 +91,7 @@ export async function readCatalogDocument(object, generation) {
   const files = stored.files ?? stored.extra_files;
   if ([manifest.files, files].some(index => !index || typeof index !== "object" || Array.isArray(index)))
     throw new CatalogError("Catalog file index unavailable",503);
-  return {manifest, files, compact: !stored.files};
+  return {manifest, files, compact: !stored.files, patchIndexesAligned: stored.patch_indexes_aligned === true};
 }
 
 export class D1Catalog extends Catalog {
@@ -54,18 +102,26 @@ export class D1Catalog extends Catalog {
     const session = env.DB.withSession ? env.DB.withSession("first-primary") : env.DB;
     this.queryCache = new Map();
     this.relationLoads = new Map();
+    this.historicalFallbacks = new Map();
+    this.archiveStats = new Map();
+    this.fallbackWindows = new Set();
+    this.materializedArchiveRows = 0;
+    this.scannedOffsetRows = 0;
+    let queries = 0;
     this.db = {prepare: sql => {
       let statement = session.prepare(sql), bindings = [];
-      const run = mode => {
-        const key = JSON.stringify([sql,bindings,mode]);
-        if (!this.queryCache.has(key)) {
-          if (this.queryCache.size >= 300) throw new CatalogError("Query exceeds database budget",422);
-          this.queryCache.set(key,statement[mode]());
-        }
-        return this.queryCache.get(key);
+      const run = (mode, cache = true, offset = 0) => {
+        const key = cache && JSON.stringify([sql,bindings,mode]);
+        if (cache && this.queryCache.has(key)) return this.queryCache.get(key);
+        if (offset) this.chargeOffset(offset);
+        if (++queries > 300) throw new CatalogError("Query exceeds database budget",422);
+        const result = statement[mode]();
+        if (cache) this.queryCache.set(key,result);
+        return result;
       };
       const wrapper = {bind(...args) {bindings=args;statement=statement.bind(...args);return wrapper;},
-        all:()=>run("all"),first:()=>run("first")};
+        all:offset=>run("all",true,offset), first:offset=>run("first",true,offset),
+        scan:()=>run("all",false)};
       return wrapper;
     }};
   }
@@ -136,7 +192,7 @@ export class D1Catalog extends Catalog {
       const metadata = this.manifest.files[name];
       this.requests++;
       this.bytes += metadata?.bytes ?? 0;
-      if (this.requests > 36 || this.bytes > 12 * 1024 * 1024)
+      if (this.requests > 36 || this.remainingBytes < 0)
         throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter",422);
       const object = await this.env.ARCHIVE.get("objects/" + digest);
       if (!object) throw new CatalogError("Catalog object unavailable", 503);
@@ -145,31 +201,62 @@ export class D1Catalog extends Catalog {
     try { return await this.loaded.get(name); }
     catch (error) { this.loaded.delete(name); throw error; }
   }
-  where(kind, where = {}, alias = "r", bindings = [], depth = 0) {
+  publicInventoryFilter() {
+    return "p.kind='patch' AND " + this.visible("p") +
+      " AND json_extract(p.data,'$.hidden') IS NOT 1 AND json_extract(p.data,'$.loader_excluded') IS NOT 1";
+  }
+  queryColumn(kind, alias, field, publicOnly) {
+    if (kind === "bundle" && (field === "bundle_family" || publicOnly && field === "bundle_type"))
+      return bundleFamilyColumn(alias);
+    const column = col(alias, field);
+    if (kind !== "bundle" || field !== "patch_count" || !publicOnly || !this.deriveBundleCounts) return column;
+    // Unary + removes the key's TEXT affinity. Without it SQLite scans every
+    // visible patch instead of using the catalog_bundle expression index.
+    return `(CASE WHEN ${bundleFamilyColumn(alias)} IN ('Reseam','Morphe:V1') AND
+      (${col(alias,"metadata_status")}='verified' OR ${column}>0) THEN
+      (SELECT COUNT(*) FROM catalog_records p WHERE ${this.publicInventoryFilter()}
+       AND json_extract(p.data,'$.bundle_id')=+${alias}.record_key) ELSE ${column} END)`;
+  }
+  countProjection(kind, archived) {
+    return this.deriveBundleCounts && kind === "bundle" && !archived ?
+      "," + this.queryColumn(kind, "r", "patch_count", true) + " AS public_count" : "";
+  }
+  where(kind, where = {}, alias = "r", bindings = [], depth = 0, publicOnly = false) {
     if (depth > 12) throw new CatalogError("Filter nesting limit exceeded");
+    if (where != null && (typeof where !== "object" || Array.isArray(where)))
+      throw new CatalogError("Invalid filter");
     const terms = [];
     for (const [field, condition] of Object.entries(where ?? {})) {
+      if (condition == null) continue;
       if (field === "_and" || field === "_or") {
-        const items = condition.map(item => this.where(kind, item, alias, bindings, depth + 1));
+        if (!Array.isArray(condition)) throw new CatalogError("Logical filters must be arrays");
+        const items = condition.map(item => item == null ? "1" : this.where(kind, item, alias, bindings, depth + 1, publicOnly));
         terms.push("(" + (items.join(field === "_and" ? " AND " : " OR ") ||
           (field === "_and" ? "1" : "0")) + ")");
       } else if (field === "_not") {
-        terms.push("NOT (" + this.where(kind, condition, alias, bindings, depth + 1) + ")");
+        terms.push("NOT (" + this.where(kind, condition, alias, bindings, depth + 1, publicOnly) + ")");
       } else if (relations[kind]?.[field]) {
         const [target, parentKey, childKey] = relations[kind][field];
-        const child = "r" + (depth + 1);
+        // Alias scope follows SQL nesting, independent of the user filter depth.
+        const child = alias + "r";
         terms.push("EXISTS(SELECT 1 FROM catalog_records " + child +
           " WHERE " + child + ".kind='" + target + "' AND " + this.visible(child) +
           " AND " + col(child, childKey) + "=" + col(alias, parentKey) +
-          " AND " + this.where(target, condition, child, bindings, depth + 1) + ")");
+          " AND " + this.filter(target, {where:condition,include_archived:!publicOnly},
+            bindings, child, depth + 1, kind) + ")");
       } else {
-        if (field.endsWith("_aggregate")) throw new Unsupported();
-        const expression = col(alias, field);
+        // Images are derived from the source, not stored in the bundle JSON.
+        if (field.endsWith("_aggregate") || (kind === "bundle" && imageColumn(field))) throw new Unsupported();
+        const expression = this.queryColumn(kind, alias, field, publicOnly);
         // String IDs compare identically against record_key and use the primary key.
         const keyed = field === "catalog_id" && keyedKinds.has(kind) ? alias + ".record_key" : null;
         for (const [op, value] of Object.entries(condition ?? {})) {
-          if (op === "_is_null") terms.push(expression + (value ? " IS NULL" : " IS NOT NULL"));
-          else if (op === "_in" || op === "_nin") {
+          if (value === undefined) continue;
+          if (op === "_is_null") {
+            if (value == null) continue;
+            terms.push(expression + (value ? " IS NULL" : " IS NOT NULL"));
+          } else if (op === "_in" || op === "_nin") {
+            if (value == null) { terms.push("CAST(NULL AS INTEGER)"); continue; }
             if (!Array.isArray(value) || value.length > 80) throw new Unsupported();
             if (!value.length) terms.push(op === "_in" ? "0" : "1");
             else {
@@ -191,42 +278,70 @@ export class D1Catalog extends Catalog {
     }
     return terms.join(" AND ") || "1";
   }
-  order(args, alias = "r", kind = null) {
-    const result = [];
+  orderTerms(args, alias, kind) {
+    const result = new Map();
     for (const order of Array.isArray(args.order_by) ? args.order_by : args.order_by ? [args.order_by] : []) {
       for (const [field, direction] of Object.entries(order)) {
         if (typeof direction !== "string") throw new Unsupported();
         // Numeric IDs and ISO/text dates cover Android discovery. Locale sorts use fallback.
-        if (!["id", "catalog_id", "source_fk", "bundle_fk", "patch_count"].includes(field))
+        if (!["id", "catalog_id", "source_fk", "bundle_fk", "patch_fk", "package_fk", "patch_count"].includes(field))
           throw new Unsupported();
         if (!/^(asc|desc)(_nulls_(first|last))?$/.test(direction)) throw new Unsupported();
         const descending = direction.startsWith("desc");
         const nulls = direction.endsWith("first") || direction === "desc" ? "FIRST" : "LAST";
-        const column = field === "catalog_id" ? catalogIdColumn(kind, alias) : col(alias, field);
-        result.push(column + (descending ? " DESC" : " ASC") + " NULLS " + nulls);
+        const column = field === "catalog_id" ? catalogIdColumn(kind, alias) :
+          this.queryColumn(kind, alias, field, !args.include_archived);
+        if (!result.has(column)) result.set(column,{column,descending,nulls});
       }
     }
-    if (!result.length) result.push(col(alias,"id") + " ASC NULLS LAST");
-    result.push("CAST(" + col(alias,"id") + " AS TEXT) ASC",alias + ".record_key ASC");
-    return result.join(",");
+    if (kind === "patch_package") {
+      // Match selectRows: the text record key does not preserve numeric pair order.
+      for (const field of ["patch_fk","package_fk"]) {
+        const column = col(alias,field);
+        if (!result.has(column)) result.set(column,{column});
+      }
+      return [...result.values(),{column:alias+".record_key"}];
+    }
+    const terms = [...result.values()];
+    if (!terms.length) terms.push({column:col(alias,"id"),nulls:"LAST"});
+    terms.push({column:"CAST(" + col(alias,"id") + " AS TEXT)"},{column:alias + ".record_key"});
+    return terms;
   }
-  publicFilter(kind,args) {
-    if (args.include_archived) return args.where;
+  order(args, alias = "r", kind = null) {
+    return this.orderTerms(args,alias,kind).map(({column,descending,nulls}) =>
+      column + (descending ? " DESC" : " ASC") + (nulls ? " NULLS " + nulls : "")).join(",");
+  }
+  filter(kind, args, bindings, alias = "r", depth = 0, parent = null) {
+    const predicate = this.where(kind, args.where, alias, bindings, depth, !args.include_archived);
+    // A visible row already guarantees visibility of its ancestors and its own
+    // package links. Reverse lookups can also match retired or hidden siblings.
+    if (args.include_archived || singleRelations.has(parent + ":" + kind) ||
+        (parent === "patch" && kind === "patch_package")) return predicate;
+    const visibility = this.visibilityFilter(kind);
+    return visibility ? predicate + " AND " + this.where(kind, visibility, alias, bindings) : predicate;
+  }
+  visibilityFilter(kind) {
     const bundle = {source:{enabled:{_eq:true}},_or:[
       {availability:{_is_null:true}}, {availability:{_neq:"unavailable"}}
     ]};
-    const visibility = kind === "bundle" ? bundle :
-      kind === "patch" ? {bundle} :
-      kind === "patch_package" ? {patch:{bundle}} :
-      kind === "package" ? {patch_packages:{patch:{bundle}}} : null;
-    return visibility ? {_and:[args.where ?? {},visibility]} : args.where;
+    const patch = {
+      bundle,
+      _and: [
+        {_or:[{hidden:{_is_null:true}}, {hidden:{_neq:true}}]},
+        {_or:[{loader_excluded:{_is_null:true}}, {loader_excluded:{_neq:true}}]}
+      ]
+    };
+    return kind === "bundle" ? bundle :
+      kind === "patch" ? patch :
+      kind === "patch_package" ? {patch} :
+      kind === "package" ? {patch_packages:{patch}} : null;
   }
   relationRows(kind, args, extra, parentKind) {
     if (!extra || extra.value == null || !singleRelations.has(parentKind + ":" + kind))
       return this.rows(kind, args, extra);
     // Filters, ordering and pagination are uncommon on singular GraphQL
     // relationships; fall back to the exact rows() path when present.
-    if (Object.keys(args ?? {}).some(key => key !== "include_archived"))
+    if (Object.keys(args ?? {}).some(key => key !== "include_archived" && key !== "allowZeroLimit"))
       return this.rows(kind, args, extra);
     const archived = Boolean(args?.include_archived);
     const key = kind + ":" + extra.field + ":" + archived;
@@ -268,44 +383,63 @@ export class D1Catalog extends Catalog {
         for (const waiter of waiting) waiter.reject(error);
     }
   }
+  chargeOffset(offset) {
+    if (this.scannedOffsetRows + offset > ARCHIVE_OFFSET_BUDGET)
+      throw new CatalogError("Query exceeds database budget",422);
+    this.scannedOffsetRows += offset;
+  }
+  rowFilter(kind, args, bindings, extra) {
+    let filter = this.filter(kind,args,bindings);
+    // Match preflight: reserve the remaining slots for the cursor, limit and offset.
+    if (bindings.length + (extra ? 1 : 0) > 95) throw new Unsupported();
+    if (extra) {
+      filter += " AND (" + (extra.sql ?? col("r",extra.field)+"=?") + ")";
+      bindings.push(...(extra.bindings ?? [extra.value]));
+    }
+    return filter;
+  }
   async rows(kind, args = {}, extra = null, maximum = 100) {
     if (!kinds.has(kind)) throw new Unsupported();
     if (args.generation && args.generation !== this.manifest.generation)
       throw new CatalogError("Catalog changed; restart history pagination",409);
     if (args.distinct_on?.length || args.q || args.package_name || args.bundle_id) throw new Unsupported();
     const limit = Number(args.limit ?? 25), offset = Number(args.offset ?? 0);
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum ||
-        !Number.isSafeInteger(offset) || offset < 0) throw new CatalogError("Invalid pagination");
+    const archived = Boolean(args.include_archived) || kind === "history_source";
+    if (!Number.isSafeInteger(offset) || offset < 0 || (!archived && !args.allowDeepOffset && offset > 10000))
+      throw new CatalogError("limit must be 1–" + maximum + "; offset must be 0–10000");
+    if (args.allowZeroLimit && limit === 0) return [];
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum)
+      throw new CatalogError("Invalid pagination");
     const bindings = [kind];
-    let filter = this.where(kind, this.publicFilter(kind,args), "r", bindings);
-    if (extra) {
-      bindings.push(extra.value);
-      filter += " AND " + col("r", extra.field) + "=?";
-    }
-    if (bindings.length > 95) throw new Unsupported();
+    const filter = this.rowFilter(kind,args,bindings,extra);
     // Sort only record identities: retaining full JSON bodies up to a deep offset
     // exhausts D1's sorter memory. Load bodies after the requested page is known.
-    const query = "SELECT r.data FROM (SELECT r.kind,r.record_key,r.from_seq FROM catalog_records r WHERE r.kind=? AND " +
+    const query = "SELECT r.data" + this.countProjection(kind, archived) +
+      " FROM (SELECT r.kind,r.record_key,r.from_seq FROM catalog_records r WHERE r.kind=? AND " +
       this.visible("r") + " AND " + filter + " ORDER BY " + this.order(args, "r", kind) + " LIMIT ? OFFSET ?) AS page " +
       "CROSS JOIN catalog_records r ON r.kind=page.kind AND r.record_key=page.record_key AND r.from_seq=page.from_seq " +
       "ORDER BY " + this.order(args, "r", kind);
-    const result = await this.db.prepare(query).bind(...bindings, limit, offset).all();
-    return result.results.map(item => ({ ...JSON.parse(item.data), __kind: kind, __archived:Boolean(args.include_archived) }));
+    // A single top-level archive page must remain reachable even for large tables.
+    // Charge its full budget only on execution, not on a repeated cached lookup.
+    const cost = archived && !extra ? Math.min(offset, ARCHIVE_OFFSET_BUDGET) : offset;
+    const result = await this.db.prepare(query).bind(...bindings, limit, offset).all(cost);
+    return result.results.map(item => recordRow(item.data, kind, Boolean(args.include_archived), item.public_count));
   }
   async count(kind, args = {}, extra = null, countArgs = {}) {
+    if (args.distinct_on?.length) throw new Unsupported();
     const bindings = [kind];
-    let filter = this.where(kind, this.publicFilter(kind,args), "r", bindings);
-    if (extra) { bindings.push(extra.value); filter += " AND " + col("r",extra.field) + "=?"; }
-    if (bindings.length > 95) throw new Unsupported();
+    const filter = this.rowFilter(kind,args,bindings,extra);
     const columns = countArgs.columns ?? [];
+    if (kind === "bundle" && columns.some(imageColumn)) throw new Unsupported();
     const projection = columns.length ?
-      columns.map((field,index)=>col("r",field)+" AS v"+index).join(",") : "1";
+      columns.map((field,index)=>this.queryColumn(kind,"r",field,!args.include_archived)+" AS v"+index).join(",") : "1";
     const inner = "SELECT " + projection + " FROM catalog_records r WHERE r.kind=? AND " +
       this.visible("r") + " AND " + filter;
     const constrained = args.limit != null || args.offset;
+    const archived = Boolean(args.include_archived) || kind === "history_source";
     if (args.limit != null && (!Number.isInteger(args.limit) || args.limit < 0 || args.limit > 100))
       throw new CatalogError("Invalid aggregate limit");
-    if (args.offset != null && (!Number.isSafeInteger(args.offset) || args.offset < 0))
+    if (args.offset != null && (!Number.isSafeInteger(args.offset) || args.offset < 0 || (!archived && args.offset > 10000)))
       throw new CatalogError("Invalid aggregate offset");
     const window = inner + (constrained ? " ORDER BY " + this.order(args, "r", kind) + " LIMIT ? OFFSET ?" : "");
     if (constrained) bindings.push(args.limit ?? -1, args.offset ?? 0);
@@ -313,29 +447,64 @@ export class D1Catalog extends Catalog {
       columns.map((_,index)=>"v"+index).join(",") + " FROM ("+window+") WHERE " +
       columns.map((_,index)=>"v"+index+" IS NOT NULL").join(" AND ") : window;
     return (await this.db.prepare("SELECT COUNT(*) AS n FROM ("+projected+")")
-      .bind(...bindings).first()).n;
+      .bind(...bindings).first(args.offset)).n;
   }
-  async scan(kind, where = {}, extra = null) {
+  async scan(kind, where = {}, extra = null, {includeArchived = false} = {}) {
     const bindings=[kind];
-    let filter=this.where(kind,this.publicFilter(kind,{where}),"r",bindings);
+    let filter=this.filter(kind,{where,include_archived:includeArchived},bindings);
     if (extra) {filter+=" AND ("+extra.sql+")";bindings.push(...extra.bindings);}
     const result=[];
     let after="";
     while (true) {
-      const page=(await this.db.prepare("SELECT r.record_key,r.data FROM catalog_records r WHERE r.kind=? AND "+
-        this.visible("r")+" AND "+filter+" AND r.record_key>? ORDER BY r.record_key LIMIT 100")
-        .bind(...bindings,after).all()).results;
-      for (const item of page) result.push({...JSON.parse(item.data),__kind:kind});
+      const page=(await this.db.prepare("SELECT r.record_key,r.data"+this.countProjection(kind,includeArchived)+
+        " FROM catalog_records r WHERE r.kind=? AND "+this.visible("r")+" AND "+filter+
+        " AND r.record_key>? ORDER BY r.record_key LIMIT 100").bind(...bindings,after).all()).results;
+      if (includeArchived) {
+        // Cached SQL pages can be decoded again for different relationship predicates.
+        // Give those copies the same ceiling as 300 uncached pages of 100 records.
+        this.materializedArchiveRows += page.length;
+        if (this.materializedArchiveRows > 30000) throw new CatalogError("Query exceeds database budget",422);
+      }
+      for (const item of page) result.push(recordRow(item.data, kind, includeArchived, item.public_count));
       if (page.length<100) break;
       after=page.at(-1).record_key;
     }
     return result;
   }
+  async packagePage(args, matches) {
+    const bindings = ["package"];
+    const from = " FROM catalog_records r WHERE r.kind=? AND " + this.visible("r") + " AND " +
+      this.filter("package", {}, bindings);
+    const name = col("r", "name"), app = col("r", "app_name");
+    // SQLite takes the bare app_name from the row selected by MIN. Match the first
+    // non-null label in record-key order, including names retained only in D1.
+    const summaries = await this.db.prepare(`SELECT ${name} AS name, ${app} AS app_name,
+      MIN(CASE WHEN ${app} IS NOT NULL THEN r.record_key END) AS first_key${from} GROUP BY ${name}`)
+      .bind(...bindings).scan();
+    // Keep the same Unicode search and ordering as the static catalog.
+    const page = selectRows(summaries.results.filter(matches), args);
+    if (!page.data.length) return page;
+    const selected = new Map(page.data.map(({name}) => [name, {name, versions: new Set()}]));
+    // Project only public fields. Some legacy rows carry a full versions array per record.
+    const rows = await this.db.prepare(`SELECT ${name} AS name, ${col("r", "version")} AS version,
+      ${app} AS app_name, ${col("r", "icon_url")} AS icon_url,
+      json_type(r.data,'$.app_name') AS has_label, json_type(r.data,'$.icon_url') AS has_icon${from}
+      AND ${name} IN (SELECT value FROM json_each(?)) ORDER BY r.record_key`)
+      .bind(...bindings, JSON.stringify([...selected.keys()])).scan();
+    for (const item of rows.results) {
+      const row = selected.get(item.name);
+      if (item.has_label) row.app_name ??= item.app_name;
+      if (item.has_icon) row.icon_url ??= item.icon_url;
+      if (item.version != null) row.versions.add(String(item.version));
+    }
+    page.data = [...selected.values()].map(row => ({...row, versions: [...row.versions].sort()}));
+    return page;
+  }
   async browse(kind, params, args, accept) {
     const sources=await this.scan("source");
     const byId=new Map(sources.map(row=>[row.id,row]));
     const bindings=[kind];
-    let filter=this.where(kind,this.publicFilter(kind,{where:args.where}),"r",bindings);
+    let filter=this.filter(kind,{where:args.where},bindings);
     if (kind==="bundle") {
       for (const [param,field] of [["package","packages"],["channel","channels"]]) if (params.has(param)) {
         const aliases={any:"latest",latest:"latest",stable:"stable",dev:"dev",prerelease:"dev"};
@@ -345,14 +514,20 @@ export class D1Catalog extends Catalog {
         bindings.push(value);
       }
       const q=(params.get("q")??"").toLowerCase();
-      if (q && /^[\x00-\x7f]*$/.test(q)) {
+      if (q) {
         const sourceIds=sources.filter(row=>(row.url+" "+(row.aliases??[]).join(" ")).toLowerCase().includes(q)).map(row=>row.id);
-        // SQLite lower() folds ASCII only. Include non-ASCII candidates and
-        // apply the exact JavaScript predicate below to preserve Unicode matches.
         const text="COALESCE("+col("r","description")+",'')||' '||COALESCE("+col("r","version")+",'')";
-        filter+=" AND (instr(lower("+text+"),?)>0 OR "+text+" GLOB '*[^ -~]*' OR "+
-          col("r","source_fk")+" IN (SELECT value FROM json_each(?)))";
-        bindings.push(q,JSON.stringify(sourceIds));
+        if (/^[\x00-\x7f]*$/.test(q)) {
+          // SQLite lower() folds ASCII only. Include non-ASCII candidates and
+          // apply the exact JavaScript predicate below to preserve Unicode matches.
+          filter+=" AND (instr(lower("+text+"),?)>0 OR "+text+" GLOB '*[^ -~]*' OR "+
+            col("r","source_fk")+" IN (SELECT value FROM json_each(?)))";
+          bindings.push(q,JSON.stringify(sourceIds));
+        } else {
+          filter+=" AND ("+text+" GLOB '*[^ -~]*' OR "+
+            col("r","source_fk")+" IN (SELECT value FROM json_each(?)))";
+          bindings.push(JSON.stringify(sourceIds));
+        }
       }
     }
     const candidates=[];
@@ -361,10 +536,14 @@ export class D1Catalog extends Catalog {
       const page=(await this.db.prepare("SELECT r.record_key,r.data FROM catalog_records r WHERE r.kind=? AND "+
         this.visible("r")+" AND "+filter+" AND r.record_key>? ORDER BY r.record_key LIMIT 100")
         .bind(...bindings,after).all()).results;
-      for (const item of page) {
+      const rows=page.map(item=>{
         const raw={...JSON.parse(item.data),__kind:kind};
         const row={...raw,id:raw.catalog_id,legacy_id:raw.id};
         if (kind==="bundle") row.source=byId.get(raw.source_fk);
+        return row;
+      });
+      const verify=kind==="bundle" && (params.has("package") || args.order_by?.patch_count);
+      for (const row of verify ? await this.checkedBundles(rows) : rows) {
         if (!accept(row)) continue;
         // Sorting needs only scalar fields; do not retain growing release notes.
         const {description,source,packages,channels,...small}=row;
@@ -384,6 +563,7 @@ export class D1Catalog extends Catalog {
     const rows=new Map(data.map(item=>{const row=JSON.parse(item.data);return [row.catalog_id,{...row,__kind:kind}];}));
     // The initial source scan already loaded these rows.
     selected.data=await this.restRows(wanted.map(id=>rows.get(id)),byId);
+    if (kind==="bundle") selected.data=await this.checkedBundles(selected.data);
     return selected;
   }
   async legacyBundles(owner, repo, version, mode) {
@@ -410,15 +590,52 @@ export class D1Catalog extends Catalog {
   }
   async importBundles(sourceUrl, selection = {}) {
     const ids = await this.sourceIds(sourceUrl);
-    const where = {source:{id:{_in:ids},enabled:{_eq:true}}};
+    const where = {source_fk:{_in:ids},source:{enabled:{_eq:true}}};
     if (selection.latest) where.is_latest = {_eq:true};
     else if (selection.version) where.version = {_eq:selection.version};
     const rows = await this.rows("bundle",{where,limit:100});
     return this.restRows(rows);
   }
+  // D1 can verify public inventory even without an R2 manifest on pinned patch pages.
+  hasPatchInventory() { return true; }
+  async legacyAppIndex() {
+    return !this.document?.patchIndexesAligned && !await this.certifiedIndexes();
+  }
+  async browserBundles(rows) {
+    const summaries = await this.checkedBundles(rows);
+    // The legacy publisher counted internal exports. A smaller public inventory
+    // is complete only if those exports actually account for the difference.
+    const changed = rows.filter((row, i) => row.metadata_status === "verified" &&
+      Number.isSafeInteger(row.patch_count) && row.patch_count !== summaries[i].patch_count);
+    if (!changed.length) return summaries;
+    const id = "json_extract(p.data,'$.bundle_id')";
+    const {results} = await this.db.prepare(`SELECT ${id} AS id, COUNT(*) AS n FROM catalog_records p
+      WHERE p.kind='patch' AND ${this.visible("p")} AND ${id} IN (SELECT value FROM json_each(?))
+      AND (json_extract(p.data,'$.hidden') IS 1 OR json_extract(p.data,'$.loader_excluded') IS 1)
+      GROUP BY ${id}`).bind(JSON.stringify(changed.map(row => row.id))).all();
+    const internal = new Map(results.map(row => [row.id, row.n]));
+    const expected = new Map(changed.map(row => [row.id, row.patch_count - (internal.get(row.id) ?? 0)]));
+    for (const summary of summaries) {
+      if (expected.has(summary.id) && expected.get(summary.id) !== summary.patch_count)
+        summary.comparison_patch_count = expected.get(summary.id);
+    }
+    return summaries;
+  }
+  async appPatches(ids) {
+    // The parent query already checked visibility. Use catalog_bundle for the
+    // selected IDs and keep descriptions and options out of the result.
+    const previous = this.inventoryRows ?? 0;
+    const projection = "SELECT json_extract(p.data,'$.bundle_id') AS bundle_id,json_extract(p.data,'$.packages') AS packages";
+    const query = projection + " FROM catalog_records p WHERE " + this.publicInventoryFilter() +
+      " AND json_extract(p.data,'$.bundle_id') IN (SELECT value FROM json_each(?))" +
+      " LIMIT " + (MAX_PATCH_ROWS - previous + 1);
+    const {results} = await this.db.prepare(query).bind(JSON.stringify(ids)).scan();
+    this.inventoryRows = previous + results.length;
+    return checkedPatchRows(results, previous).map(row => ({bundle_id: row.bundle_id, packages: JSON.parse(row.packages)}));
+  }
   async patchWindow(params, bundleId) {
     const bindings=["patch"];
-    let filter=this.where("patch",this.publicFilter("patch",{}),"r",bindings);
+    let filter=this.where("patch",this.visibilityFilter("patch"),"r",bindings);
     filter += " AND " + col("r","hidden") + " IS NOT 1 AND " + col("r","loader_excluded") + " IS NOT 1";
     const same=(field,value)=>{filter+=" AND "+col("r",field)+"=?";bindings.push(value);};
     if (bundleId) same("bundle_id",bundleId);
@@ -428,8 +645,8 @@ export class D1Catalog extends Catalog {
       bindings.push(params.get("package"));
     }
     const bundleWhere={};
-    for (const field of ["ecosystem","bundle_type"]) if (params.has(field))
-      bundleWhere[field]={_eq:params.get(field)};
+    if (params.has("ecosystem")) bundleWhere.ecosystem={_eq:params.get("ecosystem")};
+    if (params.has("bundle_type")) bundleWhere.bundle_family={_eq:canonicalBundleType(params.get("bundle_type"))};
     let bundleFilter=this.where("bundle",bundleWhere,"b",bindings);
     if (params.has("source") || params.has("source_url")) {
       bundleFilter+=" AND "+col("b","source_fk")+" IN (SELECT value FROM json_each(?))";
@@ -445,11 +662,7 @@ export class D1Catalog extends Catalog {
     filter+=" AND EXISTS(SELECT 1 FROM catalog_records b WHERE b.kind='bundle' AND "+this.visible("b")+
       " AND "+col("b","id")+"="+col("r","bundle_fk")+" AND "+bundleFilter+")";
     const q=(params.get("q")??"").toLowerCase();
-    if (q.length>512) throw new CatalogError("Search text too long");
-    if (q && /^[\x00-\x7f]*$/.test(q)) {
-      const text="COALESCE("+col("r","name")+",'')||' '||COALESCE("+col("r","description")+",'')";
-      filter+=" AND (instr(lower("+text+"),?)>0 OR "+text+" GLOB '*[^ -~]*')";bindings.push(q);
-    }
+    filter += patchTextFilter(q, bindings);
     const offset=Number(params.get("page_cursor")??0);
     if (!Number.isSafeInteger(offset) || offset<0) throw new CatalogError("Invalid patch cursor");
     const fields=["id","catalog_id","bundle_id","name","description","packages","metadata_status"];
@@ -458,7 +671,7 @@ export class D1Catalog extends Catalog {
       this.visible("r")+" AND "+filter+" ORDER BY "+col("r","id")+" LIMIT 1001 OFFSET ?")
       .bind(...bindings,offset).all()).results;
     const rows=raw.slice(0,1000).map(item=>JSON.parse(item.data)).filter(row=>
-      (!q || ((row.name??"")+" "+(row.description??"")).toLowerCase().includes(q)) &&
+      patchMatchesText(row, q) &&
       (!params.has("app_version") || row.packages.some(pkg=>(!params.has("package") || pkg.name===params.get("package")) &&
         (!pkg.versions.length || pkg.versions.includes(params.get("app_version"))))))
       .map(row=>({...row,id:row.catalog_id,legacy_id:row.id}));
@@ -481,12 +694,129 @@ export class D1Catalog extends Catalog {
     }
     return result;
   }
+  async patchCompatibility(row, chargeShards) {
+    // D1 stores the searchable package links. Only the snapshot retains empty
+    // restrictions, repeated entries and the original JSON object or array.
+    const files = this.manifest.files;
+    let pages;
+    if (files["patch-bundle-index.json"]) {
+      const index = await this.file("patch-bundle-index.json");
+      pages = Object.hasOwn(index, row.bundle_id) ? index[row.bundle_id] : [];
+    } else {
+      // Older generations lack the compact bundle index. Their numbered shards
+      // are still sorted by numeric patch ID, so the full index is unnecessary.
+      pages = this.numberedPatchPages();
+    }
+    const id = row.legacy_id ?? row.id;
+    let low = 0, high = pages.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      chargeShards([pages[mid]]);
+      const page = await this.file(pages[mid]);
+      if (page.at(-1)?.legacy_id < id) low = mid + 1;
+      else if (page[0]?.legacy_id > id) high = mid;
+      else {
+        const patch = page.find(p => p.legacy_id === id && p.id === row.catalog_id && p.bundle_id === row.bundle_id);
+        if (patch && !isInternalPatch(patch)) return patch.compatiblePackages ?? null;
+        break;
+      }
+    }
+    // D1 may retain a patch that is absent from the current snapshot.
+    return row.compatiblePackages;
+  }
+  graphPatchPlan(args) {
+    // A live or unsupported sibling can rule out graph() for the entire operation.
+    // Check this root independently before exposing lazy count and node resolvers.
+    if (args.q || args.package_name != null || args.bundle_id != null || args.patch_ids || args.distinct_on?.length)
+      return null;
+    const bindings = ["patch"];
+    let filter;
+    try {
+      filter = this.rowFilter("patch", args, bindings);
+      this.order(args, "r", "patch");
+    } catch (error) {
+      if (!(error instanceof Unsupported)) throw error;
+      return null;
+    }
+    const from = " FROM catalog_records r WHERE r.kind=? AND " + this.visible("r") + " AND " + filter;
+    return {
+      count: countArgs => this.count("patch", args, null, countArgs),
+      summary: totals => this.patchSummary(from, bindings, totals),
+      extrema: (field, binary, charge) => this.patchExtrema(from, bindings, field, binary, charge),
+      page: () => this.rows("patch", {...args, allowZeroLimit:true}),
+      // Statistics outside the indexed shapes still need matching bodies.
+      // Apply the patchRows({all:true}) ceiling after filtering.
+      statRows: async () => {
+        const limit = MAX_PATCH_ROWS + 1;
+        return checkedPatchRows(await this.rows("patch", {...args, limit}, null, limit));
+      }
+    };
+  }
+  patchSummary(from, bindings, totals) {
+    const centers = [];
+    const columns = ["id", "bundle_fk"].flatMap(field => {
+      const value = col("r", field);
+      if (!totals) return ["count", "sum", "min", "max"].map(op => `${op}(${value}) AS ${op}_${field}`);
+      // Center first: subtracting two large raw moments loses small differences between nearby IDs.
+      const mean = totals["sum_" + field] / (totals["count_" + field] || 1);
+      centers.push(mean, mean);
+      return `total((${value}-?)*(${value}-?)) AS ${field}`;
+    });
+    return this.db.prepare("SELECT " + columns.join(",") + from).bind(...centers, ...bindings).first();
+  }
+  async patchExtrema(from, bindings, field, binary, charge) {
+    const value = field === "catalog_id" ? "r.record_key" : col("r", field);
+    // The published hex IDs and fixed-position colon sort identically in both
+    // locales. Verify the format in SQL before skipping the locale comparison.
+    const canonical = field === "catalog_id" ?
+      `length(${value})>25 AND substr(${value},25,1)=':' AND substr(${value},1,24) NOT GLOB '*[^0-9a-f]*'` +
+      ` AND substr(${value},26) NOT GLOB '*[^0-9]*'` :
+      ["bundle_id", "source_id"].includes(field) ? `${value} NOT GLOB '*[^0-9a-f]*'` : null;
+    if (binary || canonical) {
+      const check = binary ? "" : `,min(${canonical}) AS canonical`;
+      const bounds = await this.db.prepare(`SELECT min(${value}) AS min,max(${value}) AS max` + check + from)
+        .bind(...bindings).first();
+      if (bounds.canonical !== 0) return bounds;
+    }
+    // SQLite's binary order is only a paging cursor. Compare each distinct value
+    // in the request's PostgreSQL locale, without caching pages or patch bodies.
+    let min = null, max = null, after = null;
+    while (true) {
+      const next = after == null ? " IS NOT NULL" : ">?";
+      const page = (await this.db.prepare(`SELECT DISTINCT ${value} AS value` + from +
+        ` AND ${value}${next} ORDER BY value LIMIT ${MAX_PATCH_ROWS}`)
+        .bind(...bindings, ...(after == null ? [] : [after])).scan()).results;
+      charge(page.length);
+      for (const {value} of page) {
+        if (min == null || compareValues(value, min) < 0) min = value;
+        if (max == null || compareValues(value, max) > 0) max = value;
+      }
+      if (page.length < MAX_PATCH_ROWS) return {min, max};
+      after = page.at(-1).value;
+    }
+  }
+  async patchCandidates(pages, reverse) {
+    const candidates = await super.patchCandidates(pages, reverse);
+    if (this.document?.patchIndexesAligned || !candidates.length) return candidates;
+    // A shard cursor identifies pages, not a row offset. Recheck those identities
+    // against this generation without changing the page boundaries or order.
+    const page = await this.patchRows({patch_ids:candidates.map(row => row.legacy_id),
+      all:true, compact:true, include_unverified:true});
+    const current = new Map(page.rows.map(row => [row.id, row]));
+    return candidates.flatMap(patch => {
+      const row = current.get(patch.id);
+      return row && row.legacy_id === patch.legacy_id && row.bundle_id === patch.bundle_id ? [row] : [];
+    });
+  }
   async patchRows(args = {}) {
-    if (args.q || args.reverse_pages || args.page_count && args.page_count !== 12)
+    // A public search must also find recovered D1 rows missing from old postings.
+    if (args.reverse_pages || args.page_count && args.page_count !== 12 ||
+        args.q && (this.document?.patchIndexesAligned || args.page_count != null))
       return super.patchRows(args);
     const bindings = ["patch"];
-    let filter = this.visible("r") + " AND " +
-      this.where("patch",this.publicFilter("patch",{}),"r",bindings);
+    const visibility = this.visibilityFilter("patch");
+    if (args.bundle_where) visibility.bundle = {_and:[visibility.bundle, args.bundle_where]};
+    let filter = this.visible("r") + " AND " + this.where("patch",visibility,"r",bindings);
     filter += " AND " + col("r","hidden") + " IS NOT 1 AND " + col("r","loader_excluded") + " IS NOT 1";
     const same = (field, value) => {
       bindings.push(value);
@@ -502,34 +832,58 @@ export class D1Catalog extends Catalog {
     };
     if (args.bundle_id) same("bundle_id", args.bundle_id);
     if (args.bundle_ids) many("bundle_id", args.bundle_ids);
+    if (args.bundle_fks) many("bundle_fk", args.bundle_fks);
     if (args.patch_id != null) same("id", args.patch_id);
     if (args.patch_ids) many("id", args.patch_ids);
+    if (args.patch_names) many("name", args.patch_names);
+    if (args.min_id != null) {
+      bindings.push(args.min_id);
+      filter += " AND " + col("r","id") + ">?";
+    }
+    if (args.max_id != null) {
+      bindings.push(args.max_id);
+      filter += " AND " + col("r","id") + "<?";
+    }
     if (!args.include_unverified) filter += " AND " + col("r","metadata_status") + "='verified'";
     if (args.package) {
       bindings.push(args.package);
       filter += " AND EXISTS(SELECT 1 FROM json_each(r.data,'$.packages') p" +
         " WHERE json_extract(p.value,'$.name')=?)";
     }
+    const q = (args.q ?? "").toLowerCase();
+    filter += patchTextFilter(q, bindings);
     const offset = Number(args.page_cursor ?? 0);
     if (!Number.isSafeInteger(offset) || offset < 0) throw new CatalogError("Invalid patch cursor");
-    const maximum = args.all ? 5000 : Number(args.limit ?? 1000);
-    if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 5000)
+    const maximum = args.all ? MAX_PATCH_ROWS : Number(args.limit ?? 1000);
+    if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_PATCH_ROWS)
       throw new CatalogError("Invalid patch page size");
-    const rows = (await this.db.prepare("SELECT r.data FROM catalog_records r WHERE r.kind=?" +
-      " AND " + filter + " ORDER BY " + col("r","id") + " LIMIT ? OFFSET ?")
-      .bind(...bindings,maximum+1,offset).all()).results.map(item=>JSON.parse(item.data));
-    if (args.all && rows.length > maximum)
-      throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter",422);
+    const direction = args.reverse ? "DESC" : "ASC";
+    const query = this.db.prepare("SELECT r.data FROM catalog_records r WHERE r.kind=?" +
+      " AND " + filter + " ORDER BY " + col("r","id") + " " + direction + " LIMIT ?" +
+      (offset ? " OFFSET ?" : "")).bind(...bindings,maximum+1,...(offset ? [offset] : []));
+    // Sequential scans must not retain every page in the request's query cache.
+    // Charge distinct GraphQL windows while keeping a single deep REST cursor reachable.
+    const result = args.keyset ? await query.scan() : await query.all(Math.min(offset, ARCHIVE_OFFSET_BUDGET));
+    if (args.all) checkedPatchRows(result.results);
+    const candidates = result.results.slice(0,maximum).map(item=>JSON.parse(item.data));
+    // Advance over the last SQL candidate even if Unicode matching rejects the whole page.
+    const next = result.results.length > maximum ? (args.keyset ? candidates.at(-1).id : offset + maximum) : null;
+    const rows = q ? candidates.filter(row => patchMatchesText(row, q)) : candidates;
     if (args.compact) {
-      const data = rows.slice(0,maximum).map(row=>({...row,id:row.catalog_id,legacy_id:row.id}));
-      return {rows:data,next_cursor:rows.length>maximum?offset+maximum:null,candidate_pages:1};
+      const data = rows.map(row=>({...row,id:row.catalog_id,legacy_id:row.id}));
+      return {rows:data,next_cursor:next,candidate_pages:1,...(q && args.keyset ? {scanned:candidates.length} : {})};
     }
     const bundles = args.bundle_rows ? new Map(args.bundle_rows.map(row=>[row.id,row])) : new Map();
-    const missing = [...new Set(rows.slice(0,maximum).map(row=>row.bundle_id))].filter(id=>!bundles.has(id));
+    const missing = [...new Set(rows.map(row=>row.bundle_id))].filter(id=>!bundles.has(id));
     for (const [id,bundle] of await this.hydratedBundles(missing)) bundles.set(id,bundle);
-    const data = rows.slice(0,maximum).filter(row=>bundles.has(row.bundle_id))
+    const data = rows.filter(row=>bundles.has(row.bundle_id))
       .map(row=>({...row,id:row.catalog_id,legacy_id:row.id,bundle:bundles.get(row.bundle_id),patch_packages:patchPackages({...row,id:row.catalog_id})}));
-    return {rows:data,next_cursor:rows.length>maximum?offset+maximum:null,candidate_pages:1};
+    return {rows:data,next_cursor:next,candidate_pages:1};
+  }
+  async graphInventory() {
+    const [sources, bundles] = await Promise.all([this.scan("source"), this.scan("bundle")]);
+    const owners = new Map(sources.map(row => [row.id, row]));
+    return {sources: await this.restRows(sources), bundles: await this.restRows(bundles, owners)};
   }
   async sourceRecords(rows) {
     const ids=[...new Set([...rows].map(row=>row.source_fk))];
@@ -540,6 +894,28 @@ export class D1Catalog extends Catalog {
         sources.set(source.id,source);
     return sources;
   }
+  async patchPageBundles(rows) {
+    // Pinned pages have no R2 index certificate. Count public patches separately
+    // from their package links so universal and multi-package patches count once.
+    const ids = rows.filter(row => mayHaveInternalPatches(row.bundle_type)).map(row => row.id);
+    if (!ids.length) return rows;
+    const id = col("p", "bundle_id"), keys = JSON.stringify(ids);
+    const filter = this.publicInventoryFilter() + ` AND ${id} IN (SELECT value FROM json_each(?))`;
+    const counts = await this.db.prepare(`SELECT ${id} AS id, COUNT(*) AS n FROM catalog_records p
+      WHERE ${filter} GROUP BY ${id}`).bind(keys).all();
+    const packages = await this.db.prepare(`SELECT DISTINCT ${id} AS id, json_extract(pkg.value,'$.name') AS name
+      FROM catalog_records p CROSS JOIN json_each(p.data,'$.packages') pkg WHERE ${filter}`)
+      .bind(keys).all();
+    const byId = new Map(ids.map(id => [id, {patch_count: 0, packages: []}]));
+    for (const row of counts.results) byId.get(row.id).patch_count = row.n;
+    for (const row of packages.results) byId.get(row.id).packages.push(row.name);
+    return rows.map(row => {
+      const summary = byId.get(row.id);
+      if (!summary) return row;
+      const patch_count = row.metadata_status === "verified" || row.patch_count ? summary.patch_count : row.patch_count;
+      return {...row, patch_count, packages: summary.packages.sort()};
+    });
+  }
   async hydratedBundles(ids) {
     const unique=[...new Set(ids)], records=new Map();
     for (let offset=0;offset<unique.length;offset+=80)
@@ -548,8 +924,10 @@ export class D1Catalog extends Catalog {
     if (!records.size) return records;
     const sources=await this.sourceRecords(records.values());
     const bundles=new Map();
-    // Hydration only reshapes loaded rows; it must not issue one query per bundle.
-    for (const [id,bundle] of records) bundles.set(id,await this.restRow(bundle,sources));
+    // Hydrate and verify in batches rather than querying each bundle.
+    const rows = await this.restRows([...records.values()], sources);
+    const checked = this.document ? await this.checkedBundles(rows) : await this.patchPageBundles(rows);
+    for (const bundle of checked) bundles.set(bundle.id, bundle);
     return bundles;
   }
   async restRows(rows, sources = null) {
@@ -560,6 +938,7 @@ export class D1Catalog extends Catalog {
     const { __kind, __archived, catalog_id, ...result } = row;
     if (catalog_id) { result.legacy_id = row.id; result.id = catalog_id; }
     if (__kind === "bundle") {
+      if (!__archived) result.bundle_type = canonicalBundleType(result.bundle_type);
       const source = sources ? sources.get(row.source_fk) :
         (await this.rows("source", {where:{id:{_eq:row.source_fk}},limit:1}))[0];
       result.source = source ? await this.restRow(source) : null;
@@ -651,49 +1030,227 @@ export class D1Catalog extends Catalog {
     return {data, generation:this.manifest.generation, next_cursor:more ?
       btoa(JSON.stringify([this.manifest.generation,result[limit-1].sort_date,last.id])) : null};
   }
-  async historicalField(source,args,info) {
+  async hydrateBundleImages(rows, parent, expression) {
+    if (expression !== undefined && !usesBundleImages("bundle",expression)) return;
+    const sources = parent ? null : await this.sourceRecords(rows);
+    for (const row of rows) {
+      const source = parent ?? sources.get(row.source_fk);
+      Object.assign(row,bundleImages({bundle_type:row.bundle_type,source}));
+    }
+  }
+  async hydrateHistorical(rows, field, graphRow) {
+    const parent = rows[0].__kind;
+    const [kind, parentKey, childKey] = relations[parent][field];
+    const ids = [...new Set(rows.map(row => row[parentKey]).filter(id => id != null))];
+    const groups = new Map();
+    // Load just the referenced keys, in batches rather than one scan per parent.
+    for (let start = 0; start < ids.length; start += 1000) {
+      const related = await this.scan(kind, {}, {
+        sql:col("r",childKey) + " IN (SELECT value FROM json_each(?))",
+        bindings:[JSON.stringify(ids.slice(start, start + 1000))]
+      }, {includeArchived:true});
+      for (const row of related) {
+        const id = row[childKey];
+        if (!groups.has(id)) groups.set(id, []);
+        groups.get(id).push(graphRow(kind,row));
+      }
+    }
+    const single = singleRelations.has(parent + ":" + kind);
+    for (const row of rows) {
+      const matches = groups.get(row[parentKey]) ?? [];
+      row[field] = single ? matches[0] ?? null : matches;
+    }
+  }
+  async archiveTail(kind, args, extra) {
+    if (args.distinct_on?.length) throw new Unsupported();
+    // Seek once to the first retained row. Counts need the whole suffix, while
+    // nodes still have a default page size. Both must use the same tie breakers.
+    const {offset} = pagination(args);
+    const bindings = [kind];
+    const filter = this.rowFilter(kind,args,bindings,extra);
+    const terms = this.orderTerms(args,"r",kind);
+    const keys = terms.map(term=>term.column).join(",");
+    const anchor = await this.db.prepare("SELECT json_array("+keys+") AS bound FROM catalog_records r " +
+      "WHERE r.kind=? AND "+this.visible("r")+" AND "+filter+" ORDER BY "+this.order(args,"r",kind)+
+      " LIMIT 1 OFFSET ?").bind(...bindings,offset).first(offset);
+    if (!anchor) return null;
+    const values = JSON.parse(anchor.bound);
+    let suffix = "1";
+    for (let i=terms.length-1; i>=0; i--) {
+      const {column,descending,nulls} = terms[i];
+      const key = "json_extract(bound,'$["+i+"]')";
+      const nullsFirst = nulls !== "LAST";
+      const after = values[i] == null ? (nullsFirst ? column+" IS NOT NULL" : "0") :
+        column+(descending ? "<" : ">")+key+(nullsFirst ? "" : " OR "+column+" IS NULL");
+      suffix = "("+after+" OR ("+column+" IS "+key+" AND "+suffix+"))";
+    }
+    // Bind the cursor once even for multi-column orderings near D1's parameter limit.
+    return {sql:col("r",extra.field)+"=? AND (SELECT "+suffix+" FROM (SELECT ? AS bound))",
+      bindings:[extra.value,anchor.bound]};
+  }
+  async aggregatePage(kind, args, extra, aggregate, parent) {
+    if (args.limit != null) {
+      const rows = await this.rows(kind,args,extra);
+      if (kind === "bundle" && parent) await this.hydrateBundleImages(rows,parent);
+      return {aggregate:aggregate(rows).aggregate,nodes:()=>rows};
+    }
+    const tail = await this.archiveTail(kind,args,extra);
+    if (!tail) return aggregate([]);
+    const remaining = {...args,offset:0};
+    // The suffix contains the parent binding, order comparisons and seek position.
+    const key = JSON.stringify([kind,args.where,tail]);
+    const stats = () => {
+      if (!this.archiveStats.has(key)) {
+        const result = this.scan(kind,args.where,tail,{includeArchived:true}).then(async rows=>{
+          if (kind === "bundle" && parent) await this.hydrateBundleImages(rows,parent);
+          return aggregate(rows).aggregate;
+        });
+        this.archiveStats.set(key,result);
+      }
+      return this.archiveStats.get(key);
+    };
+    return {
+      aggregate:{
+        count:async countArgs=>kind === "bundle" && countArgs.columns?.some(imageColumn) ?
+          (await stats()).count(countArgs) : this.count(kind,remaining,tail,countArgs),
+        ...Object.fromEntries(aggregateOperations.map(op=>[op,async()=> (await stats())[op]]))
+      },
+      nodes:()=>this.rows(kind,remaining,tail)
+    };
+  }
+  async historicalRows(kind, args, helpers) {
+    args = {...args,include_archived:true,allowZeroLimit:true};
+    try { return await this.rows(kind,args); }
+    catch (error) {
+      if (!(error instanceof Unsupported) || !usesBundleImages(kind,args)) throw error;
+      const candidates = await this.historicalCandidates(kind,args,null,helpers);
+      return args.limit === 0 ? [] : selectRows(candidates,args).data;
+    }
+  }
+  async historicalCandidates(kind,args,extra,helpers,parent) {
+    const prepareFallback = async () => {
+      const scope = extra && {sql:col("r",extra.field)+"=?",bindings:[extra.value]};
+      // Push mandatory identifiers down before decoding an archive-wide image filter.
+      const where = {};
+      if (!extra) {
+        for (const field of ["catalog_id","id","source_fk","bundle_fk","patch_fk","package_fk"]) {
+          const values = helpers.mandatoryIn(args.where,[field]);
+          if (values && values.length <= 80) { where[field] = {_in:values}; break; }
+        }
+      }
+      const raw = await this.scan(kind,where,scope,{includeArchived:true});
+      if (kind === "bundle") await this.hydrateBundleImages(raw,parent);
+      const rows = helpers.graphRow ? raw.map(row=>helpers.graphRow(kind,row)) : raw;
+      return helpers.prepared ? helpers.prepared(rows,args) : rows;
+    };
+    // Charge each skip once while sharing hydration across different windows.
+    if (args.limit === 0) return [];
+    const {offset} = pagination(args);
+    const key = JSON.stringify([kind,extra,args.where,args.order_by]);
+    if (offset) {
+      const window = JSON.stringify([key,args.distinct_on,offset,args.limit]);
+      if (!this.fallbackWindows.has(window)) {
+        this.chargeOffset(offset);
+        this.fallbackWindows.add(window);
+      }
+    }
+    if (!this.historicalFallbacks.has(key)) this.historicalFallbacks.set(key,prepareFallback());
+    return this.historicalFallbacks.get(key);
+  }
+  async historicalField(source,args,info,helpers = {}) {
+    if (source.__kind === "bundle" && imageColumn(info.fieldName)) {
+      const rows = await this.relationRows("source",{include_archived:true},
+        {field:"id",value:source.source_fk},source.__kind);
+      return {handled:true,value:bundleImages({...source,source:rows[0] ?? null})[info.fieldName]};
+    }
     const aggregate = info.fieldName.endsWith("_aggregate");
     const relation = relations[source.__kind]?.[aggregate ? info.fieldName.slice(0,-10) : info.fieldName];
     if (!relation) return {handled:false};
     const [kind,parentKey,childKey] = relation;
-    args = {...args,include_archived:true};
+    args = {...args,include_archived:true,allowZeroLimit:true};
     const extra = {field:childKey,value:source[parentKey]};
-    if (aggregate) return {handled:true,value:{aggregate:{count:countArgs=>this.count(kind,args,extra,countArgs)},
-      nodes:()=>this.rows(kind,args,extra)}};
-    const rows = await this.relationRows(kind,args,extra,source.__kind);
-    return {handled:true,value:getNamedType(info.returnType).name === kind &&
-      !String(info.returnType).includes("[") ? rows[0] ?? null : rows};
+    const fallbackRows = () => this.historicalCandidates(kind,args,extra,helpers,source);
+    if (aggregate) {
+      let cachedFallback;
+      const loadFallback = () => cachedFallback ??= fallbackRows().then(rows => helpers.aggregate(rows,args));
+      if (helpers.aggregate && (args.limit != null || args.offset)) {
+        try {
+          return {handled:true,value:await this.aggregatePage(kind,args,extra,helpers.aggregate,source)};
+        } catch (error) {
+          if (!(error instanceof Unsupported)) throw error;
+          return {handled:true,value:await loadFallback()};
+        }
+      }
+      return {
+        handled:true,
+        value:{
+          aggregate:{
+            count: async countArgs => {
+              try { return await this.count(kind,args,extra,countArgs); }
+              catch (error) {
+                if (error instanceof Unsupported && helpers.aggregate)
+                  return (await loadFallback()).aggregate.count(countArgs);
+                throw error;
+              }
+            },
+            ...(helpers.aggregate ? Object.fromEntries(
+              aggregateOperations.map(op => [op, async () => (await loadFallback()).aggregate[op]])
+            ) : {})
+          },
+          nodes: async () => {
+            try { return await this.rows(kind,args,extra); }
+            catch (error) {
+              if (error instanceof Unsupported && helpers.aggregate)
+                return (await loadFallback()).nodes();
+              throw error;
+            }
+          }
+        }
+      };
+    }
+    try {
+      const rows = await this.relationRows(kind,args,extra,source.__kind);
+      return {handled:true,value:getNamedType(info.returnType).name === kind &&
+        !String(info.returnType).includes("[") ? rows[0] ?? null : rows};
+    } catch (error) {
+      if (error instanceof Unsupported && helpers.selectRows) {
+        const rows = args.limit === 0 ? [] : helpers.selectRows(await fallbackRows(),args).data;
+        return {handled:true,value:getNamedType(info.returnType).name === kind &&
+          !String(info.returnType).includes("[") ? rows[0] ?? null : rows};
+      }
+      throw error;
+    }
   }
-  async graph(schema, document, operation, variables, payload) {
+  async graph(schema, document, fields, variables, payload, aggregate, chargeShards, usesBundleCounts) {
     // Validate the complete executed query before any I/O so fallback never mixes plans.
     let supported = true;
-    const typeInfo = new TypeInfo(schema);
-    visit(document, visitWithTypeInfo(typeInfo, { Field: node => {
+    for (const {node, fieldDef, root} of fields) {
       const field = node.name.value;
-      for (const directive of node.directives ?? []) {
-        const value = directive.arguments?.find(arg=>arg.name.value==="if");
-        const condition = value && valueFromASTUntyped(value.value,variables);
-        if ((directive.name.value==="skip" && condition===true) ||
-            (directive.name.value==="include" && condition===false)) return false;
-      }
-      if (field.endsWith("_stream") || field === "refresh_jobs" ||
-          ["min","max","sum","avg","stddev","variance","stddev_pop","stddev_samp","var_pop","var_samp"].includes(field)) supported = false;
+      if (field.endsWith("_stream") || field === "refresh_jobs" || field === "refresh_jobs_by_pk" ||
+          aggregateOperations.includes(field)) supported = false;
       for (const arg of node.arguments ?? []) {
-        const value = valueFromASTUntyped(arg.value, variables);
+        // Execution coerces singleton list literals (including nested _and and _or).
+        // Plan the same values rather than the untyped syntax tree.
+        const argType = fieldDef?.args.find(item=>item.name===arg.name.value)?.type;
+        if (!argType) continue;
+        const value = valueFromAST(arg.value, argType, variables);
         try {
           if (arg.name.value === "where") {
-            const argType = typeInfo.getFieldDef()?.args.find(item=>item.name==="where")?.type;
-            const bindings = [];
-            this.where(getNamedType(argType).name.replace(/_bool_exp$/,""),value,"r",bindings);
-            // Reserve room for kind, visibility and a parent relationship binding.
-            if (bindings.length > 90) supported = false;
+            const kind = getNamedType(argType).name.replace(/_bool_exp$/,"");
+            const archived = root.name.value.startsWith("historical_");
+            const bindings = [kind];
+            this.filter(kind,{where:value,include_archived:archived},bindings);
+            if (bindings.length + (node === root ? 0 : 1) > 95) supported = false;
           }
+          if (arg.name.value === "columns" && getNamedType(argType).name === "bundle_select_column" &&
+              value?.some(imageColumn)) supported = false;
           if (arg.name.value === "order_by") this.order({order_by:value});
           if (["distinct_on","q","package_name","bundle_id"].includes(arg.name.value) &&
               value != null && (!Array.isArray(value) || value.length)) supported = false;
         } catch (error) { if (error instanceof Unsupported) supported = false; else throw error; }
       }
-    }}));
+    }
+    this.deriveBundleCounts = usesBundleCounts && await this.legacyAppIndex();
     if (!supported) return null;
     return execute({schema, document, variableValues:variables, operationName:payload.operationName,
       fieldResolver: async (source, args, context, info) => {
@@ -702,12 +1259,12 @@ export class D1Catalog extends Catalog {
           if (kind === "catalog_generation") return this.manifest.generation;
           if (kind === "historical_releases") return this.history(args);
           if (kind === "historical_release") return (await this.history({id:args.id,limit:1})).data[0] ?? null;
-          if (kind === "historical_apps") return (await this.rows("app",{...args,include_archived:true})).map(({__kind,__archived,...row})=>row);
-          if (kind === "historical_sources") return (await this.rows("history_source", args));
+          if (kind === "historical_apps") return (await this.rows("app",{...args,include_archived:true,allowZeroLimit:true})).map(({__kind,__archived,...row})=>row);
+          if (kind === "historical_sources") return (await this.rows("history_source", {...args,allowZeroLimit:true}));
           if (["historical_bundles","historical_patches","historical_packages","historical_patch_packages"].includes(kind)) {
             kind = {historical_bundles:"bundle",historical_patches:"patch",
               historical_packages:"package",historical_patch_packages:"patch_package"}[kind];
-            return this.rows(kind,{...args,include_archived:true});
+            return this.rows(kind,{...args,include_archived:true,allowZeroLimit:true});
           }
           if (kind.endsWith("_by_pk")) {
             kind = kind.slice(0,-6);
@@ -717,18 +1274,20 @@ export class D1Catalog extends Catalog {
           if (kind.endsWith("_aggregate")) {
             kind = kind.slice(0,-10);
             return {aggregate:{count:countArgs=>this.count(kind,args,null,countArgs)},
-              nodes:()=>this.rows(kind,args)};
+              nodes:()=>this.rows(kind,{...args,allowZeroLimit:true})};
           }
           if (!kinds.has(kind)) return undefined;
-          return this.rows(kind,args);
+          return this.rows(kind,{...args,allowZeroLimit:true});
         }
         const aggregateRelation = info.fieldName.endsWith("_aggregate");
         const relation = relations[source?.__kind]?.[aggregateRelation ?
           info.fieldName.slice(0,-10) : info.fieldName];
         if (relation) {
           const [kind, parentKey, childKey] = relation;
-          args = {...args,include_archived:source.__archived};
+          args = {...args,include_archived:source.__archived,allowZeroLimit:true};
           const extra = {field:childKey,value:source[parentKey]};
+          if (aggregateRelation && args.include_archived && (args.limit != null || args.offset))
+            return this.aggregatePage(kind,args,extra,aggregate);
           if (aggregateRelation) return {aggregate:{count:countArgs=>this.count(kind,args,extra,countArgs)},
             nodes:()=>this.rows(kind,args,extra)};
           const rows = await this.relationRows(kind,args,extra,source?.__kind);
@@ -737,7 +1296,9 @@ export class D1Catalog extends Catalog {
         }
         if (info.parentType.name === "historical_release" && info.fieldName === "document")
           return this.historyDocument(source.id,args);
-        if (source?.__kind === "bundle" && ["icon_url","owner_avatar_url"].includes(info.fieldName)) {
+        if (source?.__kind === "patch" && !source.__archived && info.fieldName === "compatiblePackages")
+          return this.patchCompatibility(source, chargeShards);
+        if (source?.__kind === "bundle" && imageColumn(info.fieldName)) {
           // Icon fields share the batched source lookup used by bundle.source.
           const rows = await this.relationRows("source", {include_archived: source.__archived},
             {field: "id", value: source.source_fk}, source.__kind);

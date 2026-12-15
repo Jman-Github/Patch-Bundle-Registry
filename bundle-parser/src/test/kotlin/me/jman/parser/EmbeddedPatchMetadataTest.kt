@@ -77,6 +77,94 @@ class EmbeddedPatchMetadataTest {
         } finally { root.deleteRecursively() }
     }
 
+    @Test fun obsoleteEmptyJvmProofAllowsEmbeddedRecoveryWithoutVerification() {
+        val root = createTempDirectory("embedded-empty-proof-").toFile()
+        try {
+            val artifact = File(root, "pixel.mpp").also { archive(it) }
+            val folder = File(root, "demo-patch-bundles").apply { mkdir() }
+            val uri = artifact.toURI()
+            File(folder, "demo-latest-patches-bundle.json").writeText(
+                """{"version":"v1.0.1","download_url":"$uri","bundle_type":"Morphe:V1"}""")
+            val list = File(folder, "demo-latest-patches-list.json")
+            val proof = File(folder, "demo-latest-extraction.json")
+            list.writeText("""{"version":"v1.0.1","metadata_schema_version":$PATCH_METADATA_SCHEMA_VERSION,"patches":[]}""")
+            recordExtraction(proof, "v1.0.1", uri, RuntimeResult(JsonArray(emptyList()), "verified",
+                sha256(artifact), "test:patcher:1", completenessVersion = 1),
+                family = "Morphe:V1", publishedList = list.readBytes())
+            processBundle(folder, fallback = { _, _ -> fail("Embedded metadata should take priority") })
+            val record = assertNotNull(readExtractionRecord(proof))
+            assertEquals("incomplete_patch_inventory", record.status)
+            assertNull(record.patch_list_hash)
+            assertEquals(1, record.fallback_patch_count)
+            assertEquals(sha256(artifact), record.retained_audit_file_hash)
+            assertEquals(sha256(list), record.retained_audit_list_hash)
+            val recovered = assertNotNull(decodePatchList(list.readBytes())).patches.single()
+            assertEquals(JsonPrimitive("Camera Looks"), recovered.jsonObject["name"])
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun onlyObsoleteEmptyProofsAllowTaggedRecoveryAfterAHashlessRetry() {
+        val root = createTempDirectory("tagged-empty-proof-").toFile()
+        try {
+            val folder = File(root, "demo-patch-bundles").apply { mkdir() }
+            val uri = File(root, "demo.rvp").toURI()
+            File(folder, "demo-latest-patches-bundle.json").writeText(
+                """{"version":"v1","download_url":"$uri"}""")
+            val list = File(folder, "demo-latest-patches-list.json")
+            val proof = File(folder, "demo-latest-extraction.json")
+            val tagged = Json.parseToJsonElement("""[{"name":"Tagged"}]""").jsonArray
+            val hash = "d".repeat(64)
+            for (version in listOf(0, 1, 2, 5)) {
+                list.writeText("""{"version":"v1","metadata_schema_version":$PATCH_METADATA_SCHEMA_VERSION,"patches":[]}""")
+                recordExtraction(proof, "v1", uri, RuntimeResult(JsonArray(emptyList()), "verified",
+                    hash, "test:patcher:1", completenessVersion = version),
+                    family = "ReVanced:v22", publishedList = list.readBytes())
+                processBundle(folder, extract = { _, _ -> RuntimeResult(null, "artifact_download_timeout") },
+                    fallback = { _, _ -> null })
+                assertTrue(assertNotNull(decodePatchList(list.readBytes())).patches.isEmpty())
+                var requests = 0
+                processBundle(folder, extract = { _, _ -> RuntimeResult(null, "runtime_parsing_failure", hash) },
+                    fallback = { _, _ -> requests++; tagged })
+                val record = assertNotNull(readExtractionRecord(proof))
+                assertNull(record.patch_list_hash)
+                val obsolete = version < 2
+                assertEquals(if (obsolete) 1 else 0, requests, "completeness $version")
+                assertEquals(if (obsolete) tagged else JsonArray(emptyList()), decodePatchList(list.readBytes())?.patches)
+                assertEquals(if (obsolete) 1 else null, record.fallback_patch_count)
+            }
+        } finally {
+            ExtractionCache.clear()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun unsupportedReplacementAtTheSameUrlRetiresTheEmbeddedList() {
+        val root = createTempDirectory("embedded-replacement-").toFile()
+        try {
+            val artifact = File(root, "demo.mpp").also { archive(it) }
+            val folder = File(root, "demo-patch-bundles").apply { mkdir() }
+            File(folder, "demo-latest-patches-bundle.json").writeText(
+                """{"version":"v1.0.1","download_url":"${artifact.toURI()}"}""")
+            val list = File(folder, "demo-latest-patches-list.json")
+            fun refresh(): ExtractionRecord {
+                processBundle(folder, fallback = { _, _ -> null })
+                return assertNotNull(readExtractionRecord(File(folder, "demo-latest-extraction.json")))
+            }
+            val first = refresh()
+            val listHash = sha256(list)
+            assertEquals(first, refresh())
+            JarOutputStream(artifact.outputStream()).use { }
+            val replacement = refresh()
+            assertFalse(list.exists(), "Embedded metadata belongs to the previous archive")
+            assertEquals(first.file_hash, first.retained_audit_file_hash)
+            assertEquals(listHash, first.retained_audit_list_hash)
+            assertNull(first.patch_list_hash)
+            assertEquals(sha256(artifact), replacement.file_hash)
+            assertNull(replacement.retained_audit_file_hash)
+            assertNull(replacement.retained_audit_list_hash)
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun embeddedFallbackUsesTheFirstUsableListForTheRequestedVersion() {
         val root = createTempDirectory("embedded-siblings-").toFile()
         try {

@@ -9,11 +9,25 @@
         "url": {"type": "string", "minLength": 1}
       },
       "additionalProperties": false
+    },
+    "bundle_type": {
+      "anyOf": [
+        {"enum": ["ReVanced:v21", "ReVanced:v22", "ReVanced:V3", "ReVanced:V4", "Morphe:V1", "Reseam", "ReSeam"]},
+        {"type": "string", "pattern": "^(?:Morphe|Reseam|ReSeam):[A-Za-z0-9._-]+$"}
+      ]
     }
   },
   "oneOf": [
     {
       "type": "object", "required": ["version"],
+      "if": {
+        "properties": {
+          "version": {"not": {"const": "N/A"}}
+        }
+      },
+      "then": {
+        "required": ["download_url"]
+      },
       "properties": {
         "version": {"type": "string", "minLength": 1},
         "release_url": {"type": "string"},
@@ -23,7 +37,7 @@
         "description": {"type": "string"},
         "created_at": {"type": ["string", "null"]},
         "is_prerelease": {"type": "boolean"},
-        "bundle_type": {"enum": ["ReVanced:v21", "ReVanced:v22", "Morphe:V1", "Reseam"]}
+        "bundle_type": {"$ref": "#/$defs/bundle_type"}
       },
       "additionalProperties": false
     },
@@ -39,7 +53,7 @@
         "signature_download_url": {"type": ["string", "null"]},
         "created_at": {"type": ["string", "null"]},
         "is_prerelease": {"type": "boolean"},
-        "bundle_type": {"enum": ["ReVanced:v21", "ReVanced:v22", "Morphe:V1", "Reseam"]}
+        "bundle_type": {"$ref": "#/$defs/bundle_type"}
       },
       "additionalProperties": false
     }

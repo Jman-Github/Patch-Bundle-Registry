@@ -33,7 +33,9 @@ export function catalogOrigins(config, fallback) {
     encodeURIComponent(config.data_branch) + "/" + (config.database_path ?? "database") + "/", fallback];
 }
 export function canonicalBundleType(value) {
-  if (value === "ReSeam" || value?.startsWith("ReSeam:")) return value.replace("ReSeam", "Reseam");
+  if (value === "ReSeam") return "Reseam";
+  if (typeof value === "string" && /^(?:Reseam|ReSeam|Morphe):[A-Za-z0-9._-]+$/.test(value))
+    return value.startsWith("Morphe:") ? "Morphe:V1" : "Reseam";
   if (value === "ReVanced:V3") return "ReVanced:v21";
   if (value === "ReVanced:V4") return "ReVanced:v22";
   return value;
@@ -69,14 +71,18 @@ export function bundleImages(bundle) {
   return { icon_url: (morphe && valid(metadata.bundle_icon_url)) || owner,
     owner_avatar_url: owner };
 }
+export function isReseamBundleType(value) {
+  const type = canonicalBundleType(value);
+  return type === "Reseam" || Boolean(type?.startsWith("Reseam:"));
+}
 export function bundleImportPath(bundle, pinned = false) {
   const params = new URLSearchParams({ source_url: bundle.sourceUrl,
     version: pinned ? bundle.version : "latest",
     channel: bundle.isPrerelease ? "prerelease" : "stable" });
-  return (canonicalBundleType(bundle.bundleType ?? bundle.bundle_type) === "Reseam" ? "/api/reseam/bundle?" : "/api/v3/bundle?") + params;
+  return (isReseamBundleType(bundle.bundleType ?? bundle.bundle_type) ? "/api/reseam/bundle?" : "/api/v3/bundle?") + params;
 }
 export function reseamNativeImportPath(bundle, pinned = false) {
-  if (canonicalBundleType(bundle.bundleType ?? bundle.bundle_type) !== "Reseam") return null;
+  if (!isReseamBundleType(bundle.bundleType ?? bundle.bundle_type)) return null;
   return bundleImportPath(bundle, pinned).replace(/^\/api\/reseam\/bundle\?/, "/api/reseam/patches.json?");
 }
 export function releaseTimestamp(value) {
@@ -90,11 +96,13 @@ export function compareReleaseDates(a, b) {
   const left = releaseTimestamp(a.created_at), right = releaseTimestamp(b.created_at);
   return left === right ? 0 : right - left;
 }
+export const ARCHIVE_OFFSET_BUDGET = 100000;
 export function pagination(args = {}, maximum = 100) {
   const limit = Number(args.limit ?? 25), offset = Number(args.offset ?? 0);
+  const maxOffset = args.include_archived === true ? ARCHIVE_OFFSET_BUDGET : 10000;
   if (!Number.isInteger(limit) || limit < 1 || limit > maximum ||
-      !Number.isInteger(offset) || offset < 0 || offset > 10000)
-    throw new CatalogError("limit must be 1–" + maximum + "; offset must be 0–10000");
+      !Number.isInteger(offset) || offset < 0 || offset > maxOffset)
+    throw new CatalogError("limit must be 1–" + maximum + "; offset must be 0–" + maxOffset);
   return { limit, offset };
 }
 let regexMatcher = () => { throw new CatalogError("Regex filters are available through the API"); };
@@ -159,15 +167,15 @@ export function filterResult(row, where, depth = 0) {
   // Keep SQL UNKNOWN until the complete condition has been evaluated. Collapsing
   // a missing value to false early would make NOT include it incorrectly.
   return combineConditions(Object.entries(where), ([key, condition]) => {
+    if (condition == null) return true;
     if (key === "_and" || key === "_or") {
       if (!Array.isArray(condition)) throw new CatalogError("Logical filters must be arrays");
-      return combineConditions(condition, c => filterResult(row, c, depth + 1), key === "_or");
+      return combineConditions(condition, c => c == null ? true : filterResult(row, c, depth + 1), key === "_or");
     }
     if (key === "_not") {
       const result = filterResult(row, condition, depth + 1);
       return result == null ? null : !result;
     }
-    if (condition == null) return true;
     if (key.endsWith("_aggregate") && Array.isArray(row[key.slice(0,-10)]))
       return aggregateMatcher(row[key.slice(0,-10)], condition);
     if (!(key in row)) throw new CatalogError("Unsupported filter field: " + key);
@@ -186,11 +194,13 @@ export function filterResult(row, where, depth = 0) {
         case "_eq": return value == null || expected == null ? null : value === expected;
         case "_neq": return value == null || expected == null ? null : value !== expected;
         case "_in": case "_nin": {
+          if (expected == null) return null;
+          if (!Array.isArray(expected)) throw new CatalogError("Membership filters must be arrays");
           const found = !expected.length ? false : value == null ? null :
             expected.includes(value) ? true : expected.includes(null) ? null : false;
           return op === "_in" || found == null ? found : !found;
         }
-        case "_is_null": return (value == null) === expected;
+        case "_is_null": return input == null ? true : (value == null) === expected;
         case "_ilike": case "_like":
           return value == null || expected == null ? null : like(value, expected, op === "_ilike");
         case "_nlike": case "_nilike":
@@ -210,7 +220,7 @@ export function filterResult(row, where, depth = 0) {
     });
   });
 }
-function sortKeys(order, prefix = []) {
+export function sortKeys(order, prefix = []) {
   return (Array.isArray(order) ? order : [order]).flatMap(part =>
     Object.entries(part ?? {}).flatMap(([key, direction]) =>
       typeof direction === "object" ? sortKeys(direction, [...prefix, key]) :
@@ -219,7 +229,8 @@ function sortKeys(order, prefix = []) {
 export function selectRows(rows, args = {}, maximum = 100) {
   const { limit, offset } = pagination(args, maximum);
   let result = rows.filter(row => matches(row, args.where ?? {}));
-  const keys = sortKeys(args.order_by ?? { id: "asc" });
+  const keys = sortKeys(args.order_by ?? []);
+  if (!keys.length) keys.push({path:["id"],direction:"asc"});
   if (keys.some(k => !["asc", "desc", "asc_nulls_first", "asc_nulls_last",
                       "desc_nulls_first", "desc_nulls_last"].includes(k.direction)))
     throw new CatalogError("Invalid order direction");
@@ -240,6 +251,7 @@ export function selectRows(rows, args = {}, maximum = 100) {
       const compared = compareValues(left,right);
       if (compared) return ascending ? compared : -compared;
     }
+    if (a.__kind === "patch_package") return a.patch_fk - b.patch_fk || a.package_fk - b.package_fk;
     return String(a.id ?? a.name).localeCompare(String(b.id ?? b.name));
   });
   if (args.distinct_on?.length) {
@@ -252,14 +264,53 @@ export function selectRows(rows, args = {}, maximum = 100) {
   }
   return { data: result.slice(offset, offset + limit), total: result.length, limit, offset };
 }
-export function packageFilterMatches(packages, query) {
+export function packageQueryMatcher(query) {
   const value = query.trim().toLowerCase();
-  const [name, version] = value.split("@", 2);
-  return packages.some(pkg => version !== undefined ?
-    pkg.name.toLowerCase().includes(name) &&
-      (!version || !pkg.versions.length || pkg.versions.some(v => String(v).toLowerCase() === version)) :
-    (pkg.name + " " + (pkg.app_name || "")).toLowerCase().includes(value) ||
-      pkg.versions.some(v => String(v).toLowerCase().includes(value)));
+  const atIndex = value.indexOf("@");
+  const name = atIndex >= 0 ? value.slice(0, atIndex) : value;
+  const version = atIndex >= 0 ? value.slice(atIndex + 1) : undefined;
+  return (packageName, appName, versions, unrestricted) => {
+    if (!value) return true;
+    const nameMatches = (packageName + " " + (appName || "")).toLowerCase().includes(name);
+    if (version !== undefined) return nameMatches && (!version || unrestricted ||
+      versions.some(v => String(v).toLowerCase() === version));
+    return nameMatches || versions.some(v => String(v).toLowerCase().includes(value));
+  };
+}
+export function packageFilterMatches(packages, query) {
+  const matchesPackage = packageQueryMatcher(query);
+  return packages.some(pkg => matchesPackage(pkg.name, pkg.app_name, pkg.versions, !pkg.versions.length));
+}
+export function appWithReferences(app, bundles) {
+  return {...app, bundles, bundle_count: bundles.length,
+    patch_count: bundles.some(ref => ref.compatibility_unknown) ? null :
+      bundles.reduce((total, ref) => total + ref.patch_count, 0),
+    versions: [...new Set(bundles.flatMap(ref => ref.versions))].sort(),
+    unrestricted: bundles.some(ref => ref.unrestricted)};
+}
+function unknownCompatibility(ref) {
+  return {...ref, patch_count: 0, versions: [], unrestricted: false, compatibility_unknown: true};
+}
+export function mayHaveInternalPatches(type) {
+  return isReseamBundleType(type) || canonicalBundleType(type) === "Morphe:V1";
+}
+export function isInternalPatch(patch) {
+  return patch.hidden === true || patch.loader_excluded === true;
+}
+export function isPublicPatch(patch, publicBundles) {
+  return !isInternalPatch(patch) && publicBundles.has(patch.bundle_id);
+}
+export function checkPatchShardCount(count) {
+  if (count > 24)
+    throw new CatalogError("Patch query spans too many shards; filter by bundle or package", 422);
+}
+export function packagePages(index, name) {
+  if (index.packages) return Object.hasOwn(index.packages, name) ? index.packages[name] : [];
+  if (!index.packageBundles) return index.pages;
+  return [...new Set((index.packageBundles.get(name) ?? []).flat())].sort();
+}
+export function patchMatchesText(patch, query) {
+  return !query || ((patch.name ?? "") + " " + (patch.description ?? "")).toLowerCase().includes(query);
 }
 export function patchPackages(patch) {
   return patch.packages.flatMap(p => (p.versions.length ? p.versions : [null]).map(version =>
@@ -296,6 +347,7 @@ export class Catalog {
     }
     return this;
   }
+  get remainingBytes() { return 12 * 1024 * 1024 - this.bytes; }
   async file(name) {
     if (!this.loaded.has(name)) {
       const metadata = this.manifest.files[name];
@@ -303,7 +355,7 @@ export class Catalog {
         throw new CatalogError("Unknown catalog index", 503);
       this.requests++;
       this.bytes += metadata.bytes;
-      if (this.enforceBudget && (this.requests > 36 || this.bytes > 12 * 1024 * 1024))
+      if (this.enforceBudget && (this.requests > 36 || this.remainingBytes < 0))
         throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter", 422);
       this.loaded.set(name, (async () => {
         const response = await this.fetcher(new URL(this.manifest.snapshot + "/" + name, this.snapshotBase));
@@ -330,26 +382,174 @@ export class Catalog {
     catch (error) { this.loaded.delete(name); throw error; }
   }
   async sources() { return this.file("sources.json"); }
-  async apps() {
-    if (this.manifest.files["apps.json"]) return this.file("apps.json");
-    // Older snapshots remain usable while the first metadata refresh runs.
-    const bundles = await this.bundles();
+  numberedPatchPages() {
+    return this.patchPages ??= Object.keys(this.manifest.files).filter(name => /^patches\/\d+\.json$/.test(name)).sort();
+  }
+  async patchIndex(bundleRows) {
+    const {files} = this.manifest;
+    if (files["patch-index.json"]) return this.file("patch-index.json");
+    if (!files["patch-bundle-index.json"]) return {pages: this.numberedPatchPages()};
+    if (this.compactPatchIndex) return this.compactPatchIndex;
+    // Old bundle package lists are supersets, not proof of a public link.
+    // Keep references to the postings instead of expanding every name × page pair.
+    const bundles = await this.file("patch-bundle-index.json");
+    const visible = bundleRows ?? await this.bundles({compact: true, graphql: !files["app-bundles.json"]});
+    const packageBundles = visible.every(row => Array.isArray(row.packages)) ? new Map() : null;
+    const pages = new Set();
+    for (const row of visible) {
+      if (!Object.hasOwn(bundles, row.id)) continue;
+      const postings = bundles[row.id];
+      for (const page of postings) pages.add(page);
+      if (packageBundles) for (const name of row.packages) {
+        if (!packageBundles.has(name)) packageBundles.set(name, []);
+        packageBundles.get(name).push(postings);
+      }
+    }
+    const index = {bundles, pages: [...pages].sort(), packageBundles};
+    if (!bundleRows) this.compactPatchIndex = index;
+    return index;
+  }
+  async certifiedIndexes() {
+    return this.manifest.files?.["patch-statistics.json"] &&
+      (await this.file("patch-statistics.json")).public_index_version === 1;
+  }
+  hasPatchInventory() {
+    const {files} = this.manifest;
+    return Boolean(files["patch-bundle-index.json"] || files["patch-index.json"] || this.numberedPatchPages().length);
+  }
+  async legacyAppIndex() {
+    return this.hasPatchInventory() && !await this.certifiedIndexes();
+  }
+  async appPatches(ids, current, chargeShards) {
+    const index = this.manifest.files["patch-bundle-index.json"] ?
+      {bundles: await this.file("patch-bundle-index.json")} : await this.patchIndex();
+    const pages = new Set(index.bundles ? ids.flatMap(id =>
+      Object.hasOwn(index.bundles, id) ? index.bundles[id] : []) : index.pages);
+    if (chargeShards) chargeShards(pages);
+    else if (this.enforceBudget || !index.bundles) checkPatchShardCount(pages.size);
+    const rows = [];
+    for (const page of pages) {
+      if (!current()) return null;
+      for (const patch of await this.file(page)) rows.push(patch);
+    }
+    return rows;
+  }
+  async bundleInventory(bundles, candidates, current = () => true, chargeShards) {
+    // Legacy summaries can include hidden Reseam patches and Morphe loader helpers.
+    // Check selected releases once per generation, not the entire archive.
+    const selected = bundles.filter(bundle => mayHaveInternalPatches(bundle.bundle_type));
+    if (!selected.length || !await this.legacyAppIndex() || !current()) return new Map();
+    const ids = candidates?.();
+    this.inventories ??= new Map();
+    const missing = [...new Set(selected.map(row => row.catalog_id ?? row.id))]
+      .filter(id => (!ids || ids.has(id)) && !this.inventories.has(id));
+    if (missing.length) {
+      const patches = await this.appPatches(missing, current, chargeShards);
+      if (!patches || !current()) return new Map();
+      const links = new Map(missing.map(id => [id, {apps: new Map(), patch_count: 0, internal: 0}]));
+      for (const patch of patches) {
+        const inventory = links.get(patch.bundle_id);
+        if (!inventory) continue;
+        if (isInternalPatch(patch)) {
+          inventory.internal++;
+          continue;
+        }
+        // Universal patches count even without apps. Multiple links still count once.
+        inventory.patch_count++;
+        const {apps} = inventory;
+        const seen = new Set();
+        for (const pkg of patch.packages) {
+          if (!apps.has(pkg.name)) apps.set(pkg.name, {bundle_id: patch.bundle_id,
+            patch_count: 0, versions: new Set(), unrestricted: false});
+          const ref = apps.get(pkg.name);
+          if (!seen.has(pkg.name)) ref.patch_count++;
+          seen.add(pkg.name);
+          for (const version of pkg.versions) ref.versions.add(version);
+          ref.unrestricted ||= pkg.unrestricted ?? !pkg.versions.length;
+        }
+      }
+      for (const [id, inventory] of links) {
+        for (const ref of inventory.apps.values()) ref.versions = [...ref.versions].sort();
+        inventory.packages = [...inventory.apps.keys()].sort();
+        this.inventories.set(id, inventory);
+      }
+    }
+    return this.inventories;
+  }
+  checkedBundle(bundle) {
+    const inventory = this.inventories?.get(bundle.catalog_id ?? bundle.id);
+    if (!inventory) return bundle;
+    // An unverified list does not establish a verified patch count.
+    const patch_count = bundle.metadata_status === "verified" || bundle.patch_count ?
+      inventory.patch_count : bundle.patch_count;
+    return {...bundle, patch_count, packages: inventory.packages};
+  }
+  async comparisonCounts(ids) {
+    // Static cards may already show recounted totals. Start with the publisher's
+    // cached counts and deduct only the internal rows actually present.
+    const rows = (await this.file("bundles.json")).filter(row => ids.has(row.id));
+    const inventory = await this.bundleInventory(rows);
+    return new Map(rows.map(row => {
+      const internal = inventory.get(row.id)?.internal ?? 0;
+      return [row.id, Number.isSafeInteger(row.patch_count) ? row.patch_count - internal : row.patch_count];
+    }));
+  }
+  async checkedBundles(bundles) {
+    const inventory = await this.bundleInventory(bundles);
+    return inventory.size ? bundles.map(bundle => this.checkedBundle(bundle)) : bundles;
+  }
+  async checkedApps(apps, bundles, candidates, current) {
+    const links = await this.bundleInventory(bundles, candidates, current);
+    if (!links.size) return apps;
+    return apps.flatMap(app => {
+      if (!app.bundles.some(ref => links.has(ref.bundle_id))) return [app];
+      const refs = app.bundles.map(ref => links.has(ref.bundle_id) ?
+        links.get(ref.bundle_id).apps.get(app.package_name) : ref).filter(Boolean);
+      return refs.length ? [appWithReferences(app, refs)] : [];
+    });
+  }
+  async apps({ bundleId, bundleRows, deferCompatibility = false } = {}) {
+    if (this.manifest.files["apps.json"]) {
+      const apps = await this.file("apps.json");
+      if (!this.hasPatchInventory() && !await this.certifiedIndexes())
+        return apps.map(app => appWithReferences(app, app.bundles.map(unknownCompatibility)));
+      if (deferCompatibility || !await this.legacyAppIndex()) return apps;
+      return this.checkedApps(apps, await this.bundles({compact: true, id: bundleId}));
+    }
+    // Reuse selected compact rows when they carry package names. Older indexes
+    // need the full summaries, or the detail for an exact bundle lookup.
+    const bundles = bundleRows?.every(row => Array.isArray(row.packages)) ? bundleRows :
+      await this.bundles({ compact: bundleId != null, id: bundleId });
     const apps = (await this.file("packages.json")).map(packageRow => ({
       package_name: packageRow.name, app_name: packageRow.app_name || packageRow.name,
-      icon_url: packageRow.icon_url || null, metadata_source: null, bundles: []
+      icon_url: packageRow.icon_url || null, metadata_source: null, bundles: [],
+      // Global versions can narrow candidate searches, never prove a bundle link.
+      ...(deferCompatibility && {versions: packageRow.versions})
     }));
     const byPackage = new Map(apps.map(app => [app.package_name, app]));
-    for (const bundle of bundles) for (const name of bundle.packages)
-      byPackage.get(name)?.bundles.push({
-        bundle_id: bundle.id, patch_count: 0,
-        versions: [], unrestricted: false, compatibility_unknown: true
-      });
+    for (const bundle of bundles) {
+      const names = bundle.packages ?? (await this.file("bundles/" + bundle.id + ".json")).packages;
+      for (const name of names) byPackage.get(name)?.bundles.push(unknownCompatibility({bundle_id: bundle.id}));
+    }
     return apps;
   }
-  async bundleApps(id) {
+  async bundleApps(id, bundle) {
     const name = "bundle-apps/" + id + ".json";
-    if (this.manifest.files[name]) return this.file(name);
-    return (await this.apps()).flatMap(app => app.bundles
+    if (this.manifest.files[name]) {
+      const rows = await this.file(name);
+      if (!rows.length) return rows;
+      if (!this.hasPatchInventory() && !await this.certifiedIndexes()) return rows.map(unknownCompatibility);
+      const bundles = bundle ? [bundle] : await this.bundles({compact: true, id});
+      const links = (await this.bundleInventory(bundles)).get(id)?.apps;
+      if (!links) return rows;
+      return rows.flatMap(row => {
+        const ref = links.get(row.package_name);
+        return ref ? [{...row, ...ref}] : [];
+      });
+    }
+    let apps = await this.apps({bundleId: id, deferCompatibility: Boolean(bundle)});
+    if (bundle) apps = await this.checkedApps(apps, [bundle]);
+    return apps.flatMap(app => app.bundles
       .filter(reference => reference.bundle_id === id)
       .map(reference => ({ package_name: app.package_name, app_name: app.app_name,
         icon_url: app.icon_url, metadata_source: app.metadata_source ?? null, ...reference })));
@@ -361,16 +561,64 @@ export class Catalog {
     const name = "imports/" + source.id + ".json";
     // Older published snapshots predate the compact source index.
     const rows = await this.file(this.manifest.files[name] ? name : "bundles.json");
-    return rows.filter(bundle => bundle.source_id === source.id).map(bundle => ({ ...bundle, source }));
+    return rows.filter(bundle => bundle.source_id === source.id && bundle.availability !== "unavailable")
+      .map(bundle => ({ ...bundle, source }));
   }
-  async bundles({ compact = false } = {}) {
-    const sources = new Map((await this.sources()).map(source => [source.id, source]));
-    const index = compact && this.manifest.files["app-bundles.json"] ? "app-bundles.json" : "bundles.json";
-    return (await this.file(index))
-      .filter(bundle => sources.get(bundle.source_id)?.enabled !== false).map(bundle => ({
-      ...bundle, source: sources.get(bundle.source_id),
-      ...bundleImages({ ...bundle, source: sources.get(bundle.source_id) })
-    }));
+  async bundleIndex(name) {
+    const data = await this.file(name);
+    return name === "graphql-bundles.json" ? data.rows.map(values =>
+      Object.fromEntries(data.columns.map((key, index) => [key, values[index]]))) : data;
+  }
+  async legacyBundleVisibility(rows, index, detailId) {
+    // Decide which indexes can verify visibility before reading the required
+    // detail. Missing availability must not become proof if that read uses up the budget.
+    const remaining = this.remainingBytes;
+    const fits = name => this.loaded.has(name) || this.manifest.files[name] &&
+      (!this.enforceBudget || this.manifest.files[name].bytes <= remaining);
+    const requested = detailId == null ? null : "bundles/" + detailId + ".json";
+    if (requested && fits(requested)) {
+      const detail = await this.file(requested);
+      if (Object.hasOwn(detail, "availability")) return [detail];
+    }
+    if (fits("bundles.json")) return this.file("bundles.json");
+    const other = index === "app-bundles.json" ? "graphql-bundles.json" : "app-bundles.json";
+    if (fits(other)) {
+      const alternate = await this.bundleIndex(other);
+      if (alternate.every(row => Object.hasOwn(row, "availability"))) return alternate;
+    }
+    // Small catalogs can have oversized release notes. Bound the detail fallback
+    // before scheduling any requests, even for a catalog with thousands of rows.
+    const details = rows.map(row => "bundles/" + row.id + ".json");
+    const missing = details.filter(name => !this.loaded.has(name));
+    if (missing.length + this.requests > 36 || missing.reduce((bytes, name) =>
+      bytes + (this.manifest.files[name]?.bytes ?? Infinity), 0) > this.remainingBytes)
+      throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter", 422);
+    return Promise.all(details.map(name => this.file(name)));
+  }
+  async bundles({ compact = false, graphql = false, id, preferDetail = false, candidates } = {}) {
+    const sources = new Map((await this.sources()).filter(row => row.enabled !== false).map(row => [row.id, row]));
+    const {files} = this.manifest;
+    const index = graphql && files["graphql-bundles.json"] ? "graphql-bundles.json" :
+      compact && files["app-bundles.json"] ? "app-bundles.json" : "bundles.json";
+    // Narrow candidates before legacy visibility checks can fetch unrelated details.
+    let rows = (await this.bundleIndex(index)).filter(row =>
+      (id == null || row.id === id) && sources.has(row.source_id) && row.availability !== "unavailable")
+      .map(row => ({...row, source: sources.get(row.source_id), bundle_type: canonicalBundleType(row.bundle_type)}));
+    if (candidates) rows = await candidates(rows);
+    if (index !== "bundles.json") {
+      const unknown = rows.filter(row => !Object.hasOwn(row, "availability"));
+      if (unknown.length) {
+        const reference = await this.legacyBundleVisibility(unknown, index, preferDetail ? id : undefined);
+        const visible = new Set(reference.filter(row => row.availability !== "unavailable").map(row => row.id));
+        rows = rows.filter(row => Object.hasOwn(row, "availability") || visible.has(row.id));
+      }
+    }
+    const bundles = rows.map(row => ({...row, ...bundleImages(row)}));
+    // The static site shows only current releases at startup. API queries
+    // select their candidates before checking any patch postings.
+    if (this.enforceBudget || compact || graphql) return bundles;
+    await this.checkedBundles(bundles.filter(bundle => bundle.is_latest || id != null));
+    return bundles.map(bundle => this.checkedBundle(bundle));
   }
   async changelogBundles() {
     this.changelogIndex ??= (async () => {
@@ -394,9 +642,13 @@ export class Catalog {
     });
     return this.changelogIndex;
   }
+  async patchCandidates(pages, reverse) {
+    const shards = await Promise.all(pages.map(page => this.file(page)));
+    return shards.flatMap(page => reverse ? page.slice().reverse() : page);
+  }
   async patchRows({ q = "", package: packageName, bundle_id: bundleId, bundle_ids: bundleIds, page_cursor = 0,
                     page_count = 12, all = false, include_unverified = false, patch_id: patchId, patch_ids: patchIds,
-                    compact_bundles = false, bundle_rows: bundleRows, reverse_pages = false } = {}) {
+                    compact_bundles = false, bundle_rows: bundleRows, reverse_pages = false, chargeShards } = {}) {
     const scoped = (bundleId || bundleIds) && !packageName && patchId == null &&
       !patchIds && this.manifest.files["patch-bundle-index.json"];
     let index, pages;
@@ -407,7 +659,9 @@ export class Catalog {
         Object.hasOwn(bundles,id) ? bundles[id] : []))].sort();
       index = { bundles };
     } else {
-      index = await this.file("patch-index.json");
+      // REST app rows already carry the selected package lists. GraphQL's
+      // scalar rows do not, so it still needs the separate app index.
+      index = await this.patchIndex(compact_bundles ? bundleRows : undefined);
       pages = index.pages;
     }
     function intersect(candidate) {
@@ -420,9 +674,9 @@ export class Catalog {
     if (patchId != null && index.patch_ids) intersect(own(index.patch_ids,String(patchId)));
     if (patchIds && index.patch_ids)
       intersect(patchIds.flatMap(id => own(index.patch_ids,String(id))));
-    if (bundleId) intersect(own(index.bundles,bundleId));
-    if (bundleIds) intersect(bundleIds.flatMap(id => own(index.bundles,id)));
-    if (packageName) intersect(own(index.packages,packageName));
+    if (bundleId && index.bundles) intersect(own(index.bundles,bundleId));
+    if (bundleIds && index.bundles) intersect(bundleIds.flatMap(id => own(index.bundles,id)));
+    if (packageName) intersect(packagePages(index, packageName));
     const unicodeSearch = /[^\x00-\x7F]/.test(q);
     q = q.toLowerCase();
     if (q.length > 512) throw new CatalogError("Search text too long");
@@ -515,21 +769,21 @@ export class Catalog {
         if (++chosen === 3 || !pages.length) break;
       }
     }
-    if (all && pages.length > 24)
-      throw new CatalogError("Patch query spans too many shards; filter by bundle or package", 422);
+    if (all) checkPatchShardCount(pages.length);
     if (reverse_pages) pages = pages.slice().reverse();
     if (!Number.isInteger(+page_cursor) || +page_cursor < 0 || +page_cursor > pages.length)
       throw new CatalogError("Invalid page_cursor");
     const selected = all ? pages : pages.slice(+page_cursor, +page_cursor + page_count);
     if (!selected.length) return { rows: [], next_cursor: null, candidate_pages: pages.length };
     const bundles = new Map((bundleRows ?? await this.bundles({ compact: compact_bundles }))
+      .filter(b => b.availability !== "unavailable" && b.source?.enabled !== false)
       .map(b => [b.id, b]));
-    const candidates = (await Promise.all(selected.map(page => this.file(page))))
-      .flatMap(page => reverse_pages ? page.slice().reverse() : page);
+    chargeShards?.(selected);
+    const candidates = await this.patchCandidates(selected, reverse_pages);
     const rows = candidates
-      .filter(p => bundles.has(p.bundle_id) && (!patchIds || patchIds.includes(p.legacy_id)) &&
-        (include_unverified || p.metadata_status === "verified") &&
-        (!q || ((p.name ?? "") + " " + (p.description ?? "")).toLowerCase().includes(q)) &&
+      .filter(p => isPublicPatch(p, bundles) &&
+        (!patchIds || patchIds.includes(p.legacy_id)) &&
+        (include_unverified || p.metadata_status === "verified") && patchMatchesText(p, q) &&
         (!bundleId || p.bundle_id === bundleId) &&
         (!bundleIds || bundleIds.includes(p.bundle_id)) &&
         (!packageName || p.packages.some(pkg => pkg.name === packageName)))

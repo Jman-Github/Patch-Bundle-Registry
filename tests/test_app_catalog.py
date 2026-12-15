@@ -369,7 +369,7 @@ def test_consent_pages_and_http_date_retry_after_pause_play_requests(tmp_path, m
     assert datetime.fromisoformat(state["play_retry_after"]) == NOW + timedelta(hours=4)
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("status", [404, 429, 503])
 @pytest.mark.parametrize("retry", ["120", "Sat, 10 Oct 2026 00:03:30 GMT"])
 def test_play_retry_after_starts_at_response_and_does_not_consume_body(
     tmp_path, monkeypatch, status, retry
@@ -410,7 +410,7 @@ def test_app_index_ignores_human_labels_used_as_package_names():
     assert [app["package_name"] for app in apps] == ["com.adobe.lrmobile"]
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("status", [404, 410, 429, 502, 503])
 @pytest.mark.parametrize("retry", ["1200", "Sat, 10 Oct 2026 00:21:30 GMT"])
 def test_fdroid_retry_after_retains_cache_and_pauses_both_indexes(
     tmp_path, monkeypatch, status, retry
@@ -447,6 +447,17 @@ def test_fdroid_retry_after_retains_cache_and_pauses_both_indexes(
     assert len(calls) == 2
     assert state["apps"]["org.example.free"]["app_name"] == "Free App"
     assert "retry_after" not in state["fdroid"]
+
+
+@pytest.mark.parametrize("retry", [
+    "86401", "Sun, 11 Oct 2026 00:00:01 GMT", pytest.param("0" * 5000 + "86401", id="padded"),
+])
+def test_provider_retry_after_preserves_long_cooldowns(retry):
+    from scripts.refresh_app_metadata import provider_retry_after
+
+    response = httpx.Response(429, headers={"Retry-After": retry})
+    retry_at = datetime.fromisoformat(provider_retry_after(response, NOW))
+    assert retry_at == NOW + timedelta(seconds=86401)
 
 
 @pytest.mark.parametrize("retry", ["invalid", "9" * 40])

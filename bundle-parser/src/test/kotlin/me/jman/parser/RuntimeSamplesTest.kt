@@ -26,12 +26,10 @@ class RuntimeSamplesTest {
                 val log = File(root, "$index.log")
                 val process = ProcessBuilder(
                     File(System.getProperty("java.home"), "bin/java").absolutePath, "-Xmx512m",
-                    "-Drevanced.patcher21.classpath=$classpath",
-                    "-Drevanced.patcher22.classpath=$classpath",
-                    "-Dmorphe.patcher.classpath=$classpath",
-                    "-cp", listOf(libraries, classpath).filter(String::isNotBlank).joinToString(File.pathSeparator),
+                    *runtimeLoaderArguments(loader, classpath).toTypedArray(),
+                    "-cp", libraries,
                     "me.jman.parser.MainKt", "--runtime-worker", loader, path.absolutePath, output.absolutePath
-                ).redirectErrorStream(true).redirectOutput(log).start()
+                ).restrictWorkerEnvironment().redirectErrorStream(true).redirectOutput(log).start()
                 try {
                     assertTrue(process.waitFor(90, TimeUnit.SECONDS), "$loader timed out: ${path.name}")
                     assertEquals(0, process.exitValue(), "$loader failed for ${path.name}: ${log.readText()}")

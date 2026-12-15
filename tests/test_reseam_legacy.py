@@ -57,3 +57,33 @@ def test_container_budget_is_checked_before_loading_files(tmp_path, monkeypatch)
     monkeypatch.setattr(legacy, "MAX_CONTAINER_BYTES", 1)
     with pytest.raises(ValueError, match="extraction budget"):
         inspect_manifest(path)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "/patches.jar",
+        "./patches.jar",
+        "../patches.jar",
+        "sub//patches.jar",
+        "C:/patches.jar",
+        r"sub\patches.jar",
+    ],
+)
+def test_container_reader_rejects_unsafe_manifest_paths(tmp_path, bad_name):
+    payload = b"jar"
+    expected = hashlib.sha256(payload).hexdigest()
+    escaped = bad_name.replace("\\", "\\\\")
+    manifest = (
+        '[bundle]\nname = "historical"\nauthor = "Example"\n'
+        'description = "Old patches"\nformat_version = 1\n'
+        f'[files]\n"{escaped}" = "{expected}"\n'
+    ).encode()
+    path = tmp_path / "unsafe.reseam"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("manifest.toml", manifest)
+        archive.writestr("manifest.pubkey", b"k" * 32)
+        archive.writestr("manifest.sig", b"s" * 64)
+        archive.writestr(bad_name, payload)
+    with pytest.raises(ValueError, match="Invalid Reseam file path"):
+        inspect_manifest(path)

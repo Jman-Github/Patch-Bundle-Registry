@@ -83,13 +83,17 @@ jobs:
       - name: Refresh and publish catalog progress
         id: refresh
         env:
+          CATALOG_SOURCE: ${{ inputs.source }}
+          CATALOG_FORCE: ${{ inputs.force }}
           GITHUB_ACTOR: ${{ github.repository_owner }}
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
           GH_PAT: ${{ secrets.GIT_TOKEN }}
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           GIT_HOST_TOKENS: ${{ secrets.GIT_HOST_TOKENS }}
           GITHUB_PACKAGES_TOKEN: ${{ secrets.GH_PAT }}
-        run: python scripts/run_catalog_refresh.py --publish
+        run: |
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python scripts/run_catalog_refresh.py --publish
       - name: Build and validate catalog
         run: |
           python -m pytest
@@ -99,24 +103,36 @@ jobs:
           python scripts/validate_database.py
       - name: Commit catalog changes
         id: commit
+        env:
+          BASE_COMMIT: ${{ steps.refresh.outputs.base }}
         shell: bash
         run: |
           git add database
           if git diff --cached --quiet; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -m "chore: refresh patch catalog"
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+          # The refresh can already have pushed all changes in its checkpoints.
+          if git diff --quiet "$BASE_COMMIT" HEAD -- database; then
+            echo "site_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "site_changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Push catalog
         if: steps.commit.outputs.changed == 'true'
         env:
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
-        run: git push "https://x-access-token:${GIT_TOKEN}@github.com/${{ github.repository }}.git" HEAD:bundles
+        run: |
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)" \
+          git push "https://github.com/${{ github.repository }}.git" HEAD:bundles
       - name: Upload catalog for Pages
-        if: steps.commit.outputs.changed == 'true' && vars.CATALOG_PAGES_ENABLED == 'true'
+        if: steps.commit.outputs.site_changed == 'true' && vars.CATALOG_PAGES_ENABLED == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: catalog-site
@@ -227,14 +243,19 @@ jobs:
       - name: Validate catalog snapshot
         run: python -u scripts/validate_database.py
       - name: Publish catalog atomically
-        run: python -u -m scripts.cloudflare_catalog publish
+        id: publish
+        run: >-
+          python -u -m scripts.cloudflare_catalog publish
+          --notification-output "$RUNNER_TEMP/catalog-published.json"
       - name: Notify cloud catalog update
         if: always() && (steps.refresh.outcome == 'success' || steps.refresh.outcome == 'failure')
         continue-on-error: true
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-          CATALOG_REFRESH_FAILED: ${{ job.status != 'success' }}
-        run: python scripts/notify_catalog_update.py notify --baseline "$RUNNER_TEMP/catalog-before.json"
+          CATALOG_REFRESH_FAILED: ${{ job.status != 'success' && steps.publish.outputs.activated != 'true' }}
+        run: >-
+          python scripts/notify_catalog_update.py notify --baseline "$RUNNER_TEMP/catalog-before.json"
+          --published "$RUNNER_TEMP/catalog-published.json"
       - name: Upload catalog for Pages
         if: vars.CATALOG_PAGES_ENABLED == 'true' && vars.CATALOG_BACKEND == 'd1'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

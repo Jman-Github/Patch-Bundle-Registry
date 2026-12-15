@@ -1,19 +1,36 @@
 """Application metadata and compatibility indexes for the public catalog."""
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
 
 
-def safe_icon(value):
-    if not isinstance(value, str):
+def safe_icon(value, *, base=None):
+    # urljoin can silently drop controls or resolve blank input to the repository itself.
+    if not isinstance(value, str) or not value.strip() or re.search(r"[\x00-\x1f\x7f]", value):
         return None
     try:
+        if base is not None:
+            value = urljoin(base, value)
         parsed = urlparse(value)
-        return value if parsed.scheme == "https" and parsed.netloc else None
+        return (
+            value
+            if parsed.scheme == "https"
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.port != 0
+            and not re.search(r"[\s\\]", parsed.netloc)
+            else None
+        )
     except ValueError:
         return None
+
+
+def bundle_packages(bundles):
+    # Compact restores include bundle summaries even for disabled sources. Their
+    # cached names should survive, without adding them to the public lookup queue.
+    return {name for bundle in bundles for name in bundle.get("packages", [])}
 
 
 def build_apps(rows, bundles, metadata):

@@ -4,7 +4,42 @@ import httpx
 import pytest
 
 from scripts.source_policy import source_channels
-from scripts.update_patch_sources import FEED, update_sources
+from scripts.update_patch_sources import FEED, discover, update_sources
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://morphe-patches.software/feed",
+        "https://user@morphe-patches.software/feed",
+        "https://other.test/feed",
+        "https://morphe-patches.software:444/feed",
+    ],
+)
+def test_feed_redirect_is_checked_before_the_next_request(tmp_path, target):
+    visited = []
+
+    def respond(request):
+        visited.append(str(request.url))
+        if len(visited) == 1:
+            return httpx.Response(302, headers={"location": target})
+        return httpx.Response(200, json={"bundles": [{"source": "github", "repo": "a/b"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="redirect"):
+            discover(client, tmp_path)
+    assert visited == [FEED]
+
+
+def test_feed_redirect_tolerates_relative_https_moves(tmp_path):
+    def respond(request):
+        if str(request.url) == FEED:
+            return httpx.Response(307, headers={"location": "../new-feed"})
+        assert request.url.path == "/new-feed"
+        return httpx.Response(200, json={"bundles": [{"source": "github", "repo": "a/b"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert discover(client, tmp_path) == {"github.com/a/b": "https://github.com/a/b"}
 
 
 def test_updates_sources_and_prunes_only_confirmed_404(tmp_path):
@@ -83,6 +118,43 @@ def test_updates_sources_and_prunes_only_confirmed_404(tmp_path):
             "disabled": False,
         },
     }
+
+
+@pytest.mark.parametrize(
+    "api_retry,public_retry,prune,checks",
+    [
+        ("7200", "7200", False, 1),
+        ("Thu, 01 Jan 2099 00:00:00 GMT", None, False, 1),
+        (None, "7200", False, 2),
+        (None, "Thu, 01 Jan 2099 00:00:00 GMT", False, 2),
+        (None, None, True, 2),
+        ("0", "invalid", True, 2),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", "0", True, 2),
+        pytest.param("9" * 5000, None, True, 2, id="overflow"),
+    ],
+)
+def test_only_definitive_404s_allow_source_pruning(
+    tmp_path, api_retry, public_retry, prune, checks
+):
+    source_file = tmp_path / "config/sources.json"
+    source_file.parent.mkdir()
+    before = json.dumps({"patches": {"patches": "https://github.com/demo/patches"}}).encode()
+    source_file.write_bytes(before)
+    calls = []
+
+    def respond(request):
+        if str(request.url) == FEED:
+            feed = {"bundles": [{"source": "github", "repo": "demo/patches"}]}
+            return httpx.Response(200, json=feed)
+        calls.append(request.url.host)
+        retry = api_retry if request.url.host == "api.github.com" else public_retry
+        return httpx.Response(404, headers={"Retry-After": retry} if retry else {})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert update_sources(tmp_path, client) == ([], ["patches"] if prune else [])
+    assert calls == ["api.github.com", "github.com"][:checks]
+    if not prune:
+        assert source_file.read_bytes() == before
 
 
 def test_updates_sources_from_codeberg_feed_entries(tmp_path):

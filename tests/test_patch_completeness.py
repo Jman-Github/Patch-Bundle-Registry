@@ -154,6 +154,102 @@ def test_public_inventory_and_helpers_survive_history_restore_separately(tmp_pat
     ] == [original_id]
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_legacy_morphe_inventory_keeps_unclassified_exports_private(tmp_path, retry):
+    from scripts.catalog_records import catalog_records
+    from scripts.refresh_app_metadata import fresh_packages
+
+    folder = fixture(tmp_path)
+    helper = {"name": None, "compatiblePackages": {"com.helper.only": ["1.0"]}}
+    for channel in ("latest", "stable"):
+        raw = folder / f"demo-{channel}-patches-bundle.json"
+        write(raw, {**db.read_json(raw), "bundle_type": "Morphe:V1"})
+        path = folder / f"demo-{channel}-patches-list.json"
+        payload = db.read_json(path)
+        payload["patches"].insert(0, helper)
+        write(path, payload)
+        proof = folder / f"demo-{channel}-extraction.json"
+        status = db.read_json(proof)
+        status.update(bundle_type="Morphe:V1", runtime="app.morphe:morphe-patcher:2.8.2",
+                      completeness_version=3, patch_list_hash=db.digest(path.read_bytes()))
+        if retry:
+            status.update(status="runtime_parsing_failure", runtime=None, completeness_version=0,
+                          retained_audit_file_hash=status["file_hash"],
+                          retained_audit_list_hash=status.pop("patch_list_hash"))
+        write(proof, status)
+    directory, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundle["metadata_status"] == "unverified" and bundle["need_patches_update"]
+    assert bundle["packages"] == ["com.video"]
+    assert set(fresh_packages(tmp_path)) == {"com.video"}
+    item, = db.read_json(directory / "history.json").values()
+    assert item["internal_patches"] == [helper] and item["patch_positions"] == [1]
+    _, records = catalog_records(tmp_path)
+    public = [row for (kind, _), row in records.items() if kind == "patch"]
+    assert [row["name"] for row in public] == ["Hide ads"]
+    assert public[0]["catalog_id"].endswith(":1")
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    db.restore_catalog_cache(tmp_path)
+    assert db.read_json(path)["patches"] == payload["patches"]
+    assert db.read_json(proof)["retained_audit_list_hash"] == db.digest(path.read_bytes())
+
+
+@pytest.mark.parametrize(("sibling", "spelling"), [
+    (0, "same"), (3, "same"), (5, "same"), (3, "case"), (3, "prefix"), (5, "case"),
+    (3, "newer"),
+])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_bound_export_retry_survives_an_older_alias(tmp_path, sibling, spelling, fallback):
+    folder = fixture(tmp_path)
+    proof = folder / "demo-latest-extraction.json"
+    path = folder / "demo-latest-patches-list.json"
+    patches = db.read_json(path)
+    patches["patches"].append({"name": "Second"})
+    write(path, patches)
+    status = db.read_json(proof)
+    status.update(status="runtime_parsing_failure", runtime=None, patch_list_hash=None,
+                  bundle_type="ReVanced:v22", retained_audit_list_hash=db.digest(path.read_bytes()),
+                  retained_audit_file_hash=status["file_hash"], attempted_at="2026-02-02T00:00:00Z")
+    if fallback:
+        status["fallback_patch_count"] = 2
+    write(proof, status)
+    history = tmp_path / "internal/cache/history"
+    raw = history / "old-patch-bundles/old-stable-patches-bundle.json"
+    write(history / "sources.json", {"old-stable": {
+        "patches": "https://github.com/owner/demo", "alias": "demo", "historical": True,
+        "cache_path": raw.relative_to(tmp_path).as_posix(),
+    }})
+    old = folder / "demo-stable-extraction.json"
+    if spelling == "prefix":
+        for channel, prefix in (("latest", "sha256:"), ("stable", "")):
+            asset = folder / f"demo-{channel}-patches-bundle.json"
+            write(asset, {**db.read_json(asset), "provider_digest": prefix + status["file_hash"]})
+    checksum = status["file_hash"]
+    write(old, {
+        **db.read_json(old), "completeness_version": sibling, "bundle_type": "ReVanced:v22",
+        "file_hash": checksum.upper() if spelling in ("case", "newer") else checksum,
+        "attempted_at": "2026-02-03T00:00:00Z" if spelling == "newer" else "2026-02-01T00:00:00Z",
+    })
+    for file in folder.glob("demo-stable-*"):
+        write(raw.parent / file.name.replace("demo-", "old-"), db.read_json(file))
+        file.unlink()
+    retry = sibling < 4 and not fallback
+    directory, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    item, = db.read_json(directory / "history.json").values()
+    assert len(item["patches"]) == (2 if retry else 1)
+    assert bundle["need_patches_update"] is retry
+    assert bundle["metadata_status"] == ("unverified" if retry else "verified")
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    db.restore_catalog_cache(tmp_path)
+    restored = db.read_json(proof)
+    if retry:
+        assert restored["status"] == status["status"] and not restored["terminal"]
+        assert restored["retained_audit_list_hash"] == db.digest(path.read_bytes())
+        assert not restored["patch_list_hash"]
+    else:
+        assert restored["completeness_version"] == sibling
+        assert restored["patch_list_hash"] == db.digest(path.read_bytes())
+
+
 def test_unexplained_missing_morphe_public_name_is_never_current_proof():
     from scripts.extraction_policy import patch_completeness_current
 
@@ -219,3 +315,114 @@ def test_reseam_hidden_patches_isolated_from_public_catalog_and_survive_restore(
         row["id"] for (kind, _), row in restored_records.items() if kind == "patch"
     ] == [original_id]
 
+
+@pytest.mark.parametrize("family,option", [
+    ("Morphe:V1", {"type": "kotlin.collections.List<kotlin.String>", "default": "[A, B]"}),
+    ("Morphe:V1", {"type": "kotlin.collections.List<kotlin.String>", "default": None,
+                   "values": {"Pair": "[red, blue]"}}),
+    ("Morphe:V1", {"type": "kotlin.IntArray?", "default": "[I@77de23e"}),
+    ("ReVanced:v21", {"name": "sizes", "type": "kotlin.IntArray", "default": "[I@77de23e"}),
+    ("ReVanced:v22", {"name": "flags", "type": "kotlin.BooleanArray",
+                      "values": {"Both": "[Z@77de23e"}}),
+    ("ReVanced:v21", {"name": "", "type": "kotlin.Any"}),
+    ("ReVanced:v22", {"name": "  ", "key": "theme"}),
+])
+def test_legacy_option_shapes_require_one_new_extraction(family, option):
+    from scripts.extraction_policy import patch_completeness_current
+
+    old = [{"name": "Example", "options": [option]}]
+    fixed = {**option, "name": "Theme", "default": ["A"], "values": {"Pair": ["A", "B"]}}
+    current = [{"name": "Example", "options": [fixed]}]
+    assert not patch_completeness_current(family, 1, 4, old)
+    assert patch_completeness_current(family, 1, 4, current)
+    assert patch_completeness_current(family, 1, 5, old)
+
+
+def test_named_revanced_options_only_need_repair_for_the_key_alias_runtime():
+    from scripts.extraction_policy import patch_completeness_current
+
+    family = "ReVanced:v22"
+    legacy = "app.revanced:revanced-patcher:21.1.0-dev.5"
+    modern = "app.revanced:patcher-jvm:22.1.0-dev.1"
+    named = {"name": "versionCode", "type": "kotlin.String"}
+    patches = [{"name": "Patch", "options": [named]}]
+    for version in (0, 4):
+        assert not patch_completeness_current(family, 1, version, patches, runtime=legacy)
+        assert patch_completeness_current(family, 1, version, patches, runtime=modern)
+        assert patch_completeness_current(family, 1, version, patches)
+    assert patch_completeness_current(family, 1, 5, patches, runtime=legacy)
+    for other in ("Morphe:V1", "ReVanced:v21", "Reseam"):
+        assert patch_completeness_current(other, 1, 4, patches, runtime=legacy)
+    for options in ([], [{**named, "key": "versionCode"}], [{**named, "title": "Version code"}]):
+        healthy = [{"name": "Patch", "options": options}]
+        assert patch_completeness_current(family, 1, 4, healthy, runtime=legacy)
+
+
+@pytest.mark.parametrize("kind,shadow,correct", [
+    ("bool", "", False), ("boolean", "false", True),
+    ("string", False, ""), ("path", [], "/example"), ("bool", 0, False),
+    ("boolean", 0.0, True), ("bool", [], False), ("int", 0.5, 0),
+    ("long", [], 1), ("float", [], 0.5),
+    ("int", False, 0), ("integer", "", 1), ("long", True, 42),
+    ("float", 0, 0.25), ("double", False, 1.0), ("number", "", 2.5),
+    ("string_list", 0.0, []), ("string_list", "", ["one"]),
+])
+def test_legacy_reseam_default_getter_order_requires_only_one_repair(kind, shadow, correct):
+    from scripts.extraction_policy import patch_completeness_current
+
+    def current(default, version=1, runtime="builtin:reseam-jvm-inspector:1", option_type=kind):
+        options = [{"type": option_type, "default": default}]
+        patches = [{"name": "Example", "options": options}]
+        return patch_completeness_current("Reseam", 1, version, patches, runtime=runtime)
+
+    assert not current(shadow)
+    assert current(correct)
+    assert current(None)
+    assert current(shadow, version=5)
+    assert current(shadow, runtime="app.reseam:reseam:1.4.1")
+    assert current("", option_type="string")
+    assert current("", option_type="path")
+
+
+@pytest.mark.parametrize("history_only", [False, True])
+def test_legacy_reseam_default_requeues_current_and_retained_proofs(tmp_path, history_only):
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        raw = folder / f"demo-{channel}-patches-bundle.json"
+        write(raw, {**db.read_json(raw), "bundle_type": "Reseam"})
+        path = folder / f"demo-{channel}-patches-list.json"
+        payload = db.read_json(path)
+        payload["patches"][0]["options"] = [
+            {"key": "enabled", "type": "bool", "default": False if history_only else ""}
+        ]
+        write(path, payload)
+        proof = folder / f"demo-{channel}-extraction.json"
+        status = db.read_json(proof)
+        status.update(
+            runtime="builtin:reseam-jvm-inspector:1", bundle_type="Reseam",
+            patch_list_hash=db.digest(path.read_bytes()), completeness_version=1,
+        )
+        write(proof, status)
+
+    if history_only:
+        directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+        assert rows[0]["metadata_status"] == "verified"
+        history = db.read_json(directory / "history.json")
+        for item in history.values():
+            item["patches"][0]["options"][0]["default"] = ""
+        write(directory / "history.json", history)
+        for raw in folder.glob("*-patches-bundle.json"):
+            raw.unlink()
+
+    directory, rows = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert rows[0]["metadata_status"] == "unverified"
+    assert rows[0]["need_patches_update"]
+    item, = db.read_json(directory / "history.json").values()
+    assert item["retained_audit_file_hash"] == status["file_hash"]
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    db.restore_catalog_cache(tmp_path)
+    restored, = (tmp_path / "internal/cache/history").rglob("*-extraction.json")
+    record = db.read_json(restored)
+    listing = restored.with_name(restored.name.replace("-extraction", "-patches-list"))
+    assert not record["patch_list_hash"]
+    assert db.inventory_owner(record, listing.read_bytes()) == status["file_hash"]

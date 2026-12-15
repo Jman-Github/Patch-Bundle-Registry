@@ -1,6 +1,7 @@
 package me.jman.parser
 
 import java.io.File
+import java.nio.file.AccessDeniedException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -18,11 +19,25 @@ private inline fun atomicWrite(output: File, write: (Path) -> Unit) {
     val temporary = Files.createTempFile(target.parent, output.name, ".tmp")
     try {
         write(temporary)
-        try {
-            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+        var attempt = 0
+        while (true) {
+            try {
+                try {
+                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+                break
+            } catch (denied: AccessDeniedException) {
+                if (++attempt >= 5) throw denied
+                try {
+                    Thread.sleep(20L * attempt)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw denied.apply { addSuppressed(interrupted) }
+                }
+            }
         }
     } finally {
         Files.deleteIfExists(temporary)

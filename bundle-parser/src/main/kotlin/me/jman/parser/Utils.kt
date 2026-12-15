@@ -1,13 +1,16 @@
 package me.jman.parser
 
 import java.io.File
-import java.io.InputStream
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLClassLoader
+import java.util.concurrent.TimeUnit
 import java.util.jar.JarFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -18,8 +21,7 @@ import kotlinx.serialization.json.buildJsonObject
 
 private const val PATCHER22_CLASSPATH_PROPERTY = "revanced.patcher22.classpath"
 private const val LEGACY_PATCHER_CLASSPATH_PROPERTY = "revanced.patcher21.classpath"
-private const val GITHUB_DOWNLOAD_USER_AGENT =
-    "patch-bundle-registry/1.0 (+https://github.com/Jman-Github/Patch-Bundle-Registry)"
+private const val BUNDLE_SIZE_ERROR = "Bundle exceeds download size limit"
 
 inline fun <T> List<T>.forEachGroupLogged(groupName: (T) -> String, action: (T) -> Unit) {
     for (item in this) {
@@ -33,62 +35,184 @@ inline fun <T> List<T>.forEachGroupLogged(groupName: (T) -> String, action: (T) 
     }
 }
 
-fun downloadToFile(url: URL, outputFile: File) {
+// A login page can start with a comment or a form. Neither JSON nor an archive starts with markup.
+internal fun emptyOrMarkup(text: String): Boolean =
+    text.firstOrNull { !it.isWhitespace() && it != '\uFEFF' }.let { it == null || it == '<' }
+
+// A proxy can return a text error with HTTP 200. Trust archive bytes over a mislabeled response.
+private fun nonBundleResponse(type: String, prefix: ByteArray): Boolean {
+    if (prefix.size >= 2 && prefix[0] == 'P'.code.toByte() && prefix[1] == 'K'.code.toByte()) return false
+    val mediaType = type.substringBefore(';').trim().lowercase()
+    if (mediaType.startsWith("text/") || mediaType == "application/json" ||
+        mediaType.endsWith("+json") || mediaType.endsWith("+xml") || mediaType == "application/xml") return true
+    val text = prefix.decodeToString().trimStart { it.isWhitespace() || it == '\uFEFF' }
+    return text.isEmpty() || text.first() in "<[{"
+}
+
+fun downloadToFile(url: URL, outputFile: File) = downloadToFile(url, outputFile, gitHostHeaders(url))
+
+internal fun downloadToFile(url: URL, outputFile: File, originCredentials: Map<String, String>) {
     val maximum = System.getProperty("catalog.download.max_bytes", "268435456").toLong()
     val seconds = System.getProperty("catalog.download.timeout_seconds", "120").toLong()
     require(maximum in 1..1_073_741_824L && seconds in 1..600)
-    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds)
-    fun remaining(): Int {
-        val millis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-        require(millis > 0) { "Bundle download deadline exceeded" }
-        return millis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    }
-    var current = url
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+    require(url.userInfo == null) { "Bundle download URL must not contain credentials" }
     try {
-        repeat(10) {
-            val connection = current.openConnection().apply {
-                connectTimeout = minOf(10_000, remaining())
-                readTimeout = minOf(30_000, remaining())
-                setRequestProperty("User-Agent", GITHUB_DOWNLOAD_USER_AGENT)
-                if (this is java.net.HttpURLConnection) {
-                    instanceFollowRedirects = false
-                    gitHostHeaders(current).forEach { (name, value) -> setRequestProperty(name, value) }
+        if (url.protocol == "http" || url.protocol == "https") {
+            val response = outputFile.outputStream().use { output ->
+                downloadHttp(url, output, originCredentials, deadline, maximum, BUNDLE_SIZE_ERROR)
+            }
+            when (val code = response.statusCode()) {
+                HttpURLConnection.HTTP_OK -> {
+                    val type = response.headers().firstValue("Content-Type").orElse("")
+                    val prefix = outputFile.inputStream().use { it.readNBytes(1024) }
+                    if (nonBundleResponse(type, prefix))
+                        throw IOException("Expected a bundle download")
+                }
+                404, 410 -> throw FileNotFoundException("HTTP $code")
+                else -> throw IOException("HTTP $code")
+            }
+            return
+        }
+        require(url.protocol == "file" && url.host.isNullOrEmpty()) { "Unsupported bundle URL" }
+        val connection = url.openConnection()
+        require(connection.contentLengthLong <= maximum) { BUNDLE_SIZE_ERROR }
+        connection.getInputStream().use { input ->
+            outputFile.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var size = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    require(deadline - System.nanoTime() > 0) { "Bundle download deadline exceeded" }
+                    if (count < 0) break
+                    size += count
+                    require(size <= maximum) { BUNDLE_SIZE_ERROR }
+                    output.write(buffer, 0, count)
                 }
             }
-            try {
-                connection.connect()
-                connection.readTimeout = minOf(30_000, remaining())
-                if (connection is java.net.HttpURLConnection && connection.responseCode in setOf(301, 302, 303, 307, 308)) {
-                    val location = connection.getHeaderField("Location") ?: error("Redirect without Location")
-                    val next = URL(current, location)
-                    require(next.protocol in setOf("http", "https"))
-                    require(current.protocol != "https" || next.protocol == "https")
-                    current = next
-                } else {
-                    require(connection.contentLengthLong <= maximum) { "Bundle exceeds download size limit" }
-                    connection.getInputStream().use { input ->
-                        outputFile.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var size = 0L
-                            while (true) {
-                                connection.readTimeout = minOf(30_000, remaining())
-                                val count = input.read(buffer)
-                                remaining()
-                                if (count < 0) break
-                                size += count
-                                require(size <= maximum) { "Bundle exceeds download size limit" }
-                                output.write(buffer, 0, count)
-                            }
-                        }
-                    }
-                    return
-                }
-            } finally { (connection as? java.net.HttpURLConnection)?.disconnect() }
         }
-        error("Too many bundle download redirects")
     } catch (error: Exception) {
         outputFile.delete()
         throw error
+    }
+}
+
+// Some patchers create a URLClassLoader with the system loader as its implicit parent.
+// Share the selected runtime with those loaders, but never expose the inspected bundle.
+internal class WorkerSystemClassLoader(parent: ClassLoader) : ClassLoader(parent) {
+    @Volatile var delegate: ClassLoader = parent
+    override fun loadClass(name: String, resolve: Boolean): Class<*> = delegate.loadClass(name)
+    override fun getResource(name: String): URL? = delegate.getResource(name)
+    override fun getResources(name: String): java.util.Enumeration<URL> = delegate.getResources(name)
+}
+
+internal inline fun <T> withRuntimeLoader(
+    classpath: List<File>, bundle: File, allowLegacyShims: Boolean, block: (ClassLoader) -> T
+): T {
+    val system = ClassLoader.getSystemClassLoader()
+    val worker = system as? WorkerSystemClassLoader
+    val urls = classpath.map { it.toURI().toURL() }.toTypedArray()
+    return ChildFirstRuntimeClassLoader(urls, allowLegacyShims, worker?.parent ?: system).use { runtime ->
+        URLClassLoader(arrayOf(bundle.toURI().toURL()), runtime).use { bundleLoader ->
+            val thread = Thread.currentThread()
+            val previous = thread.contextClassLoader
+            worker?.delegate = runtime
+            try {
+                // Only the adapted patcher constructors use this as their explicit parent.
+                thread.contextClassLoader = bundleLoader
+                block(bundleLoader)
+            } finally {
+                if (worker != null) worker.delegate = worker.parent
+                thread.contextClassLoader = previous
+            }
+        }
+    }
+}
+
+internal class ChildFirstRuntimeClassLoader(
+    urls: Array<URL>,
+    private val allowLegacyShims: Boolean,
+    parent: ClassLoader
+) : URLClassLoader(urls, parent) {
+    init {
+        setDefaultAssertionStatus(false)
+    }
+
+    private fun isBlockedFromParent(name: String): Boolean {
+        if (name.startsWith("me.jman.parser.")) return true
+        return !allowLegacyShims && (
+            name.startsWith("app.revanced.") ||
+                name.startsWith("app.morphe.") ||
+                name.startsWith("com.android.tools.smali.")
+            )
+    }
+
+    private fun isBlockedResourceFromParent(name: String): Boolean {
+        if (name.startsWith("me/jman/parser/")) return true
+        return !allowLegacyShims && (
+            name.startsWith("app/revanced/") ||
+                name.startsWith("app/morphe/") ||
+                name.startsWith("com/android/tools/smali/")
+            )
+    }
+
+    private fun legacyOverride(resource: String): URL? {
+        if (!allowLegacyShims || !resource.endsWith(".class")) return null
+        val patcher = "app/revanced/patcher/"
+        if (!resource.startsWith(patcher)) return null
+        // The DSL and its nested classes must share the runtime's Opcode and Fingerprint types.
+        return when (resource.removePrefix(patcher).removeSuffix(".class").substringBefore('$')) {
+            "FingerprintKt", "FingerprintBuilder", "InstructionFilter", "InstructionFilterKt",
+            "InstructionLocation", "StringComparisonType", "StringFilter", "LiteralFilter",
+            "MethodCallFilter", "FieldAccessFilter", "OpcodeFilter", "CheckCastFilter",
+            "NewInstanceFilter", "AnyInstruction" -> parent.getResource(resource)
+            else -> null
+        }
+    }
+
+    override fun findClass(name: String): Class<*> {
+        patcherJarLoaderBytes(name)?.let { return defineClass(name, it, 0, it.size) }
+        if (allowLegacyShims) {
+            legacyMethodReferenceBytes(name)?.let { return defineClass(name, it, 0, it.size) }
+        }
+        // Define the compatibility facade here, not in the parser's loader, so its
+        // signatures refer to the same patcher and smali types as the runtime.
+        val shim = legacyOverride(name.replace('.', '/') + ".class") ?: return super.findClass(name)
+        val bytes = shim.openStream().use { it.readBytes() }
+        return defineClass(name, bytes, 0, bytes.size)
+    }
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> = synchronized(getClassLoadingLock(name)) {
+        findLoadedClass(name)?.let {
+            if (resolve) resolveClass(it)
+            return it
+        }
+        // The parser passes callbacks into loadPatches. Share their interfaces,
+        // but let Kotlin's Reflection class see its own runtime's kotlin-reflect.
+        if (name.startsWith("java.") || name.startsWith("javax.") ||
+            name.startsWith("jdk.") || name.startsWith("sun.") ||
+            name.startsWith("org.w3c.") || name.startsWith("org.xml.") ||
+            name == "kotlin.Function" || name.startsWith("kotlin.jvm.functions.")) {
+            return super.loadClass(name, resolve)
+        }
+        try {
+            val loaded = findClass(name)
+            if (resolve) resolveClass(loaded)
+            return loaded
+        } catch (_: ClassNotFoundException) {
+            if (isBlockedFromParent(name)) throw ClassNotFoundException(name)
+            return super.loadClass(name, resolve)
+        }
+    }
+
+    override fun getResource(name: String): URL? =
+        legacyOverride(name) ?: findResource(name) ?: if (isBlockedResourceFromParent(name)) null else super.getResource(name)
+
+    override fun getResources(name: String): java.util.Enumeration<URL> {
+        val child = findResources(name).toList()
+        if (isBlockedResourceFromParent(name)) return java.util.Collections.enumeration(child)
+        val parent = super.getResources(name).toList()
+        return java.util.Collections.enumeration((listOfNotNull(legacyOverride(name)) + child + parent).distinct())
     }
 }
 
@@ -101,10 +225,7 @@ fun generatePatchesFromUrl(uri: URI): String {
     try {
         downloadToFile(uri.toURL(), patchesFile)
 
-        URLClassLoader(
-            (classpathFiles + patchesFile).map { it.toURI().toURL() }.toTypedArray(),
-            ClassLoader.getSystemClassLoader()
-        ).use { classLoader ->
+        withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = false) { classLoader ->
             val patches = loadModernPatchesFromJar(patchesFile, classLoader, classpathFiles)
             return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches, ::convertRevancedPatch).toString()
         }
@@ -122,10 +243,7 @@ fun generatePatchesFromUrlWithLegacyPatcher(uri: URI): String {
     try {
         downloadToFile(uri.toURL(), patchesFile)
 
-        URLClassLoader(
-            (classpathFiles + patchesFile).map { it.toURI().toURL() }.toTypedArray(),
-            ClassLoader.getSystemClassLoader()
-        ).use { classLoader ->
+        withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = true) { classLoader ->
             val patches = loadModernPatchesFromJar(patchesFile, classLoader, classpathFiles)
             return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches, ::convertRevancedPatch).toString()
         }
@@ -136,9 +254,7 @@ fun generatePatchesFromUrlWithLegacyPatcher(uri: URI): String {
 
 internal fun generateV3PatchList(file: File): JsonArray {
     val classpath = runtimeClasspathFiles(LEGACY_PATCHER_CLASSPATH_PROPERTY, "V3 patcher classpath")
-    return URLClassLoader(
-        (classpath + file).map { it.toURI().toURL() }.toTypedArray(), ClassLoader.getSystemClassLoader()
-    ).use { loader ->
+    return withRuntimeLoader(classpath, file, allowLegacyShims = true) { loader ->
         val direct = runCatching { Class.forName("app.revanced.patcher.PatchBundleLoader\$Jar", true, loader) }
             .getOrNull()
         val loaded = if (direct != null) {
@@ -346,14 +462,19 @@ internal fun convertRevancedPatch(patch: Any): JsonObject {
 private fun convertRevancedOption(option: Any?): JsonObject? {
     option ?: return null
 
-    val name = readReflectiveString(option, "name").orEmpty()
+    val rawName = readReflectiveString(option, "name").orEmpty()
+    val key = readReflectiveString(option, "key").orEmpty()
+    val title = readReflectiveString(option, "title").orEmpty()
+    val name = rawName.ifBlank { key.ifBlank { title } }
     val values = readReflectiveMemberValue(option, "values") as? Map<*, *> ?: emptyMap<String, Any?>()
 
     return buildJsonObject {
         put("name", JsonPrimitive(name))
+        if (key.isNotBlank()) put("key", JsonPrimitive(key))
+        if (title.isNotBlank()) put("title", JsonPrimitive(title))
         put("description", toJsonElement(readReflectiveMemberValue(option, "description")))
         put("required", JsonPrimitive(readReflectiveBoolean(option, "required") ?: false))
-        put("type", JsonPrimitive(readReflectiveMemberValue(option, "type")?.toString() ?: "kotlin.Any"))
+        put("type", JsonPrimitive(readReflectiveString(option, "type", "valueType") ?: "kotlin.Any"))
         put("default", toJsonElement(readReflectiveMemberValue(option, "default")))
         put("values", if (values.isEmpty()) JsonNull else mapToJsonObject(values))
     }
@@ -445,6 +566,14 @@ private fun toJsonElement(value: Any?): JsonElement {
         is Boolean -> JsonPrimitive(value)
         is Iterable<*> -> JsonArray(value.map(::toJsonElement))
         is Array<*> -> JsonArray(value.map(::toJsonElement))
+        is IntArray -> JsonArray(value.map(::JsonPrimitive))
+        is LongArray -> JsonArray(value.map(::JsonPrimitive))
+        is FloatArray -> JsonArray(value.map(::JsonPrimitive))
+        is DoubleArray -> JsonArray(value.map(::JsonPrimitive))
+        is BooleanArray -> JsonArray(value.map(::JsonPrimitive))
+        is ShortArray -> JsonArray(value.map(::JsonPrimitive))
+        is ByteArray -> JsonArray(value.map(::JsonPrimitive))
+        is CharArray -> JsonArray(value.map { JsonPrimitive(it.toString()) })
         is Map<*, *> -> mapToJsonObject(value)
         else -> JsonPrimitive(value.toString())
     }

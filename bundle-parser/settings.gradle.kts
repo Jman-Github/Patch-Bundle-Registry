@@ -30,7 +30,9 @@ pluginManagement {
                 password = providers.gradleProperty("gpr.key").orNull
                     ?.takeIf { it.isNotBlank() }
                     ?: localGprKey
-                    ?: System.getenv("GIT_TOKEN")
+                    ?: sequenceOf("GITHUB_PACKAGES_TOKEN", "GITHUB_TOKEN", "GIT_TOKEN")
+                        .mapNotNull { System.getenv(it)?.takeIf(String::isNotBlank) }
+                        .firstOrNull()
             }
         }
     }

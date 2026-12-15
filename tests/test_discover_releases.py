@@ -146,6 +146,31 @@ def test_missing_repository_is_shared_without_retries(status: int) -> None:
     bundles._sleep_with_backoff.assert_not_awaited()
 
 
+@pytest.mark.parametrize("status", [404, 410, 451])
+@pytest.mark.parametrize("retry,until", [
+    ("7200", 7300), ("Thu, 01 Jan 1970 00:03:20 GMT", 200),
+    ("0", None), ("invalid", None), ("Thu, 01 Jan 1970 00:00:30 GMT", None),
+])
+def test_missing_endpoint_respects_temporary_cooldown(monkeypatch, status, retry, until):
+    monkeypatch.setattr(bundles.time, "time", lambda: 100)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, headers={"Retry-After": retry})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(httpx.HTTPStatusError) as error:
+                await bundles._fetch_releases(client, REPO + "/releases")
+            assert isinstance(error.value, bundles.UnavailableReleaseEndpoint) == (until is None)
+            assert bundles.RELEASE_COOLDOWNS.get(bundles.release_origin(REPO)) == until
+
+    asyncio.run(run())
+    assert len(calls) == 1
+    bundles._sleep_with_backoff.assert_not_awaited()
+
+
 def test_unchanged_response_reuses_persisted_payload() -> None:
     requests: list[httpx.Request] = []
     bundles.RELEASE_CACHE[f"{REPO}/releases"] = {"etag": '"cached"', "releases": [release("v1")]}
@@ -162,6 +187,70 @@ def test_unchanged_response_reuses_persisted_payload() -> None:
     asyncio.run(run())
     assert len(requests) == 1
     assert requests[0].headers["If-None-Match"] == '"cached"'
+
+
+@pytest.mark.parametrize("retry", ["7200", "Thu, 01 Jan 1970 02:01:40 GMT"])
+def test_long_redirect_cooldown_defers_missing_release_endpoint(monkeypatch, retry):
+    monkeypatch.setattr(bundles.time, "time", lambda: 100)
+    calls = []
+
+    async def unexpected_sleep(delay):
+        pytest.fail(f"Unexpected delay: {delay}")
+
+    monkeypatch.setattr(bundles.asyncio, "sleep", unexpected_sleep)
+
+    def handler(request):
+        calls.append(request.url)
+        if len(calls) == 1:
+            return httpx.Response(307, headers={"Location": "/renamed", "Retry-After": retry})
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError, match="cooldown"):
+                await bundles._fetch_releases(client, REPO + "/releases")
+            with pytest.raises(ValueError, match="cooldown"):
+                await bundles._get_with_retries(client, REPO + "/other", {})
+
+    asyncio.run(run())
+    assert len(calls) == 1
+    assert bundles.RELEASE_COOLDOWNS[bundles.release_origin(REPO)] == 7300
+    bundles._sleep_with_backoff.assert_not_awaited()
+
+
+@pytest.mark.parametrize("retry,until", [
+    ("20", 120), ("Thu, 01 Jan 1970 00:03:20 GMT", 200),
+    ("0", None), ("invalid", None), ("Thu, 01 Jan 1970 00:00:30 GMT", None),
+])
+def test_redirect_waits_only_for_pending_cooldowns(monkeypatch, retry, until):
+    clock = [100]
+    calls = []
+    monkeypatch.setattr(bundles.time, "time", lambda: clock[0])
+    monkeypatch.setattr(bundles, "HTTP_SEMAPHORE", asyncio.Semaphore(1))
+    monkeypatch.setattr(bundles, "MAX_RETRIES", 1)
+
+    async def advance(delay):
+        assert not bundles.HTTP_SEMAPHORE.locked()
+        assert until is not None and clock[0] < until
+        assert bundles.RELEASE_COOLDOWNS[bundles.release_origin(REPO)] == until
+        clock[0] += delay
+
+    monkeypatch.setattr(bundles.asyncio, "sleep", advance)
+
+    def handler(request):
+        calls.append((str(request.url), clock[0]))
+        if len(calls) == 1:
+            return httpx.Response(307, headers={"Location": "/renamed", "Retry-After": retry})
+        return httpx.Response(200)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await bundles._get_with_retries(client, REPO, {})
+
+    asyncio.run(run())
+    assert calls == [(REPO, 100), ("https://api.github.com/renamed", until + 1 if until else 100)]
+    assert bundles.RELEASE_COOLDOWNS.get(bundles.release_origin(REPO)) == until
+    bundles._sleep_with_backoff.assert_not_awaited()
 
 
 def test_redirected_release_etag_only_revalidates_its_original_resource():
@@ -1760,6 +1849,54 @@ def test_rate_limit_waits_for_server(
     bundles._sleep_with_backoff.assert_awaited_once_with(0, resume_at)
 
 
+@pytest.mark.parametrize("headers", [
+    {"Retry-After": "3601"},
+    {"Retry-After": "3601", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9" * 20},
+    {"Retry-After": str(2**63 - 100), "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "3701"},
+])
+def test_long_cooldown_defers_same_host_without_waiting(monkeypatch, headers):
+    clock = [100]
+    calls = []
+    monkeypatch.setattr(bundles.time, "time", lambda: clock[0])
+
+    async def unexpected_sleep(delay):
+        pytest.fail(f"Unexpected delay: {delay}")
+
+    monkeypatch.setattr(bundles.asyncio, "sleep", unexpected_sleep)
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, headers=headers)
+        return httpx.Response(200)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(httpx.HTTPStatusError):
+                await bundles._get_with_retries(client, REPO + "/a", {})
+            with pytest.raises(ValueError, match="cooldown"):
+                await bundles._get_with_retries(client, REPO + "/b", {})
+            await bundles._get_with_retries(client, "https://gitlab.com/unrelated", {})
+            clock[0] = 3702
+            await bundles._get_with_retries(client, REPO + "/c", {})
+
+    asyncio.run(run())
+    assert [path.rsplit("/", 1)[-1] for path in calls] == ["a", "unrelated", "c"]
+    bundles._sleep_with_backoff.assert_not_awaited()
+
+
+@pytest.mark.parametrize("header", ["Retry-After", "X-RateLimit-Reset"])
+def test_oversized_retry_headers_do_not_fail_discovery(monkeypatch, header):
+    monkeypatch.setattr(bundles.time, "time", lambda: 100)
+    headers = {header: "9" * 5000, "X-RateLimit-Remaining": "0"}
+    for status in (200, 429):
+        assert bundles._retry_policy(httpx.Response(status, headers=headers), 0) == (False, None)
+    paired = {"Retry-After": "20", "X-RateLimit-Reset": "120", **headers}
+    assert bundles._retry_policy(httpx.Response(429, headers=paired), 0) == (True, 120)
+    headers[header] = "0" * 5000 + ("20" if header == "Retry-After" else "120")
+    assert bundles._retry_policy(httpx.Response(429, headers=headers), 0) == (True, 120)
+
+
 @pytest.mark.parametrize(
     "payload", [None, [], {"url": "etag-only"}, {"url": {"etag": "x", "releases": [None]}}]
 )
@@ -1826,6 +1963,57 @@ def test_cache_survives_another_run(
         bundles._write_release_checkpoint(cache_path, cached)
 
     assert bundles._load_release_cache() == cached
+
+
+def test_discovery_cooldown_defers_metadata_on_the_same_api_origin(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(bundles.__file__).parent))
+    from scripts import refresh_source_metadata as metadata
+
+    source = "https://github.com/example/patches"
+    other = "https://gitlab.com/example/other"
+    inventory = {"demo": {"patches": source}, "other": {"patches": other}}
+    path = tmp_path / "config/sources.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(inventory), encoding="utf-8")
+    cache = tmp_path / "internal/cache"
+    monkeypatch.setattr(bundles, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(bundles, "BUNDLE_SOURCES_PATH", path)
+    monkeypatch.setattr(bundles, "PATCH_BUNDLES_DIR", cache / "bundles")
+    monkeypatch.setattr(bundles, "METADATA_PATH", cache / "bundle-run-metadata.json")
+    monkeypatch.setattr(bundles.time, "time", lambda: 100)
+
+    limited = True
+
+    def releases(request):
+        if limited and request.url.host == "api.github.com":
+            return httpx.Response(429, headers={"Retry-After": "7200"})
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(
+        bundles, "AsyncClient",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(releases), **kwargs),
+    )
+    assert asyncio.run(bundles.main()) == 0
+    # The metadata subprocess has no access to discovery's in-memory map.
+    bundles.RELEASE_COOLDOWNS.clear()
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(200, json={})
+
+    now = bundles.datetime.fromtimestamp(100, bundles.UTC)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = metadata.refresh(tmp_path, client, now=now, limit=1)
+    assert calls == ["gitlab.com"]
+    assert result[source] == {}
+    assert result[other]["http_status"] == 200
+    handoff = tmp_path / "internal/provider-cooldowns.json"
+    assert json.loads(handoff.read_bytes()) == {"https://api.github.com:443": 7300}
+
+    limited = False
+    assert asyncio.run(bundles.main()) == 0
+    assert not handoff.exists()
 
 
 def test_main_revalidates_releases_on_next_run(

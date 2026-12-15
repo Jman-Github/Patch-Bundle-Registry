@@ -12,7 +12,6 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.net.URI
-import java.net.URLClassLoader
 import java.util.jar.JarFile
 
 private const val MORPHE_PATCHER_CLASSPATH_PROPERTY = "morphe.patcher.classpath"
@@ -22,9 +21,7 @@ internal fun generateMorphePatchList(downloadUri: URI): JsonArray? {
     return try {
         val classpathFiles = morpheClasspathFiles()
         downloadToFile(downloadUri.toURL(), patchesFile)
-        URLClassLoader(
-            (classpathFiles + patchesFile).map { it.toURI().toURL() }.toTypedArray(), ClassLoader.getSystemClassLoader()
-        ).use { classLoader ->
+        withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = false) { classLoader ->
             val patches = loadMorphePatchesFromJar(patchesFile, classLoader)
             completePatchMetadata(patchesFile, classLoader, "app/morphe/patcher", patches, ::convertMorphePatch)
         }
@@ -259,6 +256,17 @@ private fun toJsonValue(value: Any?): JsonElement {
         is String -> JsonPrimitive(value)
         is Number -> JsonPrimitive(value)
         is Boolean -> JsonPrimitive(value)
+        is Iterable<*> -> JsonArray(value.map(::toJsonValue))
+        is Array<*> -> JsonArray(value.map(::toJsonValue))
+        is IntArray -> JsonArray(value.map(::JsonPrimitive))
+        is LongArray -> JsonArray(value.map(::JsonPrimitive))
+        is FloatArray -> JsonArray(value.map(::JsonPrimitive))
+        is DoubleArray -> JsonArray(value.map(::JsonPrimitive))
+        is BooleanArray -> JsonArray(value.map(::JsonPrimitive))
+        is ShortArray -> JsonArray(value.map(::JsonPrimitive))
+        is ByteArray -> JsonArray(value.map(::JsonPrimitive))
+        is CharArray -> JsonArray(value.map { JsonPrimitive(it.toString()) })
+        is Map<*, *> -> mapToJsonObject(value)
         else -> JsonPrimitive(value.toString())
     }
 }

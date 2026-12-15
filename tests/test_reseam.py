@@ -13,6 +13,7 @@ def test_reseam_assets_and_host():
     asset = {"url": "https://git.reseam.app/download/123", "name": "patches.reseam"}
     assert choose_patch_bundle([{"url": "https://example.test/legacy.jar"}, asset]) == asset
     assert BUNDLE_TYPES[asset_extension(asset)] == "Reseam"
+    assert db.canonical_bundle_type("Morphe:V2") == "Morphe:V1"
     assert endpoint("https://git.reseam.app/reseam/patches").endswith(
         "/api/v1/repos/reseam/patches/releases"
     )
@@ -39,7 +40,8 @@ def test_cached_old_family_names_keep_history_and_ids(tmp_path):
     assert new[0]["metadata_status"] == "verified"
 
 
-def test_reseam_catalog_preserves_publisher_and_native_import(tmp_path):
+@pytest.mark.parametrize("family", ["Reseam", "ReSeam", "Reseam:v1", "ReSeam:v0.20.1"])
+def test_reseam_catalog_preserves_publisher_and_native_import(tmp_path, family):
     folder = fixture(tmp_path)
     publisher = {
         "name": "patches",
@@ -50,12 +52,13 @@ def test_reseam_catalog_preserves_publisher_and_native_import(tmp_path):
     for channel in ("stable", "latest"):
         raw_path = folder / f"demo-{channel}-patches-bundle.json"
         raw = db.read_json(raw_path)
-        raw.update(download_url="https://example.test/patches.reseam", bundle_type="Reseam")
+        raw.update(download_url="https://example.test/patches.reseam", bundle_type=family)
         write(raw_path, raw)
         status_path = folder / f"demo-{channel}-extraction.json"
         status = db.read_json(status_path)
         status.update(
-            download_url=raw["download_url"], reseam_bundle=publisher, completeness_version=1
+            download_url=raw["download_url"], bundle_type=family, reseam_bundle=publisher,
+            completeness_version=1,
         )
         write(status_path, status)
     first = db.build_database(tmp_path)

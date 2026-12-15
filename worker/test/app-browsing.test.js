@@ -83,19 +83,22 @@ test("D1 app Latest chooses one overall release before applying freshness filter
 });
 
 
-test("Legacy hidden-flag counts fall back when an older aggregate index lacks the column",async()=>{
+test("Legacy aggregate indexes without visibility data count only public patches",async()=>{
   const {fixture}=await import("./fixture.js");
   const original=fixture();
   const patches=JSON.parse(original.bodies["patches/00000.json"]).map((patch,index)=>({...patch,hidden:index===0}));
   const f=fixture({"patches/00000.json":patches,"patch-statistics.json":{
     count:2,columns:["id"],null_masks:{"0":2},distinct:{id:2},nonnull:{id:2},aggregate:{}
   }});
-  const query="{patch_aggregate{aggregate{plain:count(columns:[hidden]) distinct:count(columns:[hidden],distinct:true) combined:count(columns:[hidden,id])}}}";
+  const query=`{patch_aggregate{aggregate{count plain:count(columns:[hidden])
+    distinct:count(columns:[hidden],distinct:true) combined:count(columns:[hidden,id])} nodes{id hidden}}}`;
   const response=await worker.fetch(new Request("https://api.test/graphql",{
     method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query})
   }),f.env);
   assert.equal(response.status,200);
-  assert.deepEqual((await response.json()).data.patch_aggregate.aggregate,{plain:2,distinct:2,combined:2});
+  assert.deepEqual((await response.json()).data.patch_aggregate,{
+    aggregate:{count:1,plain:1,distinct:1,combined:1},nodes:[{id:2,hidden:false}]
+  });
 });
 
 

@@ -117,7 +117,9 @@ def reseam_release_notes(document: object, tag: str) -> str | None:
     return _notes_by_version(document).get(tag.removeprefix("v"))
 
 
-async def _fetch_reseam_metadata(client, repository: str, asset: str, root):
+async def _fetch_reseam_metadata(
+    client, repository: str, asset: str, root, *, defer_attachment=None,
+):
     """Stream with a hard byte/time budget; never forward host credentials on redirects."""
     origin = _attachment_origin(repository)
     if release_origin(asset) != origin:
@@ -126,11 +128,14 @@ async def _fetch_reseam_metadata(client, repository: str, asset: str, root):
     current = asset
     async with asyncio.timeout(45):
         for _ in range(4):
+            current_origin = release_origin(current)
             async with client.stream(
                 "GET", current,
-                headers=headers if release_origin(current) == origin else {},
+                headers=headers if current_origin == origin else {},
                 follow_redirects=False
             ) as response:
+                if defer_attachment and defer_attachment(current_origin, response):
+                    return {}, None
                 if response.is_redirect:
                     next_url = urljoin(current, response.headers.get("Location", ""))
                     try:
@@ -150,6 +155,7 @@ async def _fetch_reseam_metadata(client, repository: str, asset: str, root):
                         or urlsplit(next_url).fragment
                         or (destination != origin and (not trusted_cdn or port != 443))
                         or next_url == current
+                        or (defer_attachment and defer_attachment(destination))
                     ):
                         return {}, None
                     current = next_url
@@ -197,7 +203,8 @@ def publisher_release_notes(release: Mapping) -> str | None:
 
 
 async def enrich_reseam_releases(
-    client, root, release_sets: dict, *, prioritized: set[tuple[str, str]] | None = None
+    client, root, release_sets: dict, *, prioritized: set[tuple[str, str]] | None = None,
+    defer_attachment=None,
 ) -> None:
     """Fetch only missing, uncached Reseam notes, with a run-wide request budget."""
     archive_path = root / "internal/cache/history/archive.json"
@@ -255,10 +262,19 @@ async def enrich_reseam_releases(
             if asset not in requests or priority < requests[asset][0]:
                 requests[asset] = priority, repository
 
-    for asset in sorted(requests, key=lambda url: requests[url][0])[:MAX_RESEAM_DOWNLOADS_PER_RUN]:
+    remaining = MAX_RESEAM_DOWNLOADS_PER_RUN
+    for asset in sorted(requests, key=lambda url: requests[url][0]):
+        if remaining <= 0:
+            break
+        # A deferred download consumes neither a slot nor a failed-attempt timestamp.
+        if defer_attachment and defer_attachment(release_origin(asset)):
+            continue
+        remaining -= 1
         _, repository = requests[asset]
         try:
-            notes, actual = await _fetch_reseam_metadata(client, repository, asset, root)
+            notes, actual = await _fetch_reseam_metadata(
+                client, repository, asset, root, defer_attachment=defer_attachment,
+            )
         except (HTTPError, InvalidURL, OSError, TimeoutError, ValueError):
             notes, actual = {}, None
         for release, tag, revision, checksum, due in releases_by_asset[asset]:

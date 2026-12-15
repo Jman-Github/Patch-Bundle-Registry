@@ -49,42 +49,70 @@ export class CatalogSubscriptions {
     if (alarm===null || alarm>due) await this.ctx.storage.setAlarm(due);
   }
   send(ws,type,id,payload) { ws.send(JSON.stringify({type,...(id === undefined ? {} : {id}),...(payload === undefined ? {} : {payload})})); }
+  sendError(ws,id,message) {
+    this.send(ws,"error",id,[{message}]);
+  }
+  async terminate(ws,state,code = 1000,reason) {
+    try {
+      if (state?.id) {
+        const release = state.lease;
+        state.lease = false;
+        try { ws.serializeAttachment(state); } catch {}
+        // A failed storage write must not prevent release of the shared admission slot.
+        try { await this.ctx.storage.delete("connection:" + state.id); } catch {}
+        if (release) {
+          try { await admission(this.env,"release",state.id); } catch { /* Lease expires automatically. */ }
+        }
+      }
+    } finally {
+      const safeCode = Number.isInteger(code) &&
+        (code === 1000 || [1001,1011,1012,1013].includes(code) || (code >= 3000 && code <= 4999)) ?
+        code : 1000;
+      try {
+        if (reason === undefined) ws.close(safeCode);
+        else ws.close(safeCode,reason);
+      } catch {
+        try { ws.close(1000); } catch {}
+      }
+    }
+  }
   async webSocketMessage(ws,message) {
     const state = ws.deserializeAttachment();
+    if (state.lease === false) return;
     const key = "connection:" + state.id;
     try {
-      if (typeof message !== "string" || bytes(message) > 32768) return ws.close(4400,"Message exceeds 32 KiB");
+      if (typeof message !== "string" || bytes(message) > 32768) return await this.terminate(ws,state,4400,"Message exceeds 32 KiB");
       const msg = JSON.parse(message);
-      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return ws.close(4400,"Invalid message");
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return await this.terminate(ws,state,4400,"Invalid message");
       if (msg.type === "connection_init") {
-        if (state.initialized) return ws.close(4429,"Already initialized");
+        if (state.initialized) return await this.terminate(ws,state,4429,"Already initialized");
         state.initialized = true; ws.serializeAttachment(state);
         this.send(ws,"connection_ack"); return;
       }
       if (msg.type === "ping") { this.send(ws,"pong",undefined,msg.payload); return; }
       if (msg.type === "pong") return;
-      if (msg.type === "connection_terminate" && state.protocol === "graphql-ws") return ws.close(1000,"Complete");
-      if (!state.initialized) return ws.close(4401,"Initialize connection first");
+      if (msg.type === "connection_terminate" && state.protocol === "graphql-ws") return await this.terminate(ws,state,1000,"Complete");
+      if (!state.initialized) return await this.terminate(ws,state,4401,"Initialize connection first");
       const operations = await this.ctx.storage.get(key) ?? Object.create(null);
-      if (typeof msg.id !== "string" || !msg.id || msg.id.length > 128 || ["__proto__","constructor","prototype"].includes(msg.id)) return ws.close(4400,"Invalid operation ID");
+      if (typeof msg.id !== "string" || !msg.id || msg.id.length > 128 || ["__proto__","constructor","prototype"].includes(msg.id)) return await this.terminate(ws,state,4400,"Invalid operation ID");
       const modern = state.protocol === "graphql-transport-ws";
       if (msg.type === (modern ? "complete" : "stop")) {
         delete operations[msg.id]; await this.ctx.storage.put(key,operations); return;
       }
-      if (msg.type !== (modern ? "subscribe" : "start")) return ws.close(4400,"Unexpected message type");
-      if (Object.hasOwn(operations,msg.id)) return ws.close(4409,"Operation already exists");
+      if (msg.type !== (modern ? "subscribe" : "start")) return await this.terminate(ws,state,4400,"Unexpected message type");
+      if (Object.hasOwn(operations,msg.id)) return await this.terminate(ws,state,4409,"Operation already exists");
       if (Object.keys(operations).length >= 4) {
-        this.send(ws,"error",msg.id,[{message:"At most four operations per connection"}]); return;
+        this.sendError(ws,msg.id,"At most four operations per connection"); return;
       }
       let converted;
       try { converted = subscriptionPayload(msg.payload); }
-      catch(error) { this.send(ws,"error",msg.id,[{message:error.message}]); return; }
+      catch(error) { this.sendError(ws,msg.id,error.message); return; }
       const operation = {payload:converted.payload,token:crypto.randomUUID(),live:converted.stream};
       operations[msg.id] = operation;
       await this.ctx.storage.put(key,operations);
       await this.emit(ws,state,msg.id,operation,converted.stream);
       await this.schedule();
-    } catch { ws.close(4400,"Invalid subscription message"); }
+    } catch { await this.terminate(ws,state,4400,"Invalid subscription message"); }
   }
   async emit(ws,state,id,operation,stream = operation.live ?? true) {
     const key = "connection:" + state.id;
@@ -127,7 +155,7 @@ export class CatalogSubscriptions {
     } catch(error) {
       const operations = await this.ctx.storage.get(key) ?? Object.create(null);
       if (operations[id]?.token !== operation.token) return;
-      this.send(ws,"error",id,[{message:error.message}]);
+      this.sendError(ws,id,error.message);
       delete operations[id]; await this.ctx.storage.put(key,operations);
     } finally { this.evaluating.delete(evaluation); }
   }
@@ -141,18 +169,21 @@ export class CatalogSubscriptions {
       catch { /* Let normal evaluations report an outage; do not stop the alarm. */ }
     }
     for (const ws of sockets) {
-      const state = ws.deserializeAttachment();
+      let state = ws.deserializeAttachment();
+      if (state.lease === false) continue;
       try {
         if (state.lease) {
-          if (Date.now()-state.opened>=SESSION_MS) {ws.close(1000,"Session expired; reconnect");await admission(this.env,"release",state.id);continue;}
+          if (Date.now()-state.opened>=SESSION_MS) {await this.terminate(ws,state,1000,"Session expired; reconnect");continue;}
           if (Date.now()-state.renewed>=60000) {
             const renewed=await admission(this.env,"renew",state.id);
-            if (!renewed.ok) {ws.close(1013,"Subscription capacity changed; reconnect");continue;}
+            state = ws.deserializeAttachment();
+            if (!state.lease) continue;
+            if (!renewed.ok) {await this.terminate(ws,state,1013,"Subscription capacity changed; reconnect");continue;}
             state.renewed=Date.now();ws.serializeAttachment(state);
           }
           active=true;
         }
-        if (!state.initialized && Date.now()-state.opened > 30000) { ws.close(4408,"Initialization timeout"); continue; }
+        if (!state.initialized && Date.now()-state.opened > 30000) { await this.terminate(ws,state,4408,"Initialization timeout"); continue; }
         const operations = await this.ctx.storage.get("connection:" + state.id) ?? Object.create(null);
         if (!state.initialized || Object.keys(operations).length) active = true;
         if (!state.initialized) busy=true;
@@ -165,22 +196,15 @@ export class CatalogSubscriptions {
         if (state.initialized) this.send(ws,state.protocol === "graphql-transport-ws" ? "ping" : "ka");
       } catch {
         // A socket can close during an awaited fetch. Keep other clients running.
-        await this.ctx.storage.delete("connection:" + state.id);
-        try { ws.close(1011,"Connection failed"); } catch {}
+        await this.terminate(ws,state,1011,"Connection failed");
       }
     }
     if (active && this.ctx.getWebSockets().length) await this.ctx.storage.setAlarm(Date.now()+(busy?INTERVAL:30000));
   }
   async webSocketClose(ws,code) {
-    const state = ws.deserializeAttachment();
-    await this.ctx.storage.delete("connection:" + state.id);
-    if (state.lease) await admission(this.env,"release",state.id);
-    ws.close(code);
+    await this.terminate(ws,ws.deserializeAttachment(),code);
   }
   async webSocketError(ws) {
-    const state=ws.deserializeAttachment();
-    await this.ctx.storage.delete("connection:" + state.id);
-    if (state.lease) await admission(this.env,"release",state.id);
-    ws.close(1011,"Connection failed");
+    await this.terminate(ws,ws.deserializeAttachment(),1011,"Connection failed");
   }
 }

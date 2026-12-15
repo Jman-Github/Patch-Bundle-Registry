@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from scripts.git_hosts import ROOT, endpoint, normalize_source
+from scripts.git_hosts import ROOT, endpoint, normalize_source, retry_pending
 from scripts.source_policy import source_channels
 
 FEED = "https://morphe-patches.software/json/bundles.json"
@@ -28,13 +28,26 @@ def repository_key(url):
 
 
 def discover(client, root):
-    with client.stream("GET", FEED) as response:
-        response.raise_for_status()
-        body = bytearray()
-        for chunk in response.iter_bytes():
-            if len(body) + len(chunk) > MAX_FEED_BYTES:
-                raise ValueError("Morphe source feed exceeds size limit")
-            body.extend(chunk)
+    origin = url = httpx.URL(FEED)
+    for _ in range(6):
+        with client.stream("GET", url, follow_redirects=False) as response:
+            if response.next_request is not None:
+                url = response.next_request.url
+                if (
+                    url.scheme != "https" or url.userinfo or url.port != origin.port
+                    or url.host not in {origin.host, "www." + origin.host}
+                ):
+                    raise ValueError("Unsafe Morphe source feed redirect")
+                continue
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                if len(body) + len(chunk) > MAX_FEED_BYTES:
+                    raise ValueError("Morphe source feed exceeds size limit")
+                body.extend(chunk)
+            break
+    else:
+        raise ValueError("Too many Morphe source feed redirects")
     payload = json.loads(body)
     bundles = payload.get("bundles") if isinstance(payload, dict) else None
     if not isinstance(bundles, list) or not bundles:
@@ -57,6 +70,12 @@ def public_repository_request(client, url):
     return client.stream("GET", url, follow_redirects=False)
 
 
+def definitive_404(response):
+    return response.status_code == 404 and not retry_pending(
+        response.headers.get("Retry-After", "")
+    )
+
+
 def repository_is_missing(client, url, root, token):
     api = endpoint(url, releases=False, root=root)
     headers = (
@@ -66,10 +85,10 @@ def repository_is_missing(client, url, root, token):
     )
     try:
         with client.stream("GET", api, headers=headers, follow_redirects=False) as response:
-            if response.status_code != 404:
+            if not definitive_404(response):
                 return False
         with public_repository_request(client, url) as response:
-            return response.status_code == 404
+            return definitive_404(response)
     except httpx.RequestError:
         return False
 

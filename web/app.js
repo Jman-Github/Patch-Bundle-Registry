@@ -6,13 +6,13 @@ import { ApiCatalog } from "./shared/api-catalog.js";
  * catalog API import URLs, source management, catalog totals, Latest filtering,
  * cached app labels, application browsing, and searchable app/bundle detail dialogs. See COPYING.
  */
-import { bundleTypeLabel, bundleImages, Catalog, catalogOrigins, bundleImportPath, reseamNativeImportPath, compareReleaseDates, packageFilterMatches, releaseTimestamp } from "./shared/catalog.js";
-import { filterApps } from "./shared/apps.js";
+import { bundleTypeLabel, bundleImages, Catalog, catalogOrigins, bundleImportPath, mayHaveInternalPatches, reseamNativeImportPath, compareReleaseDates, packageFilterMatches, releaseTimestamp } from "./shared/catalog.js";
+import { appBundleIds, filterApps } from "./shared/apps.js";
 import { createBrowsePreferences } from "./shared/preferences.js";
 import { createSiteNavigation } from "./shared/site-navigation.js";
 import { createDetailsBrowser, renderPatchOptions } from "./shared/detail-browser.js";
 import { formatPatchDescription } from "./shared/details.js";
-import { iconAction, importFormatAction, bindActions } from "./shared/actions.js";
+import { iconAction, importFormatAction, bindActions, safeExternalUrl } from "./shared/actions.js";
 import { createFilterPicker } from "./shared/source-picker.js";
 import { renderChangelogCalendar } from "./shared/changelog-calendar.js";
 import { gitHosts } from "./shared/hosts.js";
@@ -239,8 +239,10 @@ const typePicker = createFilterPicker({
 });
 adminAccess.textContent = "Manage sources";
 adminAccess.addEventListener("click", () => {
-    window.open("https://github.com/" + (siteConfig?.repository || "Jman-Github/Patch-Bundle-Registry") +
-        "/blob/" + (siteConfig?.data_branch || "bundles") + "/config/sources.json",
+    const repo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(siteConfig?.repository ?? "")
+        ? siteConfig.repository : "Jman-Github/Patch-Bundle-Registry";
+    const branch = encodeURIComponent(siteConfig?.data_branch || "bundles");
+    window.open(`https://github.com/${repo}/blob/${branch}/config/sources.json`,
         "_blank", "noopener,noreferrer");
 });
 function saveBrowsePreferences({ updateUrl = true, userAction = false } = {}) {
@@ -261,7 +263,7 @@ function writeNavigation(changes = {}, { replace = false, userAction = false } =
 }
 async function recoverRoute(error, sequence, route) {
     if (sequence !== navigationRevision) return false;
-    const recovered = await recoverGeneration(error);
+    const recovered = await recoverGeneration(error, true);
     if (recovered && sequence === navigationRevision) await restoreNavigation(navigation.read() ?? route);
     return recovered;
 }
@@ -276,25 +278,72 @@ function mergeSourceHistory(history) {
     if (newSource) populateSourceOptions();
 }
 
+async function loadAppHistory(current, linkedApp = null) {
+    const active = catalog;
+    const valid = () => active === catalog && current();
+    const apps = linkedApp ? [linkedApp] : applications;
+    let ids;
+    const candidates = () => ids ??= appBundleIds(apps, {
+        q: linkedApp ? "" : currentSearchQuery, packageQuery: currentPackageFilter
+    });
+    if (active.appHistory && !currentSourceUrl && currentFilter !== "latest" &&
+        (!linkedApp || currentTab !== "apps" || currentSearchQuery)) {
+        const missing = new Set(candidates());
+        for (const bundle of summaries) missing.delete(bundle.id);
+        if (missing.size) {
+            if (!linkedApp) {
+                clearVirtualizer();
+                status.textContent = "Loading app versions...";
+            }
+            const rows = await active.appHistory([...missing], valid);
+            if (!valid()) return [];
+            summaries = mergeBundles(summaries, rows);
+            if (currentTab === "apps") populateBundleTypeOptions();
+        }
+    }
+    const checked = await active.checkedApps?.(apps, eligibleAppBundles(), candidates, valid);
+    return valid() ? checked ?? apps : [];
+}
+
 function showHistoryWarning() {
     historyWarning.textContent = "Older versions could not be loaded.";
     historyRetry.hidden = false;
 }
 
+let sharedLinkError = null;
 async function restoreNavigation(route) {
     const sequence = ++navigationRevision;
+    if (sharedLinkError && status.textContent === sharedLinkError.message)
+        status.textContent = sharedLinkError.previous;
+    sharedLinkError = null;
     detailsBrowser.close({ notify: false });
     // Back to the original URL means the default browse view, not another
     // person's saved filters from this browser.
     route ??= { tab: "bundles", browse: { release: "latest" }, detail: null };
     browsePreferences.save(route.tab, route.browse);
-    const historyPending = Boolean(route.browse.source && catalog?.historyBundles);
-    selectTab(route.tab, { render: false, initial: true, updateUrl: false, historyPending });
+    const nextBrowse = browsePreferences.read(route.tab);
+    const browseRendered = currentTab === "changelogs"
+        ? Boolean(repaintChangelogs) && !releaseFeed.querySelector(".release-feed-retry")
+        : Boolean(virtualizer);
+    const sameBrowse = Boolean(catalog) && navigationReady && route.tab === currentTab && browseRendered &&
+        currentSearchQuery === nextBrowse.search.trim().toLowerCase() &&
+        currentPackageFilter === nextBrowse.package.trim().toLowerCase() &&
+        currentSourceUrl === nextBrowse.source &&
+        currentBundleVersion === nextBrowse.version &&
+        currentBundleType === nextBrowse.type &&
+        currentFilter === nextBrowse.release &&
+        results.classList.contains("grid-view") === nextBrowse.grid;
+    if (!sameBrowse) {
+        const historyPending = Boolean(route.browse.source && catalog?.historyBundles);
+        selectTab(route.tab, { render: false, initial: true, updateUrl: false, historyPending });
+    }
     if (!catalog) return;
     const detail = route.detail;
+    if (sameBrowse && !detail) return;
     const openBeforeHistory = route.tab === "changelogs" && detail?.kind === "bundle";
     const selection = sourceSelection;
     const restoreBrowse = async () => {
+        if (sameBrowse) return;
         // A changelog link carries the bundle ID. Its source history is only needed
         // for an explicit browse filter or if the linked ID is no longer available.
         const sources = new Set([route.browse.source, openBeforeHistory ? "" : detail?.source].filter(Boolean));
@@ -314,7 +363,7 @@ async function restoreNavigation(route) {
         }
         if (selection !== sourceSelection) return;
         const historyUnavailable = unavailableSources.has(route.browse.source);
-        const filtersChanged = restoreBrowsePreferences({ historyUnavailable });
+        const filtersChanged = restoreBrowsePreferences({ historyUnavailable, preserveType: detail?.kind === "app" });
         if (historyUnavailable) showHistoryWarning();
         await renderFilteredBundles({ updateUrl: filtersChanged });
     };
@@ -323,17 +372,18 @@ async function restoreNavigation(route) {
         if (detail?.kind === "app") {
             const app = applications.find(app => app.package_name === detail.package);
             if (!app) throw new Error("This app is no longer in the catalog");
-            const eligible = summaries.filter(bundle =>
-                (!currentSourceUrl || bundle.source.url === currentSourceUrl) &&
-                (!currentBundleType || bundle.bundle_type === currentBundleType) &&
-                matchesReleaseFilter(transformBundle(bundle), currentFilter));
-            const selected = filterApps([app], eligible)[0] || app;
-            detailsBrowser.openApp(selected, { notify: false });
+            if (currentTab === "apps" && searchRetry.hidden === false) return;
+            // A linked app can be outside the text search shown behind its dialog.
+            const checked = await loadAppHistory(() => sequence === navigationRevision, app);
+            if (sequence !== navigationRevision) return;
+            if (!checked.length) throw new Error("This app is no longer in the catalog");
+            const selected = filterApps(checked, eligibleAppBundles(), { packageQuery: currentPackageFilter })[0];
+            detailsBrowser.openApp(selected ?? { ...app, bundles: [] }, { notify: false });
         } else if (detail?.kind === "bundle") {
             const replacement = rows => detail.source && detail.version && rows.find(bundle =>
                 bundle.source.url === detail.source && bundle.version === detail.version);
             let bundle = summaries.find(bundle => bundle.id === detail.id);
-            if (!openBeforeHistory || !catalog.historyBundles) bundle ||= replacement(summaries);
+            if (!catalog.historyBundles) bundle ||= replacement(summaries);
             if (!bundle) {
                 // Static indexes already contain every visible bundle. Do not
                 // bypass disabled-source filtering through a raw catalog file.
@@ -341,9 +391,12 @@ async function restoreNavigation(route) {
                 try {
                     bundle = await catalog.file("bundles/" + detail.id + ".json");
                 } catch (error) {
-                    if (!openBeforeHistory || error.status !== 404 || error.generationUnavailable ||
-                        !detail.source || !detail.version || sequence !== navigationRevision) throw error;
-                    bundle = replacement(summaries) || replacement(await catalog.historyBundles(detail.source));
+                    if (error.status !== 404 || error.generationUnavailable || !detail.source || !detail.version ||
+                        sequence !== navigationRevision) throw error;
+                    bundle = replacement(summaries);
+                    if (!bundle && (openBeforeHistory || sameBrowse)) {
+                        bundle = replacement(await catalog.historyBundles(detail.source));
+                    }
                     if (!bundle) throw error;
                 }
                 if (sequence !== navigationRevision) return;
@@ -363,7 +416,8 @@ async function restoreNavigation(route) {
         if (await recoverRoute(error, sequence, route) || sequence !== navigationRevision) return;
         if (openBeforeHistory) await Promise.allSettled([browse]);
         if (sequence !== navigationRevision) return;
-        status.textContent = "Unable to open shared link: " + error.message;
+        sharedLinkError = { previous: status.textContent, message: "Unable to open shared link: " + error.message };
+        status.textContent = sharedLinkError.message;
     }
 }
 function updateReleaseControls() {
@@ -408,7 +462,7 @@ function syncSourceFilter(value) {
     sourcePicker.sync();
 }
 
-function restoreBrowsePreferences({ historyPending = false, historyUnavailable = false } = {}) {
+function restoreBrowsePreferences({ historyPending = false, historyUnavailable = false, preserveType = false } = {}) {
     beginSourceSelection();
     const saved = browsePreferences.read(currentTab);
     input.value = saved.search;
@@ -427,7 +481,7 @@ function restoreBrowsePreferences({ historyPending = false, historyUnavailable =
     if (catalog) {
         const preserveSelection = Boolean(currentSourceUrl) && (historyPending || historyUnavailable);
         if (!preserveSelection) reconcileSourceSelection();
-        populateBundleTypeOptions(preserveSelection);
+        populateBundleTypeOptions(preserveSelection || preserveType);
         populateVersionOptions(preserveSelection);
         // Removed releases or changed filters must not restore an invisible selection.
         if (![...bundleVersionFilter.options].some(option => option.value === currentBundleVersion))
@@ -437,7 +491,8 @@ function restoreBrowsePreferences({ historyPending = false, historyUnavailable =
     syncSourceFilter(currentSourceUrl);
     setVersionControlsEnabled(Boolean(currentSourceUrl) && !historyPending);
     allBundles = currentBundleVersion
-        ? sourceVersions.filter(bundle => bundle.version === currentBundleVersion).map(transformBundle) : latestBundles;
+        ? sourceVersions.filter(bundle => bundle.version === currentBundleVersion).map(transformBundle)
+        : currentSourceUrl ? sourceVersions.map(transformBundle) : latestBundles;
     return saved.source !== currentSourceUrl || saved.version !== currentBundleVersion || saved.type !== currentBundleType;
 }
 const catalogTabs = [...document.querySelectorAll(".catalog-tab")];
@@ -528,6 +583,7 @@ filterButtons.forEach(btn => {
     btn.addEventListener("click", () => {
         currentFilter = btn.dataset.filter;
         updateReleaseControls();
+        if (currentTab === "apps" && !currentSourceUrl) populateBundleTypeOptions();
         resetBundleSelection();
         populateVersionOptions();
         renderFilteredBundles({ userAction: true });
@@ -565,11 +621,12 @@ new ResizeObserver(() => {
 }).observe(browseControls);
 
 async function openCatalog() {
+    // A D1 deployment may have no static snapshot or only an older one.
     if (siteConfig.catalog_backend === "d1") return new ApiCatalog(siteConfig.catalog_api || siteConfig.api).initialize();
     let failure;
     for (const origin of catalogOrigins(siteConfig,new URL("./database/",location.href).href)) {
         try { return await new Catalog(origin,fetch,false).initialize(); }
-        catch(error) { failure = error; }
+        catch(error) { failure ??= error; }
     }
     throw failure;
 }
@@ -587,7 +644,9 @@ historyRetry.addEventListener("click", () => {
 
 searchRetry.addEventListener("click", () => {
     input.focus({ preventScroll: true });
-    void renderFilteredBundles();
+    const route = navigation.read();
+    if (currentTab === "apps" && route?.detail?.kind === "app") void restoreNavigation(route);
+    else void renderFilteredBundles();
 });
 
 resetFilters.addEventListener("click", () => {
@@ -611,7 +670,7 @@ async function loadBundles(refreshedCatalog = null) {
         const nextCatalog = refreshedCatalog ||
             await openCatalog();
         const [latest, nextApplications] = await Promise.all([
-            nextCatalog.bundles(), nextCatalog.apps()
+            nextCatalog.bundles(), nextCatalog.apps({ deferCompatibility: true })
         ]);
         const initialRoute = !navigationReady && navigation.read();
         let nextSummaries = latest;
@@ -686,6 +745,7 @@ function scheduleCatalogRefresh() {
 
 async function recoverGeneration(error, waitActive = false) {
     if (!error.generationUnavailable) return false;
+    // Searches and feeds run inside loadBundles and must not wait on their own refresh.
     if (refreshingCatalog)
         return waitActive && activeCatalogRefresh ? activeCatalogRefresh.catch(() => false) : false;
     refreshingCatalog = true;
@@ -725,7 +785,7 @@ async function selectSource(sourceUrl) {
             mergeSourceHistory(history);
         } catch (error) {
             if (selection !== sourceSelection) return;
-            if (await recoverGeneration(error)) return;
+            if (await recoverGeneration(error, true)) return;
             if (selection !== sourceSelection) return;
             historyUnavailable = true;
         }
@@ -738,7 +798,8 @@ async function selectSource(sourceUrl) {
 async function selectBundleVersion(version) {
     currentBundleVersion = version;
     allBundles = version
-        ? sourceVersions.filter(bundle => bundle.version === version).map(transformBundle) : latestBundles;
+        ? sourceVersions.filter(bundle => bundle.version === version).map(transformBundle)
+        : currentSourceUrl ? sourceVersions.map(transformBundle) : latestBundles;
     await renderFilteredBundles({ userAction: true });
 }
 
@@ -801,7 +862,8 @@ async function comparisonReleases(bundle) {
         history = await readHistory(activeCatalog);
     }
     const releases = history.filter(item => item.source?.url === bundle.sourceUrl &&
-        item.bundle_type === bundle.bundleType).sort(compareReleaseDates);
+        item.bundle_type === bundle.bundleType).map(item => activeCatalog.checkedBundle?.(item) ?? item)
+        .sort(compareReleaseDates);
     const currentIndex = releases.findIndex(item => item.id === bundle.id);
 
     if (catalog !== activeCatalog) throw new Error("The catalog changed. Retry to load the current releases.");
@@ -825,7 +887,14 @@ async function comparisonPatches(bundle, baseline, generation) {
     const original = catalog;
     if (original.manifest.generation !== generation)
         throw new Error("The catalog changed. Retry to compare the current metadata.");
-    const results = await Promise.all([bundle, baseline].map(item =>
+    let pair = [bundle, baseline];
+    if (original.comparisonCounts) {
+        // The baseline may be outside the rendered history. Check just the chosen pair.
+        const counts = await original.comparisonCounts(new Set([bundle.id, baseline.id]));
+        if (catalog !== original) throw new Error("The catalog changed. Retry to compare the current metadata.");
+        pair = pair.map(item => ({...item, patchCount: counts.get(item.id) ?? item.patchCount}));
+    }
+    const results = await Promise.all(pair.map(item =>
         bundlePatches({ id: item.id, version: item.version, patchCount: item.patchCount }, { verifiedOnly: true })));
     if (catalog !== original) throw new Error("The catalog changed. Retry to compare the current metadata.");
     return results;
@@ -833,9 +902,10 @@ async function comparisonPatches(bundle, baseline, generation) {
 
 async function bundleChangelog(bundle) {
     const path = "bundles/" + bundle.id + ".json";
-    try { return (await catalog.file(path)).description; }
+    const activeCatalog = catalog;
+    try { return (await activeCatalog.file(path)).description; }
     catch (error) {
-        if (!await recoverGeneration(error)) throw error;
+        if (catalog === activeCatalog && !await recoverGeneration(error, true)) throw error;
         return (await catalog.file(path)).description;
     }
 }
@@ -893,11 +963,13 @@ function reconcileSourceSelection() {
 function populateBundleTypeOptions(preserveSelection = false) {
     const selectedType = currentBundleType;
     const types = new Set(latestBundles.map(bundle => bundle.bundleType).filter(Boolean));
-    sourceVersions.forEach(bundle => {
+    const versions = currentTab === "apps" && !currentSourceUrl && currentFilter !== "latest" ? summaries : sourceVersions;
+    versions.forEach(bundle => {
         if (bundle.bundle_type) types.add(bundle.bundle_type);
     });
 
-    if (preserveSelection && selectedType) types.add(selectedType);
+    // App history is loaded for the current search only. A missing type may still be valid.
+    if ((preserveSelection || currentTab === "apps") && selectedType) types.add(selectedType);
     const options = [new Option("All types", "")];
     [...types].sort().forEach(type => options.push(new Option(bundleTypeLabel(type), type)));
     bundleTypeFilter.replaceChildren(...options);
@@ -935,13 +1007,14 @@ function resetBundleSelection() {
     currentBundleVersion = "";
     bundleVersionFilter.value = "";
     versionPicker.sync();
-    allBundles = latestBundles;
+    allBundles = currentSourceUrl ? sourceVersions.map(transformBundle) : latestBundles;
 }
 
 function installAvatarFallback(card, label) {
     const image = card.querySelector(".owner-avatar");
     if (!image) return;
-    const initial = escapeHtml(label.trim()[0] || "?").toUpperCase();
+    const first = String(label ?? "").trim().match(/^./u)?.[0] || "?";
+    const initial = escapeHtml(first.replace(/[\uD800-\uDFFF]/u, "?").toUpperCase());
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect fill="#eee" width="100" height="100"/><text x="50" y="50" font-size="40" text-anchor="middle" dy=".3em" fill="#999">${initial}</text></svg>`;
     if (!image.getAttribute("src")) image.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
     const fallback = () => {
@@ -965,7 +1038,8 @@ function transformBundle(bundle) {
         id: bundle.id, bundleType: bundle.bundle_type, createdAt: bundle.created_at,
         description: bundle.description, downloadUrl: bundle.download_url,
         signatureDownloadUrl: bundle.signature_download_url === "N/A" ? null : bundle.signature_download_url,
-        isPrerelease: bundle.is_prerelease, isLatest: currentLatestIds.has(bundle.id), version: bundle.version,
+        isPrerelease: bundle.is_prerelease, isLatest: currentLatestIds.has(bundle.id),
+        pinVersion: !bundle.is_latest, version: bundle.version,
         sourceUrl: bundle.source?.url || "",
         ownerName: metadata.owner_name || "", ownerAvatarUrl: bundleImages(bundle).owner_avatar_url || "",
         iconUrl: bundleImages(bundle).icon_url || "", unavailableReason: bundle.source?.unavailable_reason,
@@ -1210,26 +1284,43 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         return;
     }
     if (currentTab === "apps") {
-        try { renderFilteredApps(resetScroll); }
-        catch (error) {
+        try {
+            const checked = await loadAppHistory(() => sequence === searchSequence);
+            if (sequence !== searchSequence) return;
+            renderFilteredApps(resetScroll, checked);
+        } catch (error) {
+            if (sequence !== searchSequence || await recoverGeneration(error) || sequence !== searchSequence) return;
             filteredBundles = [];
             clearVirtualizer();
             status.textContent = "Search failed: " + error.message;
+            searchRetry.hidden = false;
+            resetFilters.hidden = false;
         }
         return;
     }
     const search = currentSearchQuery, packageQuery = currentPackageFilter;
     let patchMatches = new Map();
-    if (search || packageQuery) {
+    const checkHistory = currentSourceUrl && !catalog.historyBundles && catalog.checkedBundles;
+    if (search || packageQuery || checkHistory) {
         status.textContent = "Searching bundles and patches...";
         try {
             const candidates = allBundles.filter(bundle =>
                 (!currentSourceUrl || bundle.sourceUrl === currentSourceUrl) &&
+                (!currentBundleVersion || bundle.version === currentBundleVersion) &&
                 (!currentBundleType || bundle.bundleType === currentBundleType) &&
                 matchesReleaseFilter(bundle, currentFilter));
-            const reseamBundles = candidates.filter(bundle => bundle.bundleType === "Reseam");
+            const reseamBundles = candidates.filter(bundle => /^reseam(?::|$)/i.test(bundle.bundleType ?? ""));
+            if (checkHistory && candidates.length) {
+                const ids = new Set(candidates.filter(bundle => mayHaveInternalPatches(bundle.bundleType))
+                    .map(bundle => bundle.id));
+                const rows = await catalog.checkedBundles(sourceVersions.filter(row => ids.has(row.id)));
+                if (sequence !== searchSequence) return;
+                const cards = new Map(rows.map(row => [row.id, transformBundle(row)]));
+                allBundles = allBundles.map(bundle => cards.get(bundle.id) ?? bundle);
+            }
             const alias = !packageQuery && reseamBundles.length ? reseamInternalSearchAlias(search) : null;
-            const queries = [{ q: packageQuery ? "" : search, ids: candidates.map(b => b.id), alias: false }];
+            const queries = search || packageQuery ?
+                [{ q: packageQuery ? "" : search, ids: candidates.map(b => b.id), alias: false }] : [];
             if (alias && alias !== search.toLowerCase())
                 queries.push({ q: alias, ids: reseamBundles.map(b => b.id), alias: true });
             const seen = new Set();
@@ -1312,12 +1403,16 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
     updateStatus();
 }
 
-function renderFilteredApps(resetScroll) {
-    const bundles = summaries.filter(bundle =>
+function eligibleAppBundles() {
+    return summaries.filter(bundle =>
         (!currentSourceUrl || bundle.source.url === currentSourceUrl) &&
+        (!currentBundleVersion || bundle.version === currentBundleVersion) &&
         (!currentBundleType || bundle.bundle_type === currentBundleType) &&
-        matchesReleaseFilter(transformBundle(bundle), currentFilter));
-    filteredBundles = filterApps(applications, bundles, {
+        matchesReleaseFilter({ isLatest: currentLatestIds.has(bundle.id), isPrerelease: bundle.is_prerelease }, currentFilter));
+}
+
+function renderFilteredApps(resetScroll, apps = applications) {
+    filteredBundles = filterApps(apps, eligibleAppBundles(), {
         q: currentSearchQuery, packageQuery: currentPackageFilter
     });
     if (!filteredBundles.length) {
@@ -1334,8 +1429,9 @@ function renderFilteredApps(resetScroll) {
 function renderApp(app, target) {
     const card = document.createElement("article");
     card.className = "bundle-item app-item";
+    const safeAppIcon = /^https?:\/\/(?![^/?#]*@)/i.test(String(app.icon_url || "")) ? app.icon_url : "";
     card.innerHTML = `<div class="bundle-header">
-        <span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escapeHtml(app.icon_url || "")}"
+        <span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escapeHtml(safeAppIcon)}"
             alt="" loading="lazy" decoding="async"></span>
         <div class="bundle-header-content">
             <h2 class="app-name">${escapeHtml(app.app_name)}</h2>
@@ -1476,14 +1572,16 @@ function updateStatus() {
 function renderBundle(bundle, target) {
     const card = document.createElement("article");
     card.className = "bundle-item";
-
-    if (bundle.ownerAvatarUrl && bundle.iconUrl !== bundle.ownerAvatarUrl)
-        card.dataset.ownerAvatar = bundle.ownerAvatarUrl;
+    const safeIconUrl = safeExternalUrl(bundle.iconUrl);
+    const safeOwnerAvatarUrl = safeExternalUrl(bundle.ownerAvatarUrl);
+    const safeSourceUrl = safeExternalUrl(bundle.sourceUrl);
+    if (safeOwnerAvatarUrl && safeIconUrl !== safeOwnerAvatarUrl)
+        card.dataset.ownerAvatar = safeOwnerAvatarUrl;
     const availabilityWarning = bundle.unavailableReason
         ? `<div class="v3-warning">Repository unavailable: ${escapeHtml(bundle.unavailableReason)}. Showing retained release information.</div>` : "";
     const metadataWarning = bundle.metadataStatus !== "verified"
         ? `<div class="v3-warning">Patch metadata: ${escapeHtml(bundle.metadataStatus)}${bundle.metadataVersion ? " · " + escapeHtml(bundle.metadataVersion) : ""}. Compatibility is unverified for this artifact.</div>` : "";
-    const tagUrl = releaseTagUrl(bundle);
+    const tagUrl = safeExternalUrl(releaseTagUrl(bundle));
     const versionHtml = tagUrl
         ? `<a class="version-text" href="${escapeHtml(tagUrl)}" target="_blank" rel="noopener">${escapeHtml(bundle.version)}</a>`
         : `<span class="version-text">${escapeHtml(bundle.version)}</span>`;
@@ -1495,14 +1593,16 @@ function renderBundle(bundle, target) {
     const copyLabel = currentBundleVersion || bundle.pinVersion ? "Copy this version URL" : "Copy remote bundle URL";
     const pinImport = Boolean(currentBundleVersion) || bundle.pinVersion;
     const registryUrl = new URL(bundleImportPath(bundle, pinImport), siteConfig.api).href;
-    const showChangelog = Boolean(bundle.description || currentBundleVersion);
+    const showChangelog = Boolean(bundle.description || currentBundleVersion || bundle.pinVersion);
+    const nativePath = reseamNativeImportPath(bundle, pinImport);
+    const repoLinkAttrs = safeSourceUrl ? ` href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noopener"` : "";
     card.innerHTML = `
         <div class="bundle-actions" aria-label="Bundle actions">
             ${bundle.downloadUrl ? iconAction("download", "Download bundle", escapeHtml, {href: bundle.downloadUrl}) : ""}
             ${bundle.signatureDownloadUrl ? iconAction("signature", "Download signature", escapeHtml, {href: bundle.signatureDownloadUrl}) : ""}
-            ${bundle.bundleType === "Reseam"
+            ${nativePath
                 ? importFormatAction(escapeHtml, registryUrl,
-                    new URL(reseamNativeImportPath(bundle, pinImport), siteConfig.api).href,
+                    new URL(nativePath, siteConfig.api).href,
                     bundle.metadataStatus !== "verified")
                 : iconAction("link", copyLabel, escapeHtml, {copy: registryUrl})}
         </div>
@@ -1510,8 +1610,8 @@ function renderBundle(bundle, target) {
         ${availabilityWarning}
 
         <div class="bundle-header">
-            <a href="${escapeHtml(bundle.sourceUrl)}" target="_blank" rel="noopener" class="owner-avatar-link${bundle.iconUrl && bundle.iconUrl !== bundle.ownerAvatarUrl ? " bundle-icon" : ""}" aria-label="Open ${escapeHtml(bundle.ownerName || 'source')} repository">
-                <img src="${escapeHtml(bundle.iconUrl)}"
+            <a${repoLinkAttrs} class="owner-avatar-link${safeIconUrl && safeIconUrl !== safeOwnerAvatarUrl ? " bundle-icon" : ""}" aria-label="Open ${escapeHtml(bundle.ownerName || 'source')} repository">
+                <img src="${escapeHtml(safeIconUrl)}"
                      alt="${escapeHtml(bundle.ownerName)}"
                      class="owner-avatar"
                      loading="lazy"
@@ -1519,7 +1619,7 @@ function renderBundle(bundle, target) {
             </a>
             <div class="bundle-header-content">
                 <div class="repo-info">
-                    <a href="${escapeHtml(bundle.sourceUrl)}" target="_blank" rel="noopener" class="repo-name">
+                    <a${repoLinkAttrs} class="repo-name">
                         ${repoLinkText}
                     </a>
                     ${stars == null ? "" : `<span class="repo-popularity" title="${stars} stars">
@@ -1534,7 +1634,7 @@ function renderBundle(bundle, target) {
                     </span>
                     <span class="bundle-badge badge-type">${escapeHtml(bundleTypeLabel(bundle.bundleType))}</span>
                     ${bundle.isRepoArchived ? `<span class="bundle-badge badge-archived">Archived</span>` : ''}
-                    <span class="created-date">${formatDate(bundle.createdAt)}</span>
+                    <span class="created-date">${escapeHtml(formatDate(bundle.createdAt))}</span>
                 </div>
             </div>
         </div>
@@ -1653,6 +1753,7 @@ function sourceName(sourceUrl, ownerName, repoName) {
 function releaseTagUrl(bundle) {
     try {
         const source = new URL(bundle.sourceUrl);
+        if (!["http:", "https:"].includes(source.protocol) || source.username || source.password) return null;
         const repositoryUrl = `${source.origin}${source.pathname.replace(/\/+$/, '')}`;
         const tag = encodeURIComponent(bundle.version);
 
@@ -1694,12 +1795,14 @@ function formatDate(dateString) {
         const date = new Date(releaseTimestamp(dateString));
         if (Number.isNaN(date.getTime())) return "";
         const now = new Date();
-        const diffMs = now - date;
+        const diffMs = Math.max(0, now - date);
         const diffMins = Math.floor(diffMs / 60000);
         const diffHours = Math.floor(diffMs / 3600000);
         const diffDays = Math.floor(diffMs / 86400000);
 
-        if (diffMins < 60) {
+        if (diffMins < 1) {
+            return "Just now";
+        } else if (diffMins < 60) {
             return `${diffMins} minute${diffMins !== 1 ? 's' : ''} ago`;
         } else if (diffHours < 24) {
             return `${diffHours} hour${diffHours !== 1 ? 's' : ''} ago`;

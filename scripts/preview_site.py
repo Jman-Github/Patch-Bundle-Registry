@@ -16,6 +16,27 @@ except ModuleNotFoundError:
     from generate_database import ROOT, build_database, encoded, read_json
 
 
+_LOOPBACK_ORIGIN = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$")
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        original = urlsplit(req.full_url)
+        target = urlsplit(newurl)
+        if target.scheme != original.scheme or target.netloc != original.netloc:
+            raise urllib.error.HTTPError(
+                newurl, code, "Cross-origin proxy redirect blocked", headers, fp
+            )
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # urllib otherwise turns a redirected HEAD into a full GET.
+        if redirected is not None and req.get_method() == "HEAD":
+            redirected.method = "HEAD"
+        return redirected
+
+
+_SAME_ORIGIN_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
 def prepare_preview(root=ROOT, *, refresh_apps=False):
     root = Path(root)
     preview = root / "internal/site-preview"
@@ -61,6 +82,32 @@ def preview_handler(root, preview=None, *, live=False):
     graphql_paths = ("/graphql", "/v1/graphql", "/hasura/v1/graphql")
 
     class Handler(BaseHTTPRequestHandler):
+        def _parse_request_target(self):
+            if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in self.path):
+                self.send_error(400, "Invalid request target")
+                return None
+            parsed = urlsplit(self.path)
+            if (
+                not self.path.startswith("/")
+                or self.path.startswith("//")
+                or parsed.scheme
+                or parsed.netloc
+            ):
+                self.send_error(400, "Invalid request target")
+                return None
+            return parsed
+
+        def _send_cors_origin(self):
+            origin = self.headers.get("Origin")
+            if not origin:
+                self.send_header(
+                    "Access-Control-Allow-Origin",
+                    f"http://127.0.0.1:{self.server.server_port}",
+                )
+            elif _LOOPBACK_ORIGIN.fullmatch(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+
         def proxy(self, target_url, data=None):
             req_headers = {
                 "User-Agent": self.headers.get("User-Agent")
@@ -72,17 +119,27 @@ def preview_handler(root, preview=None, *, live=False):
                 raise ValueError("Only http and https schemes are permitted")
             if data is not None:
                 req_headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(target_url, data=data, headers=req_headers)  # noqa: S310
+            is_head = getattr(self, "command", "GET") == "HEAD"
+            req = urllib.request.Request(  # noqa: S310
+                target_url,
+                data=data,
+                headers=req_headers,
+                method="HEAD" if is_head and data is None else None,
+            )
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-                    body = resp.read()
+                with _SAME_ORIGIN_OPENER.open(req, timeout=30) as resp:
+                    body = b"" if is_head else resp.read()
                     self.send_response(resp.status)
                     self.send_header(
                         "Content-Type",
                         resp.headers.get("Content-Type", "application/json"),
                     )
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    length_header = (
+                        resp.headers.get("Content-Length") if is_head else str(len(body))
+                    )
+                    if length_header is not None:
+                        self.send_header("Content-Length", length_header)
+                    self._send_cors_origin()
                     self.send_header("Access-Control-Expose-Headers", "ETag, X-Catalog-Generation")
                     self.send_header("Cache-Control", "no-store")
                     if gen := resp.headers.get("X-Catalog-Generation"):
@@ -90,16 +147,19 @@ def preview_handler(root, preview=None, *, live=False):
                     if etag := resp.headers.get("ETag"):
                         self.send_header("ETag", etag)
                     self.end_headers()
-                    self.wfile.write(body)
+                    if not is_head:
+                        self.wfile.write(body)
             except urllib.error.HTTPError as err:
-                body = err.read()
+                body = b"" if is_head else err.read()
                 self.send_response(err.code)
                 self.send_header(
                     "Content-Type",
                     err.headers.get("Content-Type", "application/json"),
                 )
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                length_header = err.headers.get("Content-Length") if is_head else str(len(body))
+                if length_header is not None:
+                    self.send_header("Content-Length", length_header)
+                self._send_cors_origin()
                 self.send_header(
                     "Access-Control-Expose-Headers", "ETag, X-Catalog-Generation, Retry-After"
                 )
@@ -110,22 +170,29 @@ def preview_handler(root, preview=None, *, live=False):
                 if etag := err.headers.get("ETag"):
                     self.send_header("ETag", etag)
                 self.end_headers()
-                self.wfile.write(body)
+                if not is_head:
+                    self.wfile.write(body)
             except Exception as err:
                 self.send_error(502, f"Proxy error: {err}")
 
         def do_OPTIONS(self):
+            request = self._parse_request_target()
+            if request is None:
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            graphql = urlsplit(self.path).path in graphql_paths
-            methods = "GET, POST, OPTIONS" if graphql else "GET, OPTIONS"
+            self._send_cors_origin()
+            graphql = request.path in graphql_paths
+            methods = "GET, HEAD, POST, OPTIONS" if graphql else "GET, HEAD, OPTIONS"
             self.send_header("Access-Control-Allow-Methods", methods)
             self.send_header("Access-Control-Allow-Headers", "*")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Catalog-Generation")
             self.end_headers()
 
         def do_POST(self):
-            if urlsplit(self.path).path not in graphql_paths:
+            request = self._parse_request_target()
+            if request is None:
+                return
+            if request.path not in graphql_paths:
                 self.send_error(404)
                 return
             try:
@@ -139,7 +206,9 @@ def preview_handler(root, preview=None, *, live=False):
             self.proxy(api_base + self.path, self.rfile.read(length))
 
         def do_GET(self):
-            request = urlsplit(self.path)
+            request = self._parse_request_target()
+            if request is None:
+                return
             if request.path in ("/api-docs", "/graphiql"):
                 location = request.path + "/" + ("?" + request.query if request.query else "")
                 self.send_response(301)
@@ -149,8 +218,13 @@ def preview_handler(root, preview=None, *, live=False):
             name = unquote(request.path).lstrip("/")
             if name == "config.json":
                 config = dict(site_config)
-                host = self.headers.get("Host") or f"localhost:{self.server.server_port}"
-                config["explorer_api"] = f"http://{host}"
+                raw_host = (self.headers.get("Host") or "").strip()
+                candidate = f"http://{raw_host}" if raw_host else ""
+                config["explorer_api"] = (
+                    candidate
+                    if _LOOPBACK_ORIGIN.fullmatch(candidate)
+                    else f"http://localhost:{self.server.server_port}"
+                )
                 if not live and preview:
                     config["live_data"] = False
                     config.pop("catalog_backend", None)
@@ -211,7 +285,11 @@ def preview_handler(root, preview=None, *, live=False):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            if getattr(self, "command", "GET") != "HEAD":
+                self.wfile.write(body)
+
+        def do_HEAD(self):
+            self.do_GET()
 
     return Handler
 

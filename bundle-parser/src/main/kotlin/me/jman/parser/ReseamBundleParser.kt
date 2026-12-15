@@ -2,6 +2,8 @@ package me.jman.parser
 
 import kotlinx.serialization.json.*
 
+internal const val LEGACY_RESEAM_RUNTIME = "builtin:reseam-jvm-inspector:1"
+
 /** Keep Reseam's stable patch name/id unchanged while labeling unnamed internal helpers. */
 internal fun reseamInternalDisplayName(id: String?): String? {
     if (id.isNullOrBlank() || id.length > 512 ||
@@ -81,7 +83,9 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
                 "universal" -> JsonNull
                 "packages" -> compatibilityJson(compatibility.getValue("packages").jsonArray.map {
                     val entry = it.jsonObject
-                    val versions = entry.getValue("versions").jsonArray
+                    val rawVersions = entry["versions"]
+                    val versions = if (rawVersions == null || rawVersions == JsonNull) JsonArray(emptyList())
+                        else rawVersions.jsonArray
                     require(versions.all { version -> version is JsonPrimitive && version.isString })
                     entry.text("package") to if (versions.isEmpty()) JsonNull else versions
                 })
@@ -103,7 +107,7 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
                         put("required", option.flag("required"))
                         put("type", option.text("option_type"))
                         put("default", (option["default_value"] as? JsonObject)?.get("value") ?: JsonNull)
-                        val values = option["valid_values"] as? JsonArray
+                        val values = (option["valid_values"] as? JsonArray)?.takeIf { it.isNotEmpty() }
                         put("values", values?.let {
                             buildJsonObject { it.forEach { value -> put(value.jsonPrimitive.content, value) } }
                         } ?: JsonNull)
@@ -115,7 +119,8 @@ internal fun parseReseamInspection(payload: String, hash: String, runtime: Strin
     require(isPublishableJson(publisher) && isUsablePatchArray(published)) {
         "Reseam inspection contains unpublishable metadata"
     }
-    return RuntimeResult(published, "verified", hash, runtime, reseamBundle = publisher, completenessVersion = 1)
+    return RuntimeResult(published, "verified", hash, runtime, reseamBundle = publisher,
+        completenessVersion = if (runtime == LEGACY_RESEAM_RUNTIME) 5 else 1)
 }
 
 /** Supply an explicit key to older inspectors without changing their global trust store. */
@@ -131,9 +136,38 @@ internal fun reseamSigningKey(artifact: java.io.File): String? = runCatching {
     }
 }.getOrNull()
 
+internal val firstNativeReseamEngine = PatcherVersion.parse("0.8.0")
+
+/** Format 1 and JARs survived the switch to native inspection. Only early SDKs prefer the JVM. */
+internal fun isLegacyJvmReseamContainer(artifact: java.io.File): Boolean = runCatching {
+    java.util.zip.ZipFile(artifact).use { archive ->
+        val entry = archive.getEntry("manifest.toml") ?: return@use false
+        if (entry.size > 1024L * 1024L) return@use false
+        val hasJar = archive.entries().asSequence().any { !it.isDirectory && it.name.endsWith(".jar", ignoreCase = true) }
+        if (!hasJar) return@use false
+        val bytes = archive.getInputStream(entry).use { it.readNBytes(1024 * 1024 + 1) }
+        if (bytes.size > 1024 * 1024) return@use false
+        val text = bytes.toString(Charsets.UTF_8)
+        // This is only a routing hint. The chosen inspector verifies the signed manifest.
+        val fields = text.lineSequence().map { it.substringBefore('#').trim() }
+            .dropWhile { it != "[bundle]" }.drop(1).takeWhile { !it.startsWith('[') }
+            .filter { it.contains('=') }
+            .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+        if (fields["format_version"] != "1") return@use false
+        // The earliest manifests predate the engine field and the signed patch inventory.
+        val engine = fields["engine"] ?: return@use !text.contains("[[patches]]")
+        val version = engine.removeSurrounding("\"").removeSurrounding("'")
+        version.isBlank() || PatcherVersion.parse(version) < firstNativeReseamEngine
+    }
+}.getOrDefault(false)
+
+private val versionedFamily = Regex("(Reseam|ReSeam|Morphe):[A-Za-z0-9._-]+")
+
 internal fun canonicalBundleFamily(value: String?): String? = when (value) {
     "ReVanced:V3" -> "ReVanced:v21"
     "ReVanced:V4" -> "ReVanced:v22"
     "ReSeam" -> "Reseam"
-    else -> value
+    else -> if (value != null && versionedFamily.matches(value)) {
+        if (value.startsWith("Morphe:")) "Morphe:V1" else "Reseam"
+    } else value
 }

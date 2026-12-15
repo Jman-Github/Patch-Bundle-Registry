@@ -18,17 +18,27 @@ private data class ReseamExport(val owner: String, val name: String, val method:
 /** Early containers embed their matching JVM SDK, before the native CLI supported JSON inspection. */
 internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
     workspace.mkdirs()
-    val script = sequenceOf(File("scripts/reseam_legacy.py"), File("../scripts/reseam_legacy.py"))
-        .firstOrNull { it.isFile } ?: error("Legacy Reseam container reader is missing")
+    // A configured checkout owns its reader, even if the launch directory also contains scripts.
+    val configDir = defaultRuntimeConfigFile().absoluteFile.parentFile
+    val root = if (configDir.name == "config") configDir.parentFile else catalogProjectRoot()
+    val script = File(root, "scripts/reseam_legacy.py")
+    check(script.isFile) { "Legacy Reseam container reader is missing" }
     val headerFile = File(workspace, "manifest.json")
+    val errorLog = File(workspace, "manifest-error.log")
     val process = ProcessBuilder(System.getenv("PYTHON") ?: "python", script.absolutePath, artifact.absolutePath)
-        .redirectOutput(headerFile).redirectError(File(workspace, "manifest-error.log")).start()
+        .redirectOutput(headerFile).redirectError(errorLog).start()
     try {
-        require(process.waitFor(15, TimeUnit.SECONDS) && process.exitValue() == 0) {
-            "Legacy Reseam container validation failed"
+        val finished = process.waitFor(15, TimeUnit.SECONDS)
+        require(finished && process.exitValue() == 0) {
+            val detail = if (!finished) "timed out" else runCatching {
+                errorLog.takeIf(File::isFile)?.readLines()?.lastOrNull { it.isNotBlank() }?.trim()?.take(200)
+            }.getOrNull()
+            if (detail.isNullOrEmpty()) "Legacy Reseam container validation failed"
+            else "Legacy Reseam container validation failed: $detail"
         }
     } finally {
         if (process.isAlive) {
+            runCatching { process.toHandle().descendants().forEach { it.destroyForcibly() } }
             process.destroyForcibly()
             process.waitFor(5, TimeUnit.SECONDS)
         }
@@ -45,11 +55,27 @@ internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
     require(verifier.verify(Base64.getDecoder().decode(header.getValue("signature").jsonPrimitive.content))) {
         "Legacy Reseam manifest signature is invalid"
     }
+    val maxExtractedBytes = 128L * 1024 * 1024
     val jars = ZipFile(artifact).use { archive ->
+        var extracted = 0L
+        val buffer = ByteArray(64 * 1024)
         header.getValue("jars").jsonArray.mapIndexed { index, value ->
+            val entry = archive.getEntry(value.jsonPrimitive.content)
+                ?: error("Missing legacy Reseam JAR entry")
+            require(entry.size <= maxExtractedBytes) { "Legacy Reseam archive exceeds extraction budget" }
             File(workspace, "$index.jar").also { target ->
-                archive.getInputStream(archive.getEntry(value.jsonPrimitive.content)).use { input ->
-                    target.outputStream().use { output -> input.copyTo(output) }
+                archive.getInputStream(entry).use { input ->
+                    target.outputStream().use { output ->
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            extracted += count
+                            require(extracted <= maxExtractedBytes) {
+                                "Legacy Reseam archive exceeds extraction budget"
+                            }
+                            output.write(buffer, 0, count)
+                        }
+                    }
                 }
             }
         }
@@ -73,7 +99,7 @@ internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
             for (jar in jars) {
                 for (export in reseamExports(jar)) {
                     val owner = loader.loadClass(export.owner)
-                    val patch = if (export.method) owner.getDeclaredMethod(export.name).invoke(null)
+                    val patch = if (export.method) owner.getDeclaredMethod(export.name).apply { isAccessible = true }.invoke(null)
                         else owner.getDeclaredField(export.name).apply { isAccessible = true }.get(null)
                     require(patch != null) { "Legacy Reseam patch export is null" }
                     visit(patch, export.name.removePrefix("get"))
@@ -124,14 +150,16 @@ private fun reseamExports(file: File): List<ReseamExport> {
 
 private fun Any.property(name: String): Any? = javaClass.methods.first { it.name == name && it.parameterCount == 0 }
     .apply { isAccessible = true }.invoke(this)
-private fun Any.optionalProperty(name: String): Any? =
-    javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }?.apply { isAccessible = true }?.invoke(this)
+private fun Any.optionalGetter(name: String) =
+    javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }?.apply { isAccessible = true }
+private fun Any.optionalProperty(name: String): Any? = optionalGetter(name)?.invoke(this)
 private fun Any?.jsonValue(): JsonElement = when (this) {
     null -> JsonNull
     is Boolean -> JsonPrimitive(this)
     is Number -> JsonPrimitive(this)
     is String -> JsonPrimitive(this)
     is Iterable<*> -> JsonArray(map { it.jsonValue() })
+    is Array<*> -> JsonArray(map { it.jsonValue() })
     else -> if (javaClass.name == "app.reseam.patch.OptionPath") property("getPath").jsonValue()
         else error("Unsupported legacy Reseam metadata value: ${javaClass.name}")
 }
@@ -158,7 +186,8 @@ private fun legacyReseamPatch(patch: Any, exportLabel: String? = null): JsonObje
         requireNotNull(item)
         buildJsonObject {
             put("package", item.property("getName").jsonValue())
-            put("versions", item.property("getVersions").jsonValue())
+            val versions = item.property("getVersions")
+            put("versions", if (versions == null) JsonArray(emptyList()) else versions.jsonValue())
         }
     }
     val universal = patch.optionalProperty("getUniversal") as? Boolean ?: compatible.isEmpty()
@@ -173,8 +202,21 @@ private fun legacyReseamPatch(patch: Any, exportLabel: String? = null): JsonObje
             "stringlist", "string_list" -> "string_list"
             else -> type.lowercase()
         }
-        val default = item.optionalProperty("getDefault") ?: sequenceOf("getDefaultString", "getDefaultBool", "getDefaultInt",
-            "getDefaultFloat", "getDefaultStringList").map { item.optionalProperty(it) }.firstOrNull { it != null }
+        val preferredGetter = when (normalized) {
+            "string", "path" -> "getDefaultString"
+            "bool", "boolean" -> "getDefaultBool"
+            "int", "integer", "long" -> "getDefaultInt"
+            "float", "double", "number" -> "getDefaultFloat"
+            "string_list" -> "getDefaultStringList"
+            else -> null
+        }
+        val fallbackGetters = sequenceOf(
+            "getDefaultString", "getDefaultBool", "getDefaultInt", "getDefaultFloat", "getDefaultStringList"
+        )
+        // An active getter can return null. Only probe other types when the SDK lacks that getter.
+        val getter = item.optionalGetter("getDefault") ?: preferredGetter?.let { item.optionalGetter(it) }
+        val default = if (getter != null) getter.invoke(item)
+            else fallbackGetters.firstNotNullOfOrNull { item.optionalProperty(it) }
         buildJsonObject {
             put("key", item.property("getKey").jsonValue())
             put("title", item.property("getTitle").jsonValue())

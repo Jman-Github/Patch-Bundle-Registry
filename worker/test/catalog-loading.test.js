@@ -186,3 +186,79 @@ test("A missing public name does not turn a patch into an internal patch",async(
   assert.equal(context.transformPatch({name:null,packages:[]}).hidden,false);
   assert.equal(context.transformPatch({name:null,hidden:true,packages:[]}).hidden,true);
 });
+
+test("A D1 outage never switches to a potentially stale static snapshot", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function openCatalog("), source.indexOf("retry.addEventListener("));
+  const outage = new Error("Manifest unavailable"), requests = [];
+  const env = {
+    URL, location: {href:"https://site.test/"}, fetch() {},
+    siteConfig: {catalog_backend:"d1", api:"https://api.test", catalog_api:"https://preview.test"},
+    ApiCatalog: class {
+      constructor(origin) { requests.push(origin); }
+      async initialize() { throw outage; }
+    },
+    catalogOrigins: (_, local) => ["https://remote.test/", local],
+    Catalog: class {
+      constructor(origin) { requests.push(origin); this.origin = origin; }
+      async initialize() {
+        if (this.origin === "https://remote.test/") throw outage;
+        return this.origin;
+      }
+    }
+  };
+  runInNewContext(code, env);
+  await assert.rejects(env.openCatalog(), error => error === outage);
+  assert.deepEqual(requests, ["https://preview.test"]);
+  delete env.siteConfig.catalog_backend;
+  assert.equal(await env.openCatalog(), "https://site.test/database/");
+  assert.deepEqual(requests.slice(1), ["https://remote.test/", "https://site.test/database/"]);
+});
+
+test("A late changelog failure retries the catalog that already replaced it", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("async function bundleChangelog("), source.indexOf("\nfunction sourceOptionLabel("));
+  let rejectOld;
+  const old = new Promise((_, reject) => { rejectOld = reject; });
+  const env = {catalog:{file:() => old}, recoverGeneration:() => assert.fail("Already refreshed")};
+  runInNewContext(code, env);
+  const pending = env.bundleChangelog({id:"a"});
+  env.catalog = {async file(path) {
+    assert.equal(path, "bundles/a.json");
+    return {description:"Current changelog"};
+  }};
+  rejectOld(Object.assign(new Error("Generation unavailable"), {generationUnavailable:true}));
+  assert.equal(await pending, "Current changelog");
+});
+
+test("A second catalog rollover during a refresh render cannot wait on its own refresh", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const part = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const code = part("async function recoverGeneration(", "async function selectSource(") +
+    part("async function renderReleaseFeed(", "function renderReleaseDay(") +
+    part("async function renderFilteredBundles(", "function renderFilteredApps(");
+  const stale = Object.assign(new Error("Generation unavailable"), {generationUnavailable:true});
+  const fail = async () => { throw stale; };
+  for (const currentTab of ["bundles", "changelogs"]) {
+    const env = {
+      currentTab, currentSourceUrl:"", currentBundleVersion:"", currentBundleType:"", currentFilter:"all",
+      currentSearchQuery:"video", currentPackageFilter:"", allBundles:[{id:"a"}], searchSequence:0,
+      refreshingCatalog:false, activeCatalogRefresh:null, catalog:{manifest:{generation:"old"}},
+      openCatalog:async () => ({manifest:{generation:"new"}, patchRows:fail, changelogBundles:fail}),
+      async loadBundles(next) {
+        env.catalog = next;
+        await env.renderFilteredBundles({resetScroll:false});
+        return true;
+      },
+      saveBrowsePreferences() {}, matchesReleaseFilter:() => true, clearVirtualizer() {},
+      resetFilters:{}, searchRetry:{}, status:{}, displayedChangelogFilters:undefined,
+      document:{createElement:() => ({addEventListener() {}})},
+      releaseFeed:{hasChildNodes:() => false, querySelector:() => null, replaceChildren() {}, append() {}}
+    };
+    runInNewContext(code, env);
+    const refreshed = await Promise.race([env.recoverGeneration(stale), new Promise(resolve => setImmediate(resolve))]);
+    assert.equal(refreshed, true, currentTab);
+    assert.equal(env.refreshingCatalog, false);
+    assert.match(env.status.textContent, /Search failed|Unable to load changelog history/);
+  }
+});

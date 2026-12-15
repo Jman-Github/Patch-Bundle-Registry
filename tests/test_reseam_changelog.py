@@ -651,14 +651,10 @@ def test_historical_downloads_are_bounded_and_changelogs_do_not_leak_versions(tm
         assert archive["changelog"] == (expected or "")
 
 
-def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkeypatch):
+def mock_discovery(tmp_path, monkeypatch, inventory, handler):
     from scripts import discover_releases as discovery
 
-    inventory = configure(tmp_path)
-    # Exercise optional Git-asset enrichment on a third-party source; the
-    # official patches repository now uses its API descriptions directly.
-    third_party = "https://git.reseam.app/community/patches"
-    inventory["reseam"]["patches"] = third_party
+    configure(tmp_path)
     (tmp_path / "config/sources.json").write_text(json.dumps(inventory))
     monkeypatch.setattr(discovery, "PROJECT_ROOT", tmp_path)
     cache = tmp_path / "internal/cache"
@@ -670,6 +666,124 @@ def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkey
     monkeypatch.setattr(discovery, "RELEASE_COOLDOWNS", {})
     monkeypatch.setattr(discovery, "HTTP_SEMAPHORE", asyncio.Semaphore(6))
     monkeypatch.setattr(discovery, "_load_sources_sync", lambda: inventory)
+    monkeypatch.setattr(discovery, "RELEASE_CACHE_LOCK", asyncio.Lock())
+    monkeypatch.setattr(
+        discovery,
+        "AsyncClient",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    return discovery
+
+
+def hosted_release(repository, tag="v0.34.0", release_id=123):
+    row = release(tag, asset=ASSET.replace("v0.34.0", tag))
+    row["id"] = release_id
+    for asset in row["assets"]:
+        asset["browser_download_url"] = asset["browser_download_url"].replace(SOURCE, repository)
+    return row
+
+
+def test_discovery_defers_uncached_notes_but_keeps_cached_notes_and_other_origins(
+    tmp_path, monkeypatch
+):
+    community = "https://git.reseam.app/community/patches"
+    github = "https://github.com/community/patches"
+    inventory = {
+        "community": {"patches": community},
+        "limited": {"patches": "https://git.reseam.app/community/limited"},
+        "github": {"patches": github},
+        "api-limit": {"patches": "https://github.com/community/limited"},
+    }
+    cached = hosted_release(community)
+    new = hosted_release(community, "v0.35.0-dev", 124)
+    new.update(prerelease=True, body="Publisher notes", published_at="2026-10-15T12:00:00Z")
+    downloads = []
+
+    def handler(request):
+        if request.url.path.endswith("/limited/releases"):
+            return httpx.Response(429, headers={"Retry-After": "7200"})
+        if request.url.path.endswith("/releases"):
+            rows = [new, cached]
+            if request.url.host == "api.github.com":
+                rows = [hosted_release(github)]
+            return httpx.Response(200, json=rows)
+        downloads.append(str(request.url))
+        return httpx.Response(200, json=document(text="GitHub notes"))
+
+    discovery = mock_discovery(tmp_path, monkeypatch, inventory, handler)
+    monkeypatch.setattr(discovery.time, "time", lambda: 100)
+    monkeypatch.setattr(reseam, "MAX_RESEAM_DOWNLOADS_PER_RUN", 1)
+    url = ASSET.replace(SOURCE, community)
+    notes = {
+        "tag": cached["tag_name"], "url": url, "description": "Cached notes",
+        "revision": reseam.reseam_asset_revision(cached, url),
+    }
+    reconcile_archive(tmp_path, inventory, {community: [dict(cached, _reseam_notes=notes)]})
+
+    assert asyncio.run(discovery.main()) == 0
+    # The GitHub API and attachment host are separate origins, even with a one-download budget.
+    assert downloads == [ASSET.replace(SOURCE, github)]
+    assert json.loads((tmp_path / discovery.PROVIDER_COOLDOWNS_PATH).read_bytes()) == {
+        "https://git.reseam.app:443": 7300, "https://api.github.com:443": 7300,
+    }
+    metadata = json.loads(discovery.METADATA_PATH.read_bytes())["bundles"]
+    assert metadata["community-stable"]["patches"]["notes"] == "Cached notes"
+    assert metadata["community-dev"]["patches"]["notes"] == "Publisher notes"
+    assert metadata["github-stable"]["patches"]["notes"] == "GitHub notes"
+    archive = json.loads((tmp_path / "internal/cache/history/archive.json").read_bytes())
+    deferred = archive["releases"][stable_id(community, "124")]
+    assert "reseam_metadata_attempted_at" not in deferred
+    assert not deferred.get("reseam_metadata_checked")
+
+
+@pytest.mark.parametrize(("status", "headers", "deferred"), [
+    (429, {"Retry-After": "7200"}, True),
+    (302, {"Retry-After": "0" * 5000 + "7200"}, True),
+    (302, {"Retry-After": "9" * 5000}, False),
+    (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "7300"}, True),
+    (403, {}, False),
+    (200, {"Retry-After": "7200"}, False),
+])
+def test_attachment_cooldowns_limit_redirects_and_later_downloads(
+    tmp_path, monkeypatch, status, headers, deferred
+):
+    community = "https://git.reseam.app/community/patches"
+    older = hosted_release(community, "v0.33.0", 122)
+    older["published_at"] = "2026-10-13T12:00:00Z"
+    downloads = []
+
+    def handler(request):
+        if request.url.path.endswith("/releases"):
+            return httpx.Response(200, json=[hosted_release(community), older])
+        downloads.append(str(request.url))
+        if len(downloads) == 1:
+            return httpx.Response(
+                status, headers={**headers, "Location": "/redirected"},
+                stream=httpx.ByteStream(json.dumps(document()).encode()),
+            )
+        return httpx.Response(200, json=document())
+
+    inventory = {"community": {"patches": community}}
+    discovery = mock_discovery(tmp_path, monkeypatch, inventory, handler)
+    monkeypatch.setattr(discovery.time, "time", lambda: 100)
+    assert asyncio.run(discovery.main()) == 0
+    handoff = tmp_path / discovery.PROVIDER_COOLDOWNS_PATH
+    first = ASSET.replace(SOURCE, community)
+    if deferred:
+        assert downloads == [first]
+        assert json.loads(handoff.read_bytes()) == {"https://git.reseam.app:443": 7300}
+    else:
+        redirects = ["https://git.reseam.app/redirected"] if status == 302 else []
+        assert downloads == [first, *redirects, first.replace("v0.34.0", "v0.33.0")]
+        assert not handoff.exists()
+
+
+def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkeypatch):
+    # Exercise optional Git-asset enrichment on a third-party source; the
+    # official patches repository now uses its API descriptions directly.
+    third_party = "https://git.reseam.app/community/patches"
+    inventory = {"reseam": {"patches": third_party}}
+    cache = tmp_path / "internal/cache"
     calls = []
     third_party_asset = ASSET.replace(SOURCE, third_party)
 
@@ -678,19 +792,12 @@ def test_discovery_writes_selected_reseam_notes_for_the_catalog(tmp_path, monkey
         if str(request.url) == third_party_asset:
             return httpx.Response(200, json=document())
         if request.url.path.endswith("/releases"):
-            row = release(asset=third_party_asset)
-            row["assets"][0]["browser_download_url"] = (
-                row["assets"][0]["browser_download_url"].replace(SOURCE, third_party)
-            )
+            row = hosted_release(third_party)
             draft = dict(row, id=124, draft=True, body="Unpublished draft notes")
             return httpx.Response(200, json=[draft, row])
         raise AssertionError(f"Unexpected request: {request.url}")
 
-    monkeypatch.setattr(
-        discovery,
-        "AsyncClient",
-        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
-    )
+    discovery = mock_discovery(tmp_path, monkeypatch, inventory, handler)
     assert asyncio.run(discovery.main()) == 0
     raw = json.loads(
         (cache / "bundles/reseam-patch-bundles/reseam-stable-patches-bundle.json")

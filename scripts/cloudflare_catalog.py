@@ -13,10 +13,16 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
-from scripts.catalog_reconciliation import reconcile_retained_records
+from scripts.catalog_reconciliation import (
+    inherited_tag_hints,
+    reconcile_retained_records,
+    rediscovered_releases,
+    with_tag_lookup,
+)
 from scripts.catalog_records import catalog_records, encode, record_hash
 from scripts.cloudflare_http import (
     error_details,
@@ -35,13 +41,13 @@ from scripts.cloudflare_storage import (
 )
 from scripts.extraction_policy import is_internal_patch
 from scripts.git_hosts import normalize_source
+from scripts.history_files import atomic_write
 from scripts.refresh_issues import read_issues
 from scripts.release_assets import (
+    bundle_artifact_changed,
+    can_recover_inventory,
     canonical_bundle_type,
-    catalog_file_hash,
-    provider_confirms_hash,
-    provider_digest_key,
-    valid_file_hash,
+    matches_verified_artifact,
 )
 from scripts.source_cleanup import clean_inputs, clean_snapshots, configured_sources, filter_records
 from scripts.source_policy import disabled_sources, source_channels
@@ -52,33 +58,6 @@ D1_CLEANUP_SCAN_SIZE = 10_000
 D1_WRITE_BATCH_SIZE = 1000
 D1_CLEANUP_INTERVAL_SECONDS = 1.0
 D1_OVERLOAD_ATTEMPTS = 9
-
-
-def bundle_artifact_changed(previous, current):
-    """Decide whether retained patches belong to the artifact now using this bundle ID."""
-    family = canonical_bundle_type(previous.get("bundle_type"))
-    if family and family != canonical_bundle_type(current.get("bundle_type")):
-        return True
-
-    old_digest = provider_digest_key(previous.get("provider_digest"))
-    new_digest = provider_digest_key(current.get("provider_digest"))
-    old_observation = catalog_file_hash(previous)
-    new_observation = catalog_file_hash(current)
-    old_hash = old_digest if valid_file_hash(old_digest) else old_observation
-    new_hash = new_digest if valid_file_hash(new_digest) else new_observation
-    if old_digest and new_digest and old_digest != new_digest:
-        # An opaque provider revision can change even when a fresh download is identical.
-        observed_revision = provider_digest_key(current.get("extracted_provider_digest"))
-        same_bytes = (
-            observed_revision == new_digest and provider_confirms_hash(old_hash, new_observation)
-        )
-        if not same_bytes and not provider_confirms_hash(new_digest, old_hash):
-            return True
-    if old_hash is not None and new_hash is not None:
-        return old_hash.lower() != new_hash.lower()
-    old_url = previous.get("download_url")
-    new_url = current.get("download_url")
-    return bool(old_url and new_url and old_url != new_url)
 
 
 def document_files(document):
@@ -129,6 +108,334 @@ def merge_ids(*registries):
                 target[key] = value
                 owners[value] = key
     return merged
+
+
+def public_patch_rows(records, *, snapshot=False, bundle_ids=None):
+    # Snapshot statistics include every published patch for enabled sources.
+    # D1 additionally excludes retired bundles and internal patches from older imports.
+    enabled = {key for (kind, key), row in records.items() if kind == "source" and row["enabled"]}
+    bundles = {
+        key for (kind, key), row in records.items()
+        if kind == "bundle" and row["source_id"] in enabled
+        and (bundle_ids is None or key in bundle_ids)
+        and (snapshot or row.get("availability") != "unavailable")
+    }
+    return {
+        key: row for (kind, key), row in records.items()
+        if kind == "patch" and row["bundle_id"] in bundles
+        and (snapshot or not is_internal_patch(row))
+    }
+
+
+def missing_bundle_aliases(current, previous):
+    """Find the unique verified owner of a rediscovered asset missing its history key."""
+    def asset(row):
+        return (
+            row["source_id"], row["version"], bool(row.get("is_prerelease")),
+            canonical_bundle_type(row.get("bundle_type")), row.get("download_url"),
+        )
+
+    # The generator selects one asset per source, version and release category.
+    # A rollback can leave a numeric reservation without a history key. A published
+    # row owns its key even if its first extraction has not succeeded yet.
+    if not previous:
+        return {}
+    missing = {}
+    for (kind, key), row in current.items():
+        if kind != "bundle" or (kind, key) in previous:
+            continue
+        if row.get("metadata_status") == "verified":
+            if row.get("patch_list_available") is False:
+                continue
+        elif row.get("metadata_status") != "missing" or row.get("patch_list_available"):
+            continue
+        identity = asset(row)
+        missing[identity] = key if identity not in missing else None
+    if not missing:
+        return {}
+    matches = {}
+    protected = set()
+    for (kind, key), row in previous.items():
+        if kind == "patch":
+            protected.add(row["bundle_id"])
+        if kind != "bundle" or (kind, key) in current:
+            continue
+        alias = missing.get(asset(row))
+        if alias is not None and matches_verified_artifact(row, current["bundle", alias]):
+            # Multiple verified keys may own different historical patch IDs.
+            matches[alias] = key if alias not in matches else None
+    return {alias: key for alias, key in matches.items() if key and alias not in protected}
+
+
+def rekey_rediscovered_patches(records, previous, aliases):
+    """Keep fresh patch data at its original extraction position, including gaps for helpers."""
+    if not aliases:
+        return {}
+    moved = {}
+    for (kind, key), patch in records.items():
+        if kind != "patch" or patch["bundle_id"] not in aliases:
+            continue
+        owner, _, position = key.partition(":")
+        if owner != patch["bundle_id"] or not position.isdecimal():
+            raise ValueError("Invalid rediscovered patch identity")
+        moved[key] = f"{aliases[owner]}:{position}"
+    if not moved:
+        return moved
+
+    path = ROOT / "database/ids.json"
+    registry = merge_ids(json.loads(path.read_bytes()))
+    reserved = registry["patch"]
+    last = initial = max(reserved.values(), default=0)
+    for alias, key in moved.items():
+        patch = records.pop(("patch", alias))
+        bundle = aliases[patch["bundle_id"]]
+        prior = previous.get(("patch", key))
+        if (
+            ("patch", key) in records or reserved.get(alias) != patch["id"]
+            or registry["bundle"].get(bundle) != records["bundle", bundle]["id"]
+            or (prior is not None and (
+                prior["bundle_id"] != bundle or prior["id"] != reserved.get(key)
+            ))
+        ):
+            raise ValueError("Conflicting recovered patch identities")
+        if key not in reserved:
+            # Newly public positions need their own reservation, not the provisional key's ID.
+            last += 1
+            reserved[key] = last
+        records["patch", key] = {
+            **patch, "catalog_id": key, "legacy_id": reserved[key], "id": reserved[key],
+            "bundle_id": bundle, "bundle_fk": records["bundle", bundle]["id"],
+        }
+    links = [
+        key for (kind, key), row in records.items()
+        if kind == "patch_package" and row["patch_id"] in moved
+    ]
+    for alias in links:
+        row = records.pop(("patch_package", alias))
+        patch = moved[row["patch_id"]]
+        numeric = reserved[patch]
+        key = f"{numeric}:{row['package_fk']}"
+        if ("patch_package", key) in records:
+            raise ValueError("Conflicting recovered patch relationships")
+        records["patch_package", key] = {**row, "patch_id": patch, "patch_fk": numeric}
+    if last != initial:
+        from scripts.generate_database import encoded
+
+        with TemporaryDirectory(dir=path.parent) as staging:
+            temporary = Path(staging) / path.name
+            temporary.write_bytes(encoded(registry))
+            temporary.replace(path)
+    return moved
+
+
+def with_inventory(observed, verified):
+    # Keep the latest attempt status, channel selection and publisher fields.
+    fields = (
+        "metadata_status", "patch_list_available", "patch_count", "packages", "file_hash",
+        "patch_metadata_version", "patch_metadata_schema_version", "patcher_runtime",
+        "patch_completeness_version", "extracted_patch_count", "reseam_bundle",
+    )
+    recovered = {**observed, **{key: verified[key] for key in fields if key in verified}}
+    # The latest attempt can fail without invalidating a verified list for these bytes.
+    recovered["need_patches_update"] = (
+        recovered["metadata_status"] != "verified" and not recovered.get("extraction_terminal")
+    )
+    return recovered
+
+
+def summarize_recovered(records, recovered, hidden_counts):
+    # Legacy summaries included helpers. Count surviving rows without renumbering
+    # their original positions or treating a helper-only extraction as empty.
+    inventories = {key: [] for key in recovered}
+    for (kind, _), patch in records.items():
+        if kind == "patch" and patch["bundle_id"] in inventories:
+            inventories[patch["bundle_id"]].append(patch)
+    for key, patches in inventories.items():
+        bundle = records["bundle", key]
+        bundle["packages"] = sorted({p["name"] for patch in patches for p in patch["packages"]})
+        if bundle["metadata_status"] == "verified":
+            bundle["patch_count"] = len(patches)
+            if hidden_counts[key]:
+                bundle.setdefault("extracted_patch_count", len(patches) + hidden_counts[key])
+
+
+def legacy_compatibility(row):
+    # Pre-migration backups have only the SQL representation. An existing
+    # relationship with no versions means unrestricted, not unsupported.
+    packages = row["packages"]
+    if not packages:
+        return [] if row.get("universal") is False else None
+    by_name = {item["name"]: item.get("versions") or None for item in packages}
+    if len(by_name) == len(packages):
+        return by_name
+    return [{"name": item["name"], "versions": item.get("versions") or None} for item in packages]
+
+
+def retired_record(row):
+    return {**row, "is_latest": False, "availability": "unavailable", "channels": []}
+
+
+def rollback_history(current, active, tip, configured, *, scans=None):
+    """Reconcile the working record maps and return tip records requiring verification."""
+    retained = {}
+
+    def include(key):
+        if key not in current and key not in active and key in tip:
+            retained[key] = tip[key]
+
+    releases = {
+        key: row for (kind, key), row in tip.items()
+        if kind == "history_release" and row["source_url"].lower() in configured
+        and not row.get("draft") and not row.get("upcoming_release")
+    }
+    # A numbered release can take over an older tag-only key, even if both
+    # keys were already published. Reconcile the whole source as discovery does.
+    # Disabled sources and failed inventories contain restored rows, not a provider page.
+    unchanged = {
+        key.lower() for (kind, key), row in current.items()
+        if kind == "history_source" and row.get("status") != "complete"
+    }
+    restored = {
+        key: row for (kind, key), row in active.items()
+        if kind == "history_release" and row.get("source_url")
+    }
+    # A previous attempt may have checkpointed a successful scan before this
+    # one failed. Only skip rows inherited from the restored generation itself.
+    pending = {
+        key: row for (kind, key), row in current.items()
+        if kind == "history_release" and row.get("source_url") and (
+            row["source_url"].lower() not in unchanged or key not in restored
+            or row["source_url"].lower() in (scans or {})
+            or row.get("last_verified_at") != restored[key].get("last_verified_at")
+            or row.get("upstream_id") != restored[key].get("upstream_id")
+        )
+    }
+    unobserved = unchanged - (scans or {}).keys() - {
+        row["source_url"].lower() for row in pending.values()
+    }
+    hints = inherited_tag_hints(releases, restored, unobserved)
+    updates = rediscovered_releases(releases, pending, restored=restored, scans=scans)
+    # An overwritten archive row never passed through catalog_records. Give it
+    # the same candidate links before reconciliation filters reused tags.
+    displaced = [row for row in updates.values() if row and "bundle_ids" not in row
+                 and "source_id" in row and "version" in row]
+    if displaced:
+        by_release = {}
+        for (kind, key), bundle in current.items():
+            if kind == "bundle":
+                tag = bundle["source_id"], bundle["version"]
+                by_release.setdefault(tag, []).append(key)
+        for row in displaced:
+            row["bundle_ids"] = sorted(by_release.get((row["source_id"], row["version"]), []))
+    # Two independently assigned keys can trade places. Vacate both before inserting.
+    for key in updates.keys() & pending.keys():
+        del current["history_release", key]
+    for row in updates.values():
+        if row is None:
+            continue
+        identity = ("history_release", row["id"])
+        if identity in current:
+            raise ValueError("Conflicting recovered release identities")
+        # Replayed releases bypass the normal retention loop during publication.
+        current[identity] = retired_record(row) if row.get("availability") == "unavailable" else row
+        if identity in tip:
+            retained[identity] = active.get(identity, tip[identity])
+    for identifier, release in releases.items():
+        key = ("history_release", identifier)
+        # The same release may have been discovered before its first successful extraction.
+        # Keep the restored metadata; publication merges these links into any fresher row.
+        existing = active.get(key, current.get(key))
+        if (key in active and existing.get("upstream_id") is None
+                and release.get("upstream_id") is not None
+                and pending.get(identifier, {}).get("upstream_id") != release["upstream_id"]):
+            # Retention triggers verification of both stores. Import the ID,
+            # not the publisher edits that the rollback deliberately removed.
+            existing = retained[key] = {**existing, "upstream_id": release["upstream_id"]}
+            if (release["source_url"].lower() in unchanged and key in current
+                    and current[key].get("upstream_id") is None
+                    and current[key].get("first_seen_at") == existing.get("first_seen_at")):
+                current[key] = {**current[key], "upstream_id": release["upstream_id"]}
+        if (identifier in hints and key in current
+                and current[key].get("first_seen_at") == existing.get("first_seen_at")):
+            # Even a tag-only correction must verify the physical tip before publication.
+            existing = retained[key] = with_tag_lookup(existing, *hints[identifier])
+            current[key] = with_tag_lookup(current[key], *hints[identifier])
+        links = set(release.get("bundle_ids", []))
+        if existing is None:
+            retained[key] = (
+                with_tag_lookup(release, *hints[identifier]) if identifier in hints else release
+            )
+        elif links.difference(
+            existing.get("bundle_ids", []), current.get(key, {}).get("bundle_ids", [])
+        ):
+            # Links already supplied by either inventory must not block a damaged-tip replay.
+            retained[key] = {
+                **existing, "bundle_ids": sorted(links.union(existing.get("bundle_ids", [])))
+            }
+    # A tag rename removes release links, not the retired bundle or its inventory.
+    sources = {
+        key for (kind, key), row in tip.items()
+        if kind == "source" and row["url"].lower() in configured
+    }
+    recovered = set()
+    for key, bundle in tip.items():
+        if key[0] != "bundle" or bundle.get("source_id") not in sources:
+            continue
+        restored = active.get(key)
+        observed = current.get(key)
+        if observed is not None:
+            # Bundle IDs survive binary replacements. Match the fresh observation
+            # first, preferring the restored inventory only for the same bytes.
+            if not can_recover_inventory(bundle, observed):
+                continue
+            if restored is not None:
+                if can_recover_inventory(restored, observed):
+                    continue
+                recovered.add(key[1])
+            retained[key] = bundle
+        elif restored is None:
+            retained[key] = bundle
+        elif can_recover_inventory(bundle, restored):
+            retained[key] = with_inventory(restored, bundle)
+            recovered.add(key[1])
+    if not retained:
+        return retained
+
+    if recovered:
+        # Replace the old inventory as a unit, including links whose patch IDs
+        # survived the replacement. Only the in-memory working copy changes here.
+        stale = {key for (kind, key), row in active.items()
+                 if kind == "patch" and row["bundle_id"] in recovered}
+        links = [key for key, row in active.items()
+                 if key[0] == "patch_package" and row["patch_id"] in stale]
+        for key in stale:
+            del active["patch", key]
+        for key in links:
+            del active[key]
+
+    for key, row in tip.items():
+        if key[0] == "patch" and ("bundle", row["bundle_id"]) in retained:
+            include(key)
+    for key, row in tip.items():
+        if key[0] == "patch_package" and ("patch", row["patch_id"]) in retained:
+            include(key)
+            package = ("package", str(row["package_fk"]))
+            include(package)
+            if package in tip:
+                include(("app", tip[package]["name"]))
+    return retained
+
+
+class GenerationMismatch(ValueError):
+    """A successful D1 read disagreed with the verified catalog snapshot."""
+
+
+def _unique_record_fields(pairs):
+    # A duplicate can make SQLite and the Python verifier read different document keys.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise GenerationMismatch("Duplicate key in D1 generation body")
+    return fields
 
 
 class Cloud:
@@ -195,6 +502,15 @@ class Cloud:
                 ResponseStreamingError,
             ),
         )
+
+    def close(self):
+        http = getattr(self, "http", None)
+        if http is not None and hasattr(http, "close"):
+            http.close()
+        for attr in ("s3", "s3_reads"):
+            client = getattr(self, attr, None)
+            if client is not None and hasattr(client, "close"):
+                client.close()
 
     def transfers(self):
         if not hasattr(self, "_transfers"):
@@ -449,6 +765,7 @@ class Cloud:
             set(document_files(document).values())
             | set(document["record_blocks"])
             | {document["ids"]}
+            | ({document["reserved_ids"]} if "reserved_ids" in document else set())
             | ({document["refresh_inputs"]} if document.get("refresh_inputs") else set())
             | set(document.get("record_objects", []))
         )
@@ -474,10 +791,15 @@ class Cloud:
             # Rollback changes the public pointer, but newer records still own their IDs.
             tip = self.document(tips[0])
             identifiers = merge_ids(identifiers, json.loads(self.verified_blob(tip["ids"])))
+            if "reserved_ids" in tip:
+                identifiers = merge_ids(
+                    identifiers, json.loads(self.verified_blob(tip["reserved_ids"]))
+                )
         else:
             identifiers = merge_ids(identifiers)
         if refresh_inputs:
-            self.download_refresh_inputs(document, identifiers)
+            newer = tips[0]["generation"] if tips else None
+            self.download_refresh_inputs(document, identifiers, newer)
             return
         target = ROOT / "database" / manifest["snapshot"]
         target.mkdir(parents=True, exist_ok=True)
@@ -573,7 +895,7 @@ class Cloud:
             raise ValueError("Refresh archive ID integrity mismatch")
         return entries
 
-    def download_refresh_inputs(self, document, identifiers):
+    def download_refresh_inputs(self, document, identifiers, tip_generation=None):
         files = document_files(document)
         manifest = document["manifest"]
         if (
@@ -598,6 +920,14 @@ class Cloud:
                 "Restoring legacy generation input subset; skipping generated API shards",
                 flush=True,
             )
+        if tip_generation and tip_generation != manifest["generation"]:
+            # Private refresh inputs only. Generation backups are rebuilt from records.
+            name = "internal/cache/history/archive.json"
+            archive = json.loads(entries[name])
+            archive["rollback"] = {
+                "generations": [manifest["generation"], tip_generation], "scans": {},
+            }
+            entries[name] = encode(archive)
         # Validate every payload and ID merge before replacing any restored input.
         entries["database/ids.json"] = encode(identifiers)
         for body in entries.values():
@@ -611,14 +941,197 @@ class Cloud:
             temporary.write_bytes(body)
             temporary.replace(target)
 
-    def publish(self, require_complete=True):
-        self.publication_metrics = {}
-        with self.phase("publish"):
-            return self._publish(require_complete)
+    def publication_records(self, document):
+        records, archived = {}, {}
+        if document:
+            for item in self.iter_records(document):
+                identity = (item["kind"], item["key"])
+                if identity in records:
+                    raise ValueError("Previous snapshot contains duplicate record identities")
+                records[identity] = item["data"]
+                if item["kind"] == "patch" and "snapshot_compatibility" in item:
+                    archived[item["key"]] = item["snapshot_compatibility"]
+        return records, archived
 
-    def _publish(self, require_complete):
+    def recovered_compatibility(self, document, bundle_ids):
+        # D1 normalizes package restrictions for SQL. Recover the original JSON
+        # from the verified generation, including repeated or empty restrictions.
+        files = document_files(document)
+        if "patch-bundle-index.json" in files:
+            index = json.loads(self.verified_blob(files["patch-bundle-index.json"]))
+        elif "patch-index.json" in files:
+            index = json.loads(self.verified_blob(files["patch-index.json"]))["bundles"]
+        else:
+            return {}
+        pages = {page for key in bundle_ids for page in index.get(key, [])}
+        return {
+            row["id"]: row.get("compatiblePackages")
+            for page in sorted(pages) for row in json.loads(self.verified_blob(files[page]))
+            if row["bundle_id"] in bundle_ids
+        }
+
+    def recovered_snapshot(
+        self, base, manifest, records, recovered, compatibility, aliases, patch_aliases, scratch
+    ):
+        """Publish the same inventory in D1 and the derived public snapshot."""
+        from scripts import generate_database as db
+
+        def checked_bytes(name):
+            metadata = manifest["files"].get(name)
+            path = base / name
+            if metadata is None or not path.is_file():
+                raise ValueError("Local catalog integrity mismatch")
+            body = path.read_bytes()
+            if db.digest(body) != metadata["sha256"] or len(body) != metadata["bytes"]:
+                raise ValueError("Local catalog integrity mismatch")
+            return body
+
+        def read(name):
+            return json.loads(checked_bytes(name))
+
+        # catalog_records also consumes optional files that the new snapshot replaces.
+        # Checking the regenerated upload cannot detect damage to those original inputs.
+        def check_optional(name):
+            if name in manifest["files"] or (base / name).exists():
+                checked_bytes(name)
+
+        for name in ("apps.json", "packages.json", "package-records.json"):
+            check_optional(name)
+
+        sources = {row["id"]: row for row in read("sources.json")}
+        if aliases:
+            for source in sources.values():
+                source["bundles"] = [aliases.get(key, key) for key in source["bundles"]]
+        bundles = {}
+        for bundle in read("bundles.json"):
+            check_optional(f"bundles/{bundle['id']}.json")
+            key = aliases.get(bundle["id"], bundle["id"])
+            if key != bundle["id"]:
+                bundle.update(id=key, legacy_id=records["bundle", key]["id"])
+            bundles[key] = bundle
+            bundle.pop("detail_file", None)
+            if key in recovered:
+                bundles[key] = with_inventory(bundle, records["bundle", key])
+        rows = [
+            row for name in manifest["files"] if name.startswith("patches/")
+            for row in read(name) if row["bundle_id"] not in recovered
+        ]
+        for row in rows:
+            if row["id"] in patch_aliases:
+                key = patch_aliases[row["id"]]
+                row.update(
+                    id=key, legacy_id=records["patch", key]["id"],
+                    bundle_id=aliases[row["bundle_id"]],
+                )
+        for (kind, key), row in records.items():
+            if kind != "patch" or row["bundle_id"] not in recovered:
+                continue
+            patch = {k: v for k, v in row.items() if k not in ("catalog_id", "bundle_fk")}
+            patch.update(
+                id=key, legacy_id=row["id"], packages=[dict(item) for item in row["packages"]],
+                compatiblePackages=compatibility[key] if key in compatibility
+                else legacy_compatibility(row),
+            )
+            rows.append(patch)
+        # An older manual label may have been removed or reduced to a partial override.
+        # Keep prior provider data only when the current cache no longer covers a recovered app.
+        apps = {
+            key: row for (kind, key), row in records.items()
+            if kind == "app" and row.get("metadata_source") != "manual"
+        }
+        apps.update(db.read_json(ROOT / "database/app-metadata.json", {}).get("apps", {}))
+        files = db.public_indexes(
+            db.read_json(ROOT / "config/site.json"), sources, bundles, rows,
+            db.read_json(ROOT / "database/ids.json"),
+            {"apps": apps, "overrides": db.read_json(ROOT / "config/apps.json", {})},
+        )
+        # Recovered D1 records came from an older generation. Copy the refreshed
+        # labels, not the public-only relationship lists or raw compatibility JSON.
+        for app in files["apps.json"]:
+            identity = ("app", app["package_name"])
+            records[identity] = {
+                **records[identity],
+                **{key: app[key] for key in ("app_name", "icon_url", "metadata_source")},
+            }
+        for package in files["package-records.json"]:
+            identity = ("package", str(package["id"]))
+            if identity in records:
+                records[identity] = {**records[identity], **package}
+        for patch in rows:
+            if patch["bundle_id"] in recovered:
+                identity = ("patch", patch["id"])
+                records[identity] = {
+                    **records[identity], "packages": patch["packages"],
+                    "compatiblePackages": patch["packages"],
+                }
+                if "options" in patch:
+                    records[identity]["options"] = patch["options"]
+        for name in ("releases.json", "availability.json", "refresh-jobs.json"):
+            if name in manifest["files"]:
+                files[name] = read(name)
+            elif name == "refresh-jobs.json" and (base / name).exists():
+                raise ValueError("Local catalog integrity mismatch")
+        # Keep the exact public comparison for notifications on compact restores.
+        # It is not an extraction proof and must not populate the private patch list.
+        from scripts.notify_catalog_update import notification_inventory
+
+        comparisons = {
+            key: [] for key in recovered if records["bundle", key]["metadata_status"] == "verified"
+        }
+        for patch in rows:
+            if patch["bundle_id"] in comparisons:
+                comparisons[patch["bundle_id"]].append(patch)
+        hashes = {name: row["sha256"] for name, row in manifest["files"].items()}
+        history = base / "history.json"
+        if aliases or comparisons:
+            # Verify the original input, but keep the corrected identity on the next
+            # compact refresh. The failed extraction itself must remain unverified.
+            body = history.read_bytes()
+            hashes["history.json"] = db.digest(body)
+            private = json.loads(body)
+            del body
+            for alias, key in aliases.items():
+                if key in private:
+                    raise ValueError("Conflicting recovered bundle identities")
+                private[key] = private.pop(alias)
+                private[key]["bundle"].update(id=key, legacy_id=records["bundle", key]["id"])
+            for key, patches in comparisons.items():
+                private[key]["notification_inventory"] = notification_inventory(patches)
+            files["history.json"] = dict(sorted(private.items()))
+        else:
+            files["history.json"] = history
+        generation, metadata = db.write_snapshot(scratch, files)
+        snapshot = "snapshots/" + generation
+        if "history.json" not in hashes:
+            with (scratch / snapshot / "history.json").open("rb") as stream:
+                hashes["history.json"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if db.digest(db.encoded(hashes))[:24] != manifest["generation"]:
+            raise ValueError("Snapshot base integrity mismatch")
+        return {
+            **manifest, "snapshot": snapshot, "generation": generation, "files": metadata,
+            "counts": {**manifest["counts"], "patches": len(rows)},
+        }
+
+    def publish(self, require_complete=True, *, notification_output=None):
+        self.publication_metrics = {}
+        self.transfers().confirmed.clear()
+        with self.phase("publish"), TemporaryDirectory() as scratch:
+            return self._publish(require_complete, Path(scratch), notification_output)
+
+    def _publish(self, require_complete, scratch, notification_output):
+        archive_name = "internal/cache/history/archive.json"
+        archive_path = ROOT / archive_name
+
+        def archive_revision():
+            try:
+                stat = archive_path.stat()
+            except FileNotFoundError:
+                return None
+            return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
         with self.phase("prepare_records"):
             clean_inputs(ROOT)
+            original_archive = archive_revision()
             manifest, records = catalog_records(ROOT)
             configured, _ = configured_sources(ROOT)
             inventory_complete = True
@@ -627,7 +1140,7 @@ class Cloud:
             )
             if any(row["url"].lower() not in configured for row in snapshot_sources):
                 raise ValueError("Catalog contains removed sources; rebuild before publication")
-            base_generation = manifest["generation"]
+            snapshot_root = ROOT / "database" / manifest["snapshot"]
             if require_complete:
                 inventory = source_channels(
                     json.loads((ROOT / "config/sources.json").read_text(encoding="utf-8")), ROOT
@@ -692,20 +1205,66 @@ class Cloud:
                 if tip and active and tip["seq"] == active["seq"]
                 else self.document(tip) if tip else None
             )
-            known = self.object_digests(previous) if previous else set()
-            previous_data = {}
-            if previous:
-                for item in self.iter_records(previous):
-                    identity = (item["kind"], item["key"])
-                    if identity in previous_data:
-                        raise ValueError("Previous snapshot contains duplicate record identities")
-                    previous_data[identity] = item["data"]
+            had_pending_purge = bool(previous and previous.get("source_purge_pending"))
+            if previous and "reserved_ids" in previous:
+                # A direct publish can bypass the normal download after a failed repair.
+                local_ids = json.loads((ROOT / "database/ids.json").read_bytes())
+                reserved = json.loads(self.verified_blob(previous["reserved_ids"]))
+                if merge_ids(reserved, local_ids) != local_ids:
+                    raise ValueError("Missing published ID reservations; download first")
+                del local_ids, reserved
+            # A rollback can leave a damaged physical tip. Only skip uploads and checks
+            # for the active generation or objects independently verified in this run.
+            trusted = self.object_digests(active_document) if active_document else set()
+            previous_data, archived = self.publication_records(active_document)
+            tip_bundles = set()
+            physical_data = previous_data
+            after_rollback = bool(active_document and previous is not active_document)
+            if previous is not active_document:
+                physical_data, tip_archived = self.publication_records(previous)
+                if active_document:
+                    rollback = {}
+                    if archive_path.exists():
+                        rollback = json.loads(archive_path.read_bytes()).get("rollback", {})
+                    lineage = [active["generation"], tip["generation"]]
+                    scans = None
+                    if rollback.get("generations") == lineage:
+                        scans = rollback["scans"]
+                    history = rollback_history(
+                        records, previous_data, physical_data, configured, scans=scans
+                    )
+                    if history:
+                        # A rollback may have followed a damaged publication. Check both stores
+                        # before carrying any tip-only history into a different generation.
+                        self.verify_document(previous)
+                        self.verify_database(tip["seq"], previous)
+                        trusted.update(self.object_digests(previous))
+                        tip_bundles = {key for kind, key in history if kind == "bundle"}
+                        for kind, key in history:
+                            if kind == "patch":
+                                archived.pop(key, None)
+                                if key in tip_archived:
+                                    archived[key] = tip_archived[key]
+                        previous_data.update(history)
+                    del history
+                del tip_archived
         with self.phase("reconcile_records"):
             removed = {
                 (row.get("url") or row.get("source_url") or key).lower()
-                for (kind, key), row in previous_data.items()
+                for source_map in (previous_data, physical_data)
+                for (kind, key), row in source_map.items()
                 if kind in ("source", "history_source")
             } - configured
+            aliases = missing_bundle_aliases(records, previous_data)
+            for alias, key in aliases.items():
+                observed = records.pop(("bundle", alias))
+                numeric = previous_data["bundle", key]["id"]
+                records["bundle", key] = {
+                    **observed, "catalog_id": key, "legacy_id": numeric, "id": numeric,
+                    "detail_file": f"bundles/{key}.json",
+                }
+            patch_aliases = rekey_rediscovered_patches(records, previous_data, aliases)
+            indexed_patches = public_patch_rows(records, snapshot=True)
             # A newly verified JVM inventory is authoritative for the same bundle ID.
             # Historical retention must not resurrect exports now classified as helpers.
             verified_inventories = {
@@ -718,7 +1277,7 @@ class Cloud:
                 if kind == "bundle" and (kind, key) in previous_data
                 and bundle_artifact_changed(previous_data[kind, key], bundle)
             }
-            public_inventories = replacements.copy()
+            public_inventories = replacements | verified_inventories.intersection(aliases.values())
             for key in verified_inventories:
                 bundle = records["bundle", key]
                 completeness = bundle.get("patch_completeness_version", 0)
@@ -763,14 +1322,37 @@ class Cloud:
                 elif key[0] == "history_source":
                     row = {**row, "configured": False, "status": "removed"}
                 elif key[0] in ("bundle", "history_release"):
-                    row = {**row, "is_latest": False, "availability": "unavailable", "channels": []}
+                    row = retired_record(row)
+                else:
+                    row = dict(row)
                 records[key] = row
+            recovered = set()
             for key, row in previous_data.items():
-                if key[0] == "history_release" and key in records:
+                if key not in records:
+                    continue
+                if key[0] == "history_release":
                     records[key]["bundle_ids"] = sorted(
                         set(records[key].get("bundle_ids", [])) | set(row.get("bundle_ids", []))
                     )
+                elif key[0] == "bundle" and can_recover_inventory(row, records[key]):
+                    # Compact inputs may lack a previously recovered list. Restore the
+                    # summary after pruning so it never supersedes its own patch rows.
+                    records[key] = with_inventory(records[key], row)
+                    recovered.add(key[1])
+            if aliases:
+                for (kind, _), row in records.items():
+                    if kind == "history_release":
+                        row["bundle_ids"] = sorted({
+                            aliases.get(key, key) for key in row.get("bundle_ids", [])
+                        })
             records = filter_records(ROOT, reconcile_retained_records(records))
+            recovered = {key for key in recovered if ("bundle", key) in records}
+            if recovered:
+                hidden_counts = Counter(
+                    previous_data["patch", key]["bundle_id"] for key in superseded_patches
+                    if is_internal_patch(previous_data["patch", key])
+                )
+                summarize_recovered(records, recovered, hidden_counts)
             for key, row in records.items():
                 if key[0] == "bundle":
                     old = previous_data.get(key)
@@ -783,38 +1365,179 @@ class Cloud:
                             row["patch_refresh_attempted_at"] = old["patch_refresh_attempted_at"]
                         else:
                             row.pop("patch_refresh_attempted_at", None)
+        # Retiring a bundle drops its public patch shards. Carry their original
+        # restrictions with the immutable R2 backups, outside the normalized D1 data.
+        retired = {
+            key for (kind, key), row in records.items() if kind == "bundle"
+            and row.get("availability") == "unavailable"
+            and row.get("metadata_status") == "verified"
+        }
+        newly_retired = {
+            key for key in retired
+            if previous_data.get(("bundle", key), {}).get("availability") != "unavailable"
+        }
+        needed = recovered | newly_retired
+        for document, keys in ((previous, needed & tip_bundles),
+                               (active_document, needed - tip_bundles)):
+            if document and keys:
+                archived.update(self.recovered_compatibility(document, keys))
+        if recovered or aliases:
+            with self.phase("index_recovered_inventory"):
+                manifest = self.recovered_snapshot(
+                    snapshot_root, manifest, records, recovered, archived, aliases, patch_aliases,
+                    scratch,
+                )
+                snapshot_root = scratch / manifest["snapshot"]
+                indexed_patches.update(
+                    public_patch_rows(records, snapshot=True, bundle_ids=recovered)
+                )
+        indexes_aligned = indexed_patches == public_patch_rows(records)
+        del indexed_patches
+        base_generation = manifest["generation"]
+
+        def finish(document, *, activated_tip=False):
+            # A fresh scan can precede the next download or the purge checkpoint.
+            # It must start with the published owners, not provisional rollback keys.
+            if (activated_tip and after_rollback and original_archive
+                    and document.get("refresh_inputs")):
+                try:
+                    archive = self.refresh_entries(document)[archive_name]
+                    if archive_revision() == original_archive:
+                        atomic_write(archive_path, archive)
+                except Exception as error:
+                    # Activation already committed. Still report it and run retention.
+                    print(f"Could not refresh local history after activation: {error}", flush=True)
+            try:
+                self.finish_publication(document)
+            finally:
+                # Activation precedes retention. Even a cleanup failure must report
+                # the activated snapshot, not the local, pre-reconciliation build.
+                if notification_output is not None:
+                    try:
+                        from scripts.notify_catalog_update import capture_snapshot
+
+                        notification_output.write_bytes(encode(capture_snapshot(snapshot_root)))
+                    except Exception as error:
+                        print(f"Could not capture published catalog for notifications: {error}")
+
+        def backup_records(records, archived):
+            for kind, key in sorted(records):
+                row = records[kind, key]
+                item = {"kind": kind, "key": key, "data": row}
+                if kind == "patch" and row["bundle_id"] in retired and key in archived:
+                    item["snapshot_compatibility"] = archived[key]
+                yield item
+
         with self.phase("upload_record_blocks"):
-            record_blocks = self.upload_records(
-                (
-                    {"kind": kind, "key": key, "data": records[kind, key]}
-                    for kind, key in sorted(records)
-                ),
-                known,
-            )
+            known = trusted.copy()
+            record_blocks = self.upload_records(backup_records(records, archived), known)
+            del archived
             record_digest = hashlib.sha256(encode(record_blocks)).hexdigest()
             identity_digest = hashlib.sha256((ROOT / "database/ids.json").read_bytes()).hexdigest()
             generation = hashlib.sha256(
                 encode([manifest["generation"], record_digest, identity_digest])
             ).hexdigest()[:24]
+        source_purge_needed = (
+            bool(removed)
+            or (ROOT / "internal/cache/source-removals.json").exists()
+            or had_pending_purge
+        )
         if active and active["generation"] == generation:
-            del previous_data, records
-            self.finish_publication(active_document)
+            del previous_data, physical_data, records
+            if source_purge_needed and not active_document.get("source_purge_pending"):
+                active_document["source_purge_pending"] = True
+                self.put(active["manifest_key"], encode(active_document))
+            finish(active_document)
             print("Catalog unchanged; no D1 writes or repeated full verification")
             return
+        max_known_seq = generations[0]["seq"] if generations else 0
         existing = next((row for row in ready if row["generation"] == generation), None)
+        repairing = False
         if existing:
             del previous_data, records
             with self.phase("verify_existing_generation"):
                 document = self.document(existing)
                 self.verify_document(document)
-            with self.phase("activate_generation"):
-                self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [existing["seq"]])
-            self.finish_publication(document)
-            print("Reactivated verified existing generation")
-            return
+                try:
+                    self.verify_database(existing["seq"], document)
+                except GenerationMismatch:
+                    # A previously interrupted retention prune or damaged tip may
+                    # leave this non-active generation incomplete in D1. Roll back
+                    # tip mutations if needed, drop the generation row, and publish
+                    # into a fresh monotonically increasing sequence.
+                    repairing = True
+                    was_tip = bool(tip and existing["seq"] == tip["seq"])
+                    # A replay inherits unchanged rows from the physical predecessor.
+                    # Refuse to discard a generation if that base is already damaged.
+                    base = next((row for row in ready if row["seq"] != existing["seq"]), None)
+                    base_doc = None
+                    if base:
+                        base_doc = (
+                            active_document
+                            if active and base["seq"] == active["seq"]
+                            else self.document(base)
+                        )
+                        self.verify_database(base["seq"], base_doc)
+                    if was_tip:
+                        if not base:
+                            raise
+                        self.reserve_tip_ids(base, base_doc, document)
+                        # An interrupted cleanup must be recovered as staging, never
+                        # used as the physical base of a different publication.
+                        self.sql(
+                            "UPDATE catalog_generations SET status='staging' WHERE seq=?",
+                            [existing["seq"]],
+                        )
+                        self.rewind_records(base["seq"] if base else 0)
+                    self.sql("DELETE FROM catalog_generations WHERE seq=?", [existing["seq"]])
+                    generations = [row for row in generations if row["seq"] != existing["seq"]]
+                    ready = [row for row in ready if row["seq"] != existing["seq"]]
+                    tip = ready[0] if ready else None
+                    if was_tip:
+                        tip_doc = base_doc
+                        previous = tip_doc
+                        had_pending_purge = (
+                            had_pending_purge
+                            or bool(document.get("source_purge_pending"))
+                            or bool(previous and previous.get("source_purge_pending"))
+                        )
+                        physical_data = (
+                            {
+                                (item["kind"], item["key"]): item["data"]
+                                for item in self.iter_records(tip_doc)
+                            }
+                            if tip_doc
+                            else {}
+                        )
+                    records = {
+                        (item["kind"], item["key"]): item["data"]
+                        for item in self.iter_records(document)
+                    }
+                    previous_data = {}
+                    existing = None
+            if existing:
+                del physical_data
+                if source_purge_needed and not document.get("source_purge_pending"):
+                    document["source_purge_pending"] = True
+                    self.put(existing["manifest_key"], encode(document))
+                with self.phase("activate_generation"):
+                    self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [existing["seq"]])
+                finish(document, activated_tip=existing["seq"] == tip["seq"])
+                print("Reactivated verified existing generation")
+                return
         with self.phase("recover_staging"):
-            seq = generations[0]["seq"] + 1 if generations else 1
+            seq = max(max_known_seq, generations[0]["seq"] if generations else 0) + 1
             pending = [row for row in generations if row["status"] == "staging"]
+            if pending and tip:
+                # A repair interrupted after demotion can leave records or closing
+                # boundaries from pruned generations before the first staging row.
+                start = tip["seq"]
+                end = min(row["seq"] for row in pending)
+                if end > start + 1 and self.sql(
+                    "SELECT 1 FROM catalog_records WHERE (from_seq>? AND from_seq<?) "
+                    "OR (to_seq>? AND to_seq<?) LIMIT 1", [start, end, start, end],
+                ):
+                    self.rewind_records(start)
             # A retry of the same immutable generation can keep completed D1 batches.
             # Never reuse a sequence behind a ready generation (including after rollback).
             resume = next(
@@ -843,8 +1566,9 @@ class Cloud:
             if kind in ("history_release", "history_source")
         ]
         with self.phase("diff_d1_records"):
+            del previous_data
             pending_rows = []
-            expired = sorted(key for key in previous_data if key not in records)
+            expired = sorted(key for key in physical_data if key not in records)
             record_count = len(records)
             writes = 0
             changed_kinds, metadata_only = Counter(), Counter()
@@ -858,7 +1582,7 @@ class Cloud:
             # references to the history rows it needs after this loop.
             for kind, key in sorted(records):
                 row = records.pop((kind, key))
-                old = previous_data.pop((kind, key), None)
+                old = physical_data.pop((kind, key), None)
                 digest = record_hash(row)
                 if old is not None and record_hash(old) == digest:
                     continue
@@ -872,10 +1596,9 @@ class Cloud:
                     k: v for k, v in row.items() if k not in volatile
                 }:
                     metadata_only[kind] += 1
-            del previous_data, records
-        base = ROOT / "database" / manifest["snapshot"]
+            del physical_data, records
         names = set(manifest["files"]) | {"history.json"}
-        paths = {name: base / name for name in sorted(names)}
+        paths = {name: snapshot_root / name for name in sorted(names)}
         with self.phase("upload_snapshot"):
             files = self.transfers().upload_files(paths, known, expected=manifest["files"])
         with self.phase("upload_generation_manifest"):
@@ -884,6 +1607,7 @@ class Cloud:
             document = {
                 "manifest": manifest,
                 "base_generation": base_generation,
+                "patch_indexes_aligned": indexes_aligned,
                 "identity_digest": identity_digest,
                 **compact_file_index(files, manifest),
                 "record_blocks": record_blocks,
@@ -903,11 +1627,11 @@ class Cloud:
                 "complete": require_complete and inventory_complete,
                 "source_purge_pending": bool(removed)
                 or (ROOT / "internal/cache/source-removals.json").exists()
-                or bool(previous and previous.get("source_purge_pending")),
+                or had_pending_purge,
                 "record_count": record_count,
             }
             document["refresh_inputs"] = self.blob(
-                self.refresh_archive(document, base, history_records), known
+                self.refresh_archive(document, snapshot_root, history_records), known
             )
             del history_records
             manifest_key = "generations/" + generation + ".json"
@@ -955,24 +1679,36 @@ class Cloud:
                     raise ValueError("D1 staged row count mismatch")
             count = counts["n"]
             del pending_rows, expired
-        # Ready generations were verified before activation. Re-read only new blobs here;
-        # the explicit verify/recovery operations still check every retained object.
         with self.phase("verify_new_objects"):
-            previous_digests = self.object_digests(previous) if previous else set()
             # Objects whose upload ETag or remote comparison already proved their
             # bytes need no second download. A first publication has no verified
             # predecessor, so it keeps the full record count and identity checks.
-            confirmed = previous_digests | self.transfers().confirmed if previous else set()
+            confirmed = (
+                trusted | self.transfers().confirmed
+                if active_document
+                else set()
+            )
             self.verify_document(document, skip_digests=confirmed)
+            if repairing or resume or previous is not active_document:
+                # After rollback, unchanged records come from the physical tip, not
+                # the active snapshot. Verify those inherited versions before activation.
+                self.verify_database(seq, document)
         # Atomic activation. The workflow concurrency group is the single-writer lock.
         with self.phase("activate_generation"):
             self.sql("UPDATE catalog_generations SET status='ready' WHERE seq=?", [seq])
             self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [seq])
-        self.finish_publication(document)
+        finish(document, activated_tip=True)
         print(json.dumps({"generation": generation, "records_changed": writes, "records": count}))
 
     def finish_publication(self, document):
         generation = document["manifest"]["generation"]
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            try:
+                with open(github_output, "a", encoding="utf-8") as output:
+                    output.write("activated=true\n")
+            except OSError as error:
+                print("Could not record publication step output: " + str(error), flush=True)
         self.publication_metrics = getattr(self, "publication_metrics", {})
         outcome = {"generation": generation, "published": True, "retention": "pending"}
         self.publication_metrics["publication_outcome"] = outcome
@@ -997,6 +1733,30 @@ class Cloud:
             raise
         outcome["retention"] = "completed"
         print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+
+    def reserve_tip_ids(self, base, base_doc, tip_doc):
+        # The checkpoint becomes stale at demotion, and the staging row can disappear.
+        # Pin the verified registry on the next ready tip without changing its snapshot.
+        digest = tip_doc["ids"]
+        prior = base_doc.get("reserved_ids", base_doc["ids"])
+        if digest == prior:
+            return
+        self.verify_document(base_doc, metadata_only=True)
+        published = json.loads(self.verified_blob(digest))
+        if merge_ids(json.loads(self.verified_blob(prior)), published) != published:
+            raise ValueError("Tip is missing published ID reservations")
+        base_doc["reserved_ids"] = digest
+        self.put(base["manifest_key"], encode(base_doc))
+        if self.document(base) != base_doc:
+            raise ValueError("Could not persist tip ID reservations")
+
+    def rewind_records(self, sequence):
+        # Reopen only the versions visible at the verified base. A retained
+        # rollback can leave several intervening versions without generation rows.
+        self.cleanup_record_operations([
+            ("DELETE FROM catalog_records WHERE from_seq>?", [sequence]),
+            ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?", [sequence]),
+        ])
 
     def purge_record_versions(self, sequence):
         self.cleanup_record_operations([
@@ -1026,12 +1786,16 @@ class Cloud:
         self.purge_record_versions(sequence)
         retained = {"objects/" + digest for digest in self.object_digests(document)}
         retained.add(active["manifest_key"])
+        # The local build may lack inventories recovered in the active generation.
+        retained_packages = set()
         for row in self.read_records(document):
+            if row["kind"] == "app":
+                retained_packages.add(row["key"])
             if row["kind"] == "history_release" and len(encode(row["data"])) > 1_500_000:
                 retained.add("objects/" + hashlib.sha256(encode(row["data"])).hexdigest())
         # A checkpoint written before removal must never restore deleted content.
         clean_inputs(ROOT)
-        clean_snapshots(ROOT)
+        clean_snapshots(ROOT, retained_packages=retained_packages)
         (ROOT / "internal/cache/source-removals.json").unlink(missing_ok=True)
         self.checkpoint()
         from scripts.cloudflare_checkpoint import evict_key, retained_keys
@@ -1142,6 +1906,11 @@ class Cloud:
                 raise ValueError("Snapshot file index mismatch")
         if document.get("record_block_encoding", "json") not in ("json", "gzip"):
             raise ValueError("Unsupported record block encoding")
+        if "reserved_ids" in document and not (
+            isinstance(document["reserved_ids"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", document["reserved_ids"])
+        ):
+            raise ValueError("Invalid ID reservations digest")
         if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                for digest in document.get("record_objects", [])):
             raise ValueError("Invalid external record object digest")
@@ -1174,26 +1943,63 @@ class Cloud:
         return document
 
     def verify_database(self, sequence, document):
-        expected = {
-            (row["kind"], row["key"]): record_hash(row["data"])
-            for row in self.read_records(document)
-        }
-        after = ("", "")
-        actual = {}
+        expected = {}
+        for row in self.iter_records(document):
+            body = encode(row["data"])
+            digest = stored = hashlib.sha256(body).hexdigest()
+            if row["kind"] == "history_release" and len(body) > 1_500_000:
+                compact = self.compact_history_release(row["data"], digest)
+                stored = hashlib.sha256(compact).hexdigest()
+            expected[row["kind"], row["key"]] = (digest, stored)
+        # Include the version in the cursor so a second visible copy of the last
+        # record on a page cannot slip past verification on the next page.
+        after = ("", "", 0)
         while True:
             rows = self.sql(
-                "SELECT kind,record_key,content_hash FROM catalog_records "
+                "SELECT kind,record_key,content_hash,from_seq,rowid AS rid,"
+                "length(CAST(data AS BLOB)) AS bytes FROM catalog_records "
                 "WHERE from_seq<=? AND (to_seq IS NULL OR to_seq>?) "
-                "AND (kind>? OR (kind=? AND record_key>?)) ORDER BY kind,record_key LIMIT 1000",
-                [sequence, sequence, after[0], after[0], after[1]],
+                "AND (kind,record_key,from_seq)>(?,?,?) "
+                "ORDER BY kind,record_key,from_seq LIMIT 1000",
+                [sequence, sequence, *after],
             )
+            # The hash column describes the original R2 record, not necessarily
+            # the JSON served by D1. Limit body reads by bytes as well as row count.
+            batch, size = {}, 0
             for row in rows:
-                actual[(row["kind"], row["record_key"])] = row["content_hash"]
+                identity = row["kind"], row["record_key"]
+                digests = expected.pop(identity, None)
+                if not digests or digests[0] != row["content_hash"]:
+                    raise GenerationMismatch("D1 generation does not match verified R2 records")
+                if batch and size + row["bytes"] > 4_000_000:
+                    self.verify_bodies(batch)
+                    batch, size = {}, 0
+                batch[row["rid"]] = digests[1]
+                size += row["bytes"]
+            if batch:
+                self.verify_bodies(batch)
             if len(rows) < 1000:
                 break
-            after = (rows[-1]["kind"], rows[-1]["record_key"])
-        if actual != expected:
-            raise ValueError("D1 generation does not match verified R2 records")
+            last = rows[-1]
+            after = last["kind"], last["record_key"], last["from_seq"]
+        if expected:
+            raise GenerationMismatch("D1 generation does not match verified R2 records")
+
+    def verify_bodies(self, expected):
+        rows = self.sql(
+            "SELECT rowid AS rid,data FROM catalog_records "
+            "WHERE rowid IN (SELECT value FROM json_each(?))", [encode(list(expected)).decode()],
+        )
+        for row in rows:
+            digest = expected.pop(row["rid"], None)
+            data = row["data"]
+            if hashlib.sha256(data.encode()).hexdigest() != digest:
+                # Legacy rows may have different whitespace or key ordering.
+                legacy = json.loads(data, object_pairs_hook=_unique_record_fields)
+                if record_hash(legacy) != digest:
+                    raise GenerationMismatch("D1 generation body differs from verified R2 records")
+        if expected:
+            raise GenerationMismatch("D1 generation is missing record bodies")
 
     def storage_row(self, kind, row, known=None):
         body = encode(row)
@@ -1203,6 +2009,10 @@ class Cloud:
             raise ValueError("Record exceeds D1 row budget; publication refused")
         digest = hashlib.sha256(body).hexdigest()
         self.blob(body, known if known is not None else set())
+        return self.compact_history_release(row, digest).decode()
+
+    @staticmethod
+    def compact_history_release(row, digest):
         compact = {
             key: value
             for key, value in row.items()
@@ -1210,7 +2020,40 @@ class Cloud:
         }
         compact["document_key"] = digest
         compact["metadata_document_url"] = "/history/releases/" + row["id"] + "/document"
-        return encode(compact).decode()
+        return encode(compact)
+
+    def _clear_r2_checkpoint(self):
+        s3 = getattr(self, "s3", None)
+        bucket = getattr(self, "bucket", None)
+        if s3 is not None and bucket and hasattr(s3, "delete_objects"):
+            from scripts.cloudflare_checkpoint import LEGACY_KEY, MANIFEST_KEY
+
+            try:
+                result = s3.delete_objects(
+                    Bucket=bucket,
+                    Delete={
+                        "Objects": [{"Key": MANIFEST_KEY}, {"Key": LEGACY_KEY}],
+                        "Quiet": True,
+                    },
+                )
+                if result and result.get("Errors"):
+                    print("Could not clear all R2 checkpoint pointers", flush=True)
+            except Exception as error:
+                print("Could not clear R2 checkpoint: " + str(error), flush=True)
+
+    def restore_generation(self, row, document, confirmation):
+        if confirmation != "RESTORE":
+            raise ValueError("Restore requires --confirm RESTORE")
+        self.verify_document(document)
+        self.verify_database(row["seq"], document)
+        active = self.active()
+        if (
+            active and active["seq"] == row["seq"]
+            and active["generation"] == document["manifest"]["generation"]
+        ):
+            return
+        self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [row["seq"]])
+        self._clear_r2_checkpoint()
 
     def rebuild(self, document, confirmation):
         if confirmation != "REBUILD":
@@ -1255,6 +2098,7 @@ class Cloud:
             raise ValueError("Rebuilt D1 count mismatch")
         self.sql("UPDATE catalog_generations SET status='ready' WHERE seq=1")
         self.sql("UPDATE catalog_state SET active_seq=1 WHERE id=1")
+        self._clear_r2_checkpoint()
         print("Rebuilt verified generation " + manifest["generation"])
 
     def insert_rows(self, rows, *, repair=False):
@@ -1354,6 +2198,11 @@ class Cloud:
             row for row in generations
             if row["status"] == "staging" or (active and row["seq"] == active["seq"])
         ]
+        # A demoted tip and an earlier interrupted import can fill the retention window.
+        # The newest ready row still owns the published ID reservations after rollback.
+        newest_ready = next((row for row in generations if row["status"] == "ready"), None)
+        if newest_ready:
+            keep.append(newest_ready)
         keep = list({row["seq"]: row for row in keep}.values())
         keys = {row["manifest_key"] for row in keep}
         objects = set()
@@ -1458,6 +2307,7 @@ def main():
     )
     parser.add_argument("--generation")
     parser.add_argument("--refresh-inputs", action="store_true")
+    parser.add_argument("--notification-output", type=Path)
     parser.add_argument("--require-complete", action="store_true")
     parser.add_argument(
         "--metadata-only",
@@ -1474,7 +2324,10 @@ def main():
         if args.operation == "provision":
             cloud.provision()
         elif args.operation in ("publish", "seed"):
-            cloud.publish(require_complete=args.operation == "publish")
+            cloud.publish(
+                require_complete=args.operation == "publish",
+                notification_output=args.notification_output,
+            )
         elif args.operation == "checkpoint":
             cloud.checkpoint()
         elif args.operation == "prune":
@@ -1520,10 +2373,7 @@ def main():
             elif args.operation == "download":
                 cloud.download_catalog(document, refresh_inputs=args.refresh_inputs)
             elif args.operation == "restore":
-                if args.confirm != "RESTORE":
-                    raise ValueError("Restore requires --confirm RESTORE")
-                cloud.verify_document(document)
-                cloud.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [active["seq"]])
+                cloud.restore_generation(active, document, args.confirm)
                 print("Restored " + active["generation"])
     finally:
         try:
@@ -1550,6 +2400,7 @@ def main():
         except (OSError, ValueError) as error:
             # Diagnostics and a disposable cache must not mask the operation's outcome.
             print("Could not save Cloudflare publication summary: " + str(error), flush=True)
+        cloud.close()
 
 
 if __name__ == "__main__":
