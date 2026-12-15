@@ -1465,11 +1465,6 @@
     "integrations": false,
     "disabled": false
   },
-  "nyt-games-vrr": {
-    "patches": "https://github.com/TimBuckrue/nyt-games-vrr-patch",
-    "integrations": false,
-    "disabled": false
-  },
   "testiwy268": {
     "patches": "https://github.com/testiwy268/morphe-patches",
     "integrations": false,
@@ -2670,11 +2665,6 @@
     "integrations": false,
     "disabled": false
   },
-  "zerobun-morphe-patches": {
-    "patches": "https://github.com/zerobun0/zerobun-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "retro-bowl-college": {
     "patches": "https://github.com/mwbra130/Retro-Bowl-College",
     "integrations": false,
@@ -3155,11 +3145,6 @@
     "integrations": false,
     "disabled": false
   },
-  "severit-morphe-patches": {
-    "patches": "https://github.com/SeveriT/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "edbfi": {
     "patches": "https://github.com/edbfi/revanced-patches",
     "integrations": false,
@@ -3587,11 +3572,6 @@
   },
   "pinspoof": {
     "patches": "https://github.com/redcatxus/PinSpoof",
-    "integrations": false,
-    "disabled": false
-  },
-  "kim-launcher-patches": {
-    "patches": "https://github.com/kakazaro/kim-launcher-patches",
     "integrations": false,
     "disabled": false
   },
@@ -4295,11 +4275,6 @@
     "integrations": false,
     "disabled": false
   },
-  "mygate-surprise-delivery-morphe-patches": {
-    "patches": "https://github.com/chaosmanage/mygate-surprise-delivery-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "revanced-vot-patches": {
     "patches": "https://github.com/KoromeloDev/revanced-vot-patches",
     "integrations": false,
@@ -4950,11 +4925,6 @@
     "integrations": false,
     "disabled": false
   },
-  "hdgenie": {
-    "patches": "https://github.com/Troupster/HDGenie",
-    "integrations": false,
-    "disabled": false
-  },
   "gboard-learn-patch": {
     "patches": "https://github.com/richomeless/Gboard-learn-patch",
     "integrations": false,
@@ -5067,11 +5037,6 @@
   },
   "nitches": {
     "patches": "https://github.com/nivalox/nitches",
-    "integrations": false,
-    "disabled": false
-  },
-  "mapatche": {
-    "patches": "https://github.com/Jhonnyer457/Mapatche",
     "integrations": false,
     "disabled": false
   },
@@ -5375,11 +5340,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-46": {
-    "patches": "https://github.com/gunhol/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "umo84-patches": {
     "patches": "https://github.com/umo84/umo84-patches",
     "integrations": false,
@@ -5547,6 +5507,196 @@
   },
   "aurora-patches": {
     "patches": "https://gitlab.com/inotia00/aurora-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "colff-patches": {
+    "patches": "https://github.com/C0ldF/ColfF_patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-50": {
+    "patches": "https://github.com/kaveet/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "enigma": {
+    "patches": "https://github.com/Deeven-Seru/enigma",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-51": {
+    "patches": "https://github.com/kasimeka/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-52": {
+    "patches": "https://github.com/Leoo0x1/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "hoshinoextrapatches": {
+    "patches": "https://github.com/iamhoshino/HoshinoExtraPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "hoshinopatches": {
+    "patches": "https://github.com/iamhoshino/HoshinoPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "penguin-gboard": {
+    "patches": "https://github.com/pengusto/penguin-gboard",
+    "integrations": false,
+    "disabled": false
+  },
+  "mobile-enhancement-patches": {
+    "patches": "https://github.com/semicoloncolonel/mobile-enhancement-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "tv-stream-patches": {
+    "patches": "https://github.com/semicoloncolonel/tv-stream-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "cinemana-morphe-patches": {
+    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "twitcasting-patches": {
+    "patches": "https://github.com/t1224-dev/twitcasting-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "moto-iconpack-patches": {
+    "patches": "https://github.com/3d33p/moto-iconpack-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "youclient": {
+    "patches": "https://github.com/liammc3004/youclient",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-46": {
+    "patches": "https://github.com/trustosas/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-reddit-phonelink-patches": {
+    "patches": "https://github.com/ilko-nikolov/morphe-reddit-phonelink-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "euthopiar-patches": {
+    "patches": "https://github.com/sofianeO1/euthopiar-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-tg-bandwidth": {
+    "patches": "https://github.com/showfor/morphe-tg-bandwidth",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-53": {
+    "patches": "https://github.com/Adrianoowo/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "melo": {
+    "patches": "https://github.com/kuntal-devrat/Melo",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-54": {
+    "patches": "https://github.com/ayanrajpoot10/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-youtube": {
+    "patches": "https://github.com/vaas1k/morphe-patches-youtube",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-55": {
+    "patches": "https://github.com/TRESPSSR/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-keep-played-songs": {
+    "patches": "https://github.com/42-evey/morphe-keep-played-songs",
+    "integrations": false,
+    "disabled": false
+  },
+  "maps-ev-patches": {
+    "patches": "https://github.com/BatteryPlug/maps-ev-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "pcx-morphe-patches": {
+    "patches": "https://github.com/tikkamasalla/pcx-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "busmate-patches": {
+    "patches": "https://github.com/kok-ops/busmate-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "patches-2": {
+    "patches": "https://gitlab.com/romphe/patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "lustx-patches": {
+    "patches": "https://codeberg.org/10kx/lustx-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-56": {
+    "patches": "https://github.com/Andrew-0807/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "godusopp": {
+    "patches": "https://github.com/BakaUsopp/GodUsopp",
+    "integrations": false,
+    "disabled": false
+  },
+  "hayul-patches": {
+    "patches": "https://github.com/huni-ee/hayul-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reddit-reader-morphe-source": {
+    "patches": "https://github.com/pholcroft/reddit-reader-morphe-source",
+    "integrations": false,
+    "disabled": false
+  },
+  "patches-3": {
+    "patches": "https://github.com/TylerPauley/patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "moovit-patches": {
+    "patches": "https://github.com/ben-111/moovit-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "yi-home-patches": {
+    "patches": "https://github.com/prat89/Yi-Home-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "rocket-morphe-patches": {
+    "patches": "https://github.com/Rocket-Space/rocket-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "universalcustompatches": {
+    "patches": "https://github.com/likith007/UniversalCustomPatches",
     "integrations": false,
     "disabled": false
   }
