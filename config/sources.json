@@ -5635,11 +5635,6 @@
     "integrations": false,
     "disabled": false
   },
-  "busmate-patches": {
-    "patches": "https://github.com/kok-ops/busmate-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "patches-2": {
     "patches": "https://gitlab.com/romphe/patches",
     "integrations": false,
@@ -5732,6 +5727,26 @@
   },
   "facebook-lite-morphe-2": {
     "patches": "https://github.com/ngkbthg/facebook-lite-morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "vintage-discogs-patch": {
+    "patches": "https://github.com/blurp76/vintage-discogs-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "castle-busters-patches": {
+    "patches": "https://github.com/HASANALI117/castle-busters-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-shark-patches": {
+    "patches": "https://github.com/scytalezero/morphe-shark-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "aawireless-ungoogled": {
+    "patches": "https://github.com/uberhalit/AAWireless-ungoogled",
     "integrations": false,
     "disabled": false
   }
