@@ -5814,5 +5814,10 @@
     "patches": "https://github.com/supSugam/edits-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "yosarso-patches": {
+    "patches": "https://codeberg.org/yosarso/yosarso-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
