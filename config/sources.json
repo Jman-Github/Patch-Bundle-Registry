@@ -5749,5 +5749,35 @@
     "patches": "https://github.com/uberhalit/AAWireless-ungoogled",
     "integrations": false,
     "disabled": false
+  },
+  "lumen": {
+    "patches": "https://github.com/atharvsshete/lumen",
+    "integrations": false,
+    "disabled": false
+  },
+  "mifitness-patches": {
+    "patches": "https://github.com/d3vv3/mifitness-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bare-patches": {
+    "patches": "https://github.com/ireetul/Bare-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "packpatches": {
+    "patches": "https://github.com/pogman-code/PackPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "sts-morphe-patches": {
+    "patches": "https://github.com/S8M1T/sts-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-58": {
+    "patches": "https://github.com/Summitfox/Morphe-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
