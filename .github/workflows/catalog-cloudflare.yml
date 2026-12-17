@@ -67,11 +67,41 @@ jobs:
       - run: npm ci
       - name: Apply reviewed additive schema
         if: inputs.operation == 'migrate'
+        shell: bash
         env:
           CATALOG_BACKEND: d1
         run: |
+          set -euo pipefail
           node scripts/configure_cloudflare.mjs
-          npx wrangler d1 migrations apply DB --remote --config worker/wrangler.generated.json --env production
+          log="$RUNNER_TEMP/d1-migrations.log"
+          max_attempts=8
+          # A large D1 index build can time out after the migration commits.
+          # Wrangler reads the remote ledger on every pass, so cool down and
+          # retry only D1's timeout or overload code, never SQL or auth errors.
+          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            echo "Applying D1 migrations (attempt $attempt/$max_attempts)."
+            set +e
+            npx wrangler d1 migrations apply DB --remote --config worker/wrangler.generated.json --env production 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then
+              echo "D1 migrations succeeded on attempt $attempt."
+              exit 0
+            fi
+            if ! grep -Fq 'code: 7429' "$log"; then
+              exit "$status"
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::D1 migration still failed with code 7429 after $max_attempts attempts."
+              exit "$status"
+            fi
+            cooldown=$((attempt * 30))
+            if [ "$cooldown" -gt 60 ]; then
+              cooldown=60
+            fi
+            echo "::warning::D1 reported code 7429 during migration. Cooling down ${cooldown}s before retrying."
+            sleep "$cooldown"
+          done
       - name: Restore current progress before checkpointing
         if: inputs.operation == 'checkpoint'
         run: |
