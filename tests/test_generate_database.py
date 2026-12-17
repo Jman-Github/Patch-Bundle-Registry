@@ -354,6 +354,30 @@ def test_verified_artifact_deduplicates_channels_and_indexes_packages(tmp_path):
     assert len(db.read_json(path / "availability.json")["missing"]) == 1
 
 
+@pytest.mark.parametrize("audited", ["latest", "stable"])
+def test_cross_runtime_inventory_beats_a_later_single_runtime_proof(tmp_path, audited):
+    folder = fixture(tmp_path)
+    for channel in ("latest", "stable"):
+        listing = folder / f"demo-{channel}-patches-list.json"
+        proof = folder / f"demo-{channel}-extraction.json"
+        if channel == audited:
+            data = db.read_json(listing)
+            data["patches"].append({**data["patches"][0], "name": "Child"})
+            write(listing, data)
+        write(proof, {
+            **db.read_json(proof), "patch_list_hash": db.digest(listing.read_bytes()),
+            "completeness_version": 6 if channel == audited else 5,
+            "attempted_at": (
+                "2026-01-01T00:00:00Z" if channel == audited else "2026-01-02T00:00:00Z"
+            ),
+        })
+    _, bundles = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    bundle, = bundles
+    assert bundle["metadata_status"] == "verified"
+    assert bundle["patch_count"] == 2
+    assert bundle["patch_completeness_version"] == 6
+
+
 @pytest.mark.parametrize("verified_channel", ["latest", "stable"])
 def test_duplicate_channels_keep_the_selected_proof_through_restore(tmp_path, verified_channel):
     import shutil

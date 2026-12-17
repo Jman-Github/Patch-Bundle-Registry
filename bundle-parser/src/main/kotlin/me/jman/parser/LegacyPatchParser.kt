@@ -10,6 +10,9 @@ private const val NAME = "Lapp/revanced/patcher/annotation/Name;"
 private const val DESCRIPTION = "Lapp/revanced/patcher/annotation/Description;"
 private const val COMPATIBILITY = "Lapp/revanced/patcher/annotation/Compatibility;"
 
+internal val legacyPatchMarkers = setOf(PATCH, NAME, COMPATIBILITY)
+internal val legacyPatchAnnotations = legacyPatchMarkers + DESCRIPTION
+
 private data class BinaryAnnotation(val descriptor: String, val values: MutableMap<String, Any?> = linkedMapOf())
 private data class AnnotatedClass(val name: String, val annotationType: Boolean,
                                   val annotations: MutableList<BinaryAnnotation> = mutableListOf())
@@ -37,7 +40,7 @@ private fun annotationReader(annotation: BinaryAnnotation): AnnotationVisitor =
         }
     }
 
-fun parseLegacyPatchBundle(file: File, patchClassNames: Set<String>? = null): JsonArray {
+private fun legacyPatchMetadata(file: File, selected: Set<String>? = null): Map<String, JsonObject> {
     requireJvmPatchClasses(file)
     val classes = linkedMapOf<String, AnnotatedClass>()
     JarFile(file).use { jar ->
@@ -73,18 +76,17 @@ fun parseLegacyPatchBundle(file: File, patchClassNames: Set<String>? = null): Js
         data.annotations.forEach(::collect)
         return result
     }
+    var selectedUnmarked = false
     val patches = classes.values.filterNot { it.annotationType }.mapNotNull { data ->
         val annotations = flattened(data)
+        if (annotations.none { it.descriptor in legacyPatchMarkers }) {
+            if (selected?.contains(data.name) != true) return@mapNotNull null
+            selectedUnmarked = true
+        }
         val marker = annotations.firstOrNull { it.descriptor == PATCH }
         val name = (marker?.values?.get("name") ?:
             annotations.firstOrNull { it.descriptor == NAME }?.values?.get("name")) as? String
-        // Loaded V3 classes are already selected by the patcher. The standalone
-        // bytecode fallback still needs a metadata marker to exclude helper classes.
-        if (patchClassNames != null) {
-            if (data.name !in patchClassNames) return@mapNotNull null
-        } else if (marker == null && annotations.none { it.descriptor in setOf(NAME, COMPATIBILITY) }) {
-            return@mapNotNull null
-        }
+
         val compatibility = marker ?: annotations.firstOrNull { it.descriptor == COMPATIBILITY }
         val packages = (compatibility?.values?.get("compatiblePackages") as? List<*>).orEmpty()
             .filterIsInstance<BinaryAnnotation>()
@@ -108,15 +110,37 @@ fun parseLegacyPatchBundle(file: File, patchClassNames: Set<String>? = null): Js
             put("options", JsonArray(emptyList()))
         }
     }.toMap()
-    if (patches.isEmpty() && (
-        declaredPatchExportCount(file, "app/revanced/patcher") > 0 ||
-        declaredPatchExportCount(file, "app/morphe/patcher") > 0
-    )) throw IncompletePatchInventory("The legacy annotation reader cannot inspect JVM patch exports")
-    return JsonArray(patches.values.map { patch ->
-        JsonObject(patch + ("dependencies" to JsonArray(patch.getValue("dependencies").jsonArray.map {
-            val className = it.jsonPrimitive.content
-            val label = (patches[className]?.get("name") as? JsonPrimitive)?.contentOrNull
-            JsonPrimitive(label?.takeIf { it.isNotBlank() } ?: className.substringAfterLast('.'))
-        })))
-    })
+    // A partial selection of annotated classes can fall back to the standalone
+    // reader. Only V3 knows about unmarked patches, so keep the union in that case.
+    if (selected != null && (!patches.keys.containsAll(selected) || !selectedUnmarked && patches.keys != selected))
+        throw IncompletePatchInventory("Loader class list does not match the annotated patch inventory")
+    return patches
 }
+
+internal fun legacyInstanceAnnotations(file: File, instances: List<Any>,
+                                       metadata: (Any) -> JsonObject): Map<String, JsonObject> {
+    val annotations = legacyPatchMetadata(file)
+    // An annotation can also depend on a patch with no annotation of its own.
+    val represented = annotations.toMutableMap()
+    for (instance in instances) {
+        val type = instance.javaClass.name
+        val patch = metadata(instance)
+        if (!(patch["name"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()) represented[type] = patch
+    }
+    return annotations.mapValues { (_, patch) -> resolveDependencies(patch, represented) }
+}
+
+fun parseLegacyPatchBundle(file: File, patchClassNames: Set<String>? = null, loader: ClassLoader? = null,
+                           requiredTypes: Set<String> = emptySet()): JsonArray {
+    val patches = legacyPatchMetadata(file, patchClassNames)
+    if (hasUninspectedExports(file, patches.keys, loader, requiredTypes))
+        throw IncompletePatchInventory("The legacy annotation reader cannot inspect JVM patch exports")
+    return JsonArray(patches.values.map { resolveDependencies(it, patches) })
+}
+
+private fun resolveDependencies(patch: JsonObject, patches: Map<String, JsonObject>) =
+    JsonObject(patch + ("dependencies" to JsonArray(patch.getValue("dependencies").jsonArray.map {
+        val className = it.jsonPrimitive.content
+        val label = (patches[className]?.get("name") as? JsonPrimitive)?.contentOrNull
+        JsonPrimitive(label?.takeIf { it.isNotBlank() } ?: className.substringAfterLast('.'))
+    })))

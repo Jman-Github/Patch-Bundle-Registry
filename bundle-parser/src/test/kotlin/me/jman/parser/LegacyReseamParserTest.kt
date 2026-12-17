@@ -18,7 +18,7 @@ class LegacyReseamParserTest {
     private fun artifact(root: File, tampered: Boolean = false, laterSdk: Boolean = false,
                          empty: Boolean = false, unnamedDependency: Boolean = false,
                          oversizedClass: Boolean = false, booleanOption: Boolean = false,
-                         nullableDefault: Boolean = false): File {
+                         nullableDefault: Boolean = false, exitOnce: Boolean = false): File {
         val api = File(root, "src/app/reseam/patch/ReseamPatch.java").apply {
             parentFile.mkdirs()
             writeText("""
@@ -88,6 +88,14 @@ class LegacyReseamParserTest {
                     """.trimIndent())
                     .replace("getType()", "getKind()")
                     .replace("getDefaultString()", "getDefault()")
+            }.let { code ->
+                if (!exitOnce) code else code.replace("getPatch() { return patch; }", """
+                    getPatch() throws java.io.IOException {
+                      if (new java.io.File(${JsonPrimitive(File(root, "first-exit").invariantSeparatorsPath)}).createNewFile())
+                        System.exit(0);
+                      return patch;
+                    }
+                """.trimIndent())
             }.let { code ->
                 if (!unnamedDependency) code else code.replace(
                     "public String getName() { return \"Dependency\"; }",
@@ -180,10 +188,65 @@ class LegacyReseamParserTest {
         } finally { root.deleteRecursively() }
     }
 
-    @Test fun installedParserPassesConfiguredReaderToLegacyWorker() {
-        val root = createTempDirectory("installed-reseam-test-").toFile()
+    @Test fun installedParserPassesConfiguredReaderToLegacyWorker() = checkInstalledParser(exitOnce = false)
+
+    @Test fun legacyWorkerRestartsAfterExitZeroWithoutResponse() = checkInstalledParser(exitOnce = true)
+
+    @Test fun legacyReaderCrashIsRetryable() = checkReaderFailure("raise SystemExit(2)")
+
+    @Test fun legacyReaderEmptyResponseIsRetryable() = checkReaderFailure("raise SystemExit(0)")
+
+    @Test fun missingLegacyReaderIsRetryable() = checkReaderFailure(null)
+
+    @Test fun encryptedManifestIsRejectedByLegacyWorker() {
+        val root = createTempDirectory("reseam-encrypted-").toFile()
         try {
             val file = artifact(root)
+            val bytes = file.readBytes()
+            // First entry is manifest.toml. Set its encryption flag in both headers.
+            val view = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val central = view.getInt(bytes.size - 6)
+            assertEquals(0x02014b50, view.getInt(central))
+            for (offset in listOf(6, central + 8)) bytes[offset] = (bytes[offset].toInt() or 1).toByte()
+            file.writeBytes(bytes)
+            val runtime = RuntimeDefinition("legacy", "Reseam", "reseam-jvm", LEGACY_RESEAM_RUNTIME, emptyList())
+            val result = extractWithRuntime(file, sha256(file), runtime, InstalledRuntime(available = true),
+                WorkerSettings(restart_attempts = 0), System.nanoTime() + 20_000_000_000L)
+            assertTrue(result.terminal, result.toString())
+            assertEquals("runtime_parsing_failure", result.status)
+        } finally { root.deleteRecursively() }
+    }
+
+    private fun checkReaderFailure(script: String?) {
+        val root = createTempDirectory("reseam-reader-").toFile()
+        val config = File(root, "config/patcher-runtimes.json")
+        val key = "catalog.runtime.config"
+        val previous = System.setProperty(key, config.absolutePath)
+        try {
+            val file = artifact(root)
+            val reader = File(root, "scripts/reseam_legacy.py")
+            reader.parentFile.mkdirs()
+            val runtime = RuntimeDefinition("legacy", "Reseam", "reseam-jvm", LEGACY_RESEAM_RUNTIME, emptyList())
+            fun inspect() = extractWithRuntime(file, sha256(file), runtime, InstalledRuntime(available = true),
+                WorkerSettings(restart_attempts = 0), System.nanoTime() + 20_000_000_000L)
+            if (script != null) reader.writeText(script)
+            val failure = inspect()
+            assertFalse(failure.terminal, failure.toString())
+            assertEquals("runtime_initialization_failure", failure.status)
+            File("../scripts/reseam_legacy.py").copyTo(reader, overwrite = true)
+            assertEquals("verified", inspect().status)
+            file.writeText("not a ZIP")
+            assertTrue(inspect().terminal)
+        } finally {
+            if (previous == null) System.clearProperty(key) else System.setProperty(key, previous)
+            root.deleteRecursively()
+        }
+    }
+
+    private fun checkInstalledParser(exitOnce: Boolean) {
+        val root = createTempDirectory("installed-reseam-test-").toFile()
+        try {
+            val file = artifact(root, exitOnce = exitOnce)
             val config = File("../config/patcher-runtimes.json").canonicalFile
             val installed = File(root, "installed.json").apply {
                 writeText("""{"reseam-jvm-legacy":{"available":true}}""")
@@ -202,6 +265,7 @@ class LegacyReseamParserTest {
                 assertTrue(parser.waitFor(30, TimeUnit.SECONDS), "Installed parser timed out")
                 assertEquals(0, parser.exitValue(), log.readText())
                 val result = Json.parseToJsonElement(output.readText()).jsonObject
+                assertEquals(exitOnce, File(root, "first-exit").isFile)
                 assertEquals(JsonPrimitive("verified"), result["status"], result.toString())
                 assertEquals(JsonArray(listOf(JsonPrimitive("Old patch"))), result["patch_names"])
             } finally {

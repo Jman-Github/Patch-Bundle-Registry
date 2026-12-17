@@ -68,13 +68,18 @@ internal fun workerFailure(error: Throwable): Pair<String, String> {
     return status to (cause + (missing?.let { " " + it } ?: "")).take(500)
 }
 
-internal class IncompletePatchInventory(message: String) : IllegalStateException(message)
+internal class IncompletePatchInventory(message: String, val observedInstances: Map<String, Int>? = null) :
+    IllegalStateException(message)
 
 internal fun reportWorkerFailure(output: File, error: Throwable) {
     val (status, cause) = workerFailure(error)
     output.writeText(buildJsonObject {
         put("failure_kind", status)
         put("cause", cause)
+        generateSequence(error) { it.cause }.take(10).filterIsInstance<IncompletePatchInventory>()
+            .firstNotNullOfOrNull { it.observedInstances }?.let { counts ->
+                put("observed_instances", JsonObject(counts.mapValues { JsonPrimitive(it.value) }))
+            }
     }.toString())
     System.err.println("Patcher rejected bundle: " + sanitizedWorkerLog(
         generateSequence(error) { it.cause }.take(8)

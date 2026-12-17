@@ -12,18 +12,19 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.net.URI
-import java.util.jar.JarFile
 
 private const val MORPHE_PATCHER_CLASSPATH_PROPERTY = "morphe.patcher.classpath"
 
-internal fun generateMorphePatchList(downloadUri: URI): JsonArray? {
+internal fun generateMorphePatchList(downloadUri: URI, requiredInstances: Map<String, Int>? = null,
+                                     checkExports: (ClassLoader) -> Unit = {}): JsonArray? {
     val patchesFile = File.createTempFile("morphe-patches", ".mpp")
     return try {
         val classpathFiles = morpheClasspathFiles()
         downloadToFile(downloadUri.toURL(), patchesFile)
         withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = false) { classLoader ->
-            val patches = loadMorphePatchesFromJar(patchesFile, classLoader)
-            completePatchMetadata(patchesFile, classLoader, "app/morphe/patcher", patches, ::convertMorphePatch)
+            checkExports(classLoader)
+            val patches = loadMorphePatchesFromJar(patchesFile, classLoader, classpathFiles)
+            completePatchMetadata(patchesFile, classLoader, "app/morphe/patcher", patches, requiredInstances, ::convertMorphePatch)
         }
     } catch (_: FileNotFoundException) {
         Logger.warning("The patch bundle file was not found.")
@@ -54,30 +55,15 @@ private fun Throwable.describeForLog(): String {
     }
 }
 
-private fun morpheClasspathFiles(): List<File> {
-    val classpathProperty = System.getProperty(MORPHE_PATCHER_CLASSPATH_PROPERTY)
-        ?.takeIf { it.isNotBlank() }
-        ?: throw IllegalStateException("Morphe patcher classpath is not configured.")
-
-    val classpathFiles = classpathProperty
-        .split(File.pathSeparator)
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .map(::File)
-        .filter(File::exists)
-
-    if (classpathFiles.isEmpty()) {
-        throw IllegalStateException("Morphe patcher classpath is empty.")
-    }
-
-    return classpathFiles
-}
+private fun morpheClasspathFiles() =
+    runtimeClasspathFiles(MORPHE_PATCHER_CLASSPATH_PROPERTY, "Morphe patcher classpath")
 
 private fun loadMorphePatchesFromJar(
     patchesFile: File,
-    morpheClassLoader: ClassLoader
+    morpheClassLoader: ClassLoader,
+    classpathFiles: List<File>
 ): List<Any> {
-    val loadMethod = findMorpheLoadMethod(morpheClassLoader)
+    val loadMethod = findMorpheLoadMethod(morpheClassLoader, classpathFiles)
     val patches = try {
         loadMethod.invoke(null, setOf(patchesFile))
     } catch (e: InvocationTargetException) {
@@ -99,8 +85,8 @@ private fun loadMorphePatchesFromJar(
     return loaded
 }
 
-private fun findMorpheLoadMethod(classLoader: ClassLoader): Method {
-    val candidateClasses = morpheLoaderClasses(classLoader)
+private fun findMorpheLoadMethod(classLoader: ClassLoader, classpathFiles: List<File>): Method {
+    val candidateClasses = loadClassesFromPackage(classLoader, classpathFiles, "app/morphe/patcher/patch/")
 
     return candidateClasses.asSequence()
         .flatMap { it.methods.asSequence() }
@@ -110,33 +96,6 @@ private fun findMorpheLoadMethod(classLoader: ClassLoader): Method {
                 method.parameterCount == 1
         }
         ?: throw NoSuchMethodException("loadPatchesFromJar(Set<File>) not found in Morphe patcher runtime.")
-}
-
-private fun morpheLoaderClasses(classLoader: ClassLoader): List<Class<*>> {
-    val classpathFiles = morpheClasspathFiles()
-
-    return classpathFiles.flatMap { jarFile ->
-        if (!jarFile.extension.equals("jar", ignoreCase = true)) {
-            return@flatMap emptyList()
-        }
-
-        JarFile(jarFile).use { jar ->
-            jar.entries().toList()
-                .filter { entry ->
-                    entry.name.startsWith("app/morphe/patcher/patch/") &&
-                        entry.name.endsWith(".class") &&
-                        !entry.name.startsWith("META-INF/")
-                }
-                .mapNotNull { entry ->
-                    val className = entry.name.substringBeforeLast('.').replace('/', '.')
-                    try {
-                        classLoader.loadClass(className)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                }
-        }
-    }
 }
 
 private fun retainNamedPatch(candidate: Any?): Any? {

@@ -330,6 +330,8 @@ class HistoricalQueueTest {
             marker.writeText(Json.encodeToString(record.copy(completeness_version = 4)))
             assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
             marker.writeText(Json.encodeToString(record.copy(completeness_version = 5)))
+            assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
+            marker.writeText(Json.encodeToString(record.copy(completeness_version = AUDITED_EXPORT_COMPLETENESS)))
             assertEquals(emptyList(), historicalCandidates(directory, 1, "runtime"))
         } finally { directory.deleteRecursively() }
     }
@@ -348,12 +350,14 @@ class HistoricalQueueTest {
             }
             val legacy = "app.revanced:revanced-patcher:21.1.0-dev.5"
             assertEquals(listOf(folder), candidates(legacy, 4))
-            assertEquals(emptyList(), candidates(legacy, 5))
+            assertEquals(listOf(folder), candidates(legacy, 5))
+            assertEquals(emptyList(), candidates(legacy, AUDITED_EXPORT_COMPLETENESS))
             val modern = "app.revanced:patcher-jvm:22.1.0-dev.1"
             assertEquals(listOf(folder), candidates(legacy, 3))
             assertEquals(emptyList(), candidates(modern, 3))
             assertEquals(listOf(folder), candidates(modern, 4))
-            assertEquals(emptyList(), candidates(modern, 5))
+            assertEquals(listOf(folder), candidates(modern, 5))
+            assertEquals(emptyList(), candidates(modern, AUDITED_EXPORT_COMPLETENESS))
         } finally { directory.deleteRecursively() }
     }
 

@@ -7,19 +7,26 @@ import re
 import sys
 import tomllib
 import zipfile
+import zlib
 
 MAX_CONTAINER_BYTES = 128 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 CHUNK_SIZE = 65536
 
 
-def _read_bounded(archive, name, limit, budget):
+def _open_entry(archive, name):
     try:
-        stream_cm = archive.open(name)
+        entry = archive.getinfo(name)
     except KeyError as exc:
         raise ValueError(f"Missing Reseam archive entry: {name}") from exc
+    if entry.flag_bits & 1:
+        raise ValueError("Encrypted Reseam archive entry")
+    return archive.open(entry)
+
+
+def _read_bounded(archive, name, limit, budget):
     chunks = bytearray()
-    with stream_cm as stream:
+    with _open_entry(archive, name) as stream:
         while True:
             chunk = stream.read(CHUNK_SIZE)
             if not chunk:
@@ -32,12 +39,8 @@ def _read_bounded(archive, name, limit, budget):
 
 
 def _sha256_bounded(archive, name, budget):
-    try:
-        stream_cm = archive.open(name)
-    except KeyError as exc:
-        raise ValueError(f"Missing Reseam archive entry: {name}") from exc
     digest = hashlib.sha256()
-    with stream_cm as stream:
+    with _open_entry(archive, name) as stream:
         while True:
             chunk = stream.read(CHUNK_SIZE)
             if not chunk:
@@ -60,7 +63,7 @@ def inspect_manifest(path):
         manifest = _read_bounded(archive, "manifest.toml", MAX_MANIFEST_BYTES, budget)
         document = tomllib.loads(manifest.decode("utf-8"))
         bundle = document["bundle"]
-        if bundle.get("format_version") != 1:
+        if not isinstance(bundle, dict) or bundle.get("format_version") != 1:
             raise ValueError("Unsupported legacy Reseam container")
         publisher = {key: bundle[key] for key in ("name", "author", "description")}
         if not all(isinstance(value, str) for value in publisher.values()):
@@ -99,4 +102,12 @@ def inspect_manifest(path):
 
 
 if __name__ == "__main__":
-    print(json.dumps(inspect_manifest(sys.argv[1])))
+    path = sys.argv[1]
+    try:
+        header = inspect_manifest(path)
+    except (ValueError, KeyError, zipfile.BadZipFile, NotImplementedError, EOFError, zlib.error):
+        # Only a confirmed container error should pause this digest. A failed
+        # launch, read error or crash must not look like a validation result.
+        print(json.dumps({"failure_kind": "invalid_container"}))
+        sys.exit(2)
+    print(json.dumps(header))

@@ -73,7 +73,8 @@ class ExtractionCacheTest {
                 bundle_type = family, completeness_version = 4)
             assertNotNull(ExtractionCache.readAndSeed(family, record, bytes))
             assertNull(ExtractionCache.get(family, hash, force = false))
-            ExtractionCache.readAndSeed(family, record.copy(completeness_version = 5), bytes)
+            assertTrue(hasCurrentPatchCompleteness(family, old, 5, record.runtime))
+            ExtractionCache.readAndSeed(family, record.copy(completeness_version = AUDITED_EXPORT_COMPLETENESS), bytes)
             assertEquals(old, ExtractionCache.get(family, hash, force = false)?.patches)
         }
     }
@@ -129,14 +130,14 @@ class ExtractionCacheTest {
             File(folder, "demo-stable-patches-bundle.json").writeText(
                 """{"version":"v1","download_url":"$url","bundle_type":"$family"}""")
             File(folder, "demo-stable-patches-list.json").writeBytes(bytes)
-            for (version in listOf(4, 5)) {
+            for (version in listOf(4, 5, 6)) {
                 ExtractionCache.clear()
                 val record = ExtractionRecord("v1", url, "verified", file_hash = hash, runtime = "test:runtime:1",
                     patch_list_hash = sha256(bytes), bundle_type = family, completeness_version = version)
                 File(folder, "demo-stable-extraction.json").writeText(Json.encodeToString(record))
                 assertEquals(inventory, ExtractionCache.readAndSeed(family, record, bytes)?.patches)
-                assertEquals(version == 5, ExtractionCache.get(family, hash, force = false) != null, family)
-                assertEquals(if (version == 4) listOf(folder) else emptyList(), historicalCandidates(root, 1, "test"), family)
+                assertEquals(version == 6, ExtractionCache.get(family, hash, force = false) != null, family)
+                assertEquals(if (version < 6) listOf(folder) else emptyList(), historicalCandidates(root, 1, "test"), family)
             }
         }
     }
@@ -242,7 +243,7 @@ class ExtractionCacheTest {
         proof.writeText(Json.encodeToString(record))
         list.writeBytes(bytes)
         processBundle(folder, extract = { _, _ ->
-            RuntimeResult(empty, "verified", hash, "test:runtime:1", completenessVersion = 5)
+            RuntimeResult(empty, "verified", hash, "test:runtime:1", completenessVersion = AUDITED_EXPORT_COMPLETENESS)
         })
         assertEquals(empty, decodePatchList(list.readBytes())?.patches)
         assertEquals(sha256(list), readExtractionRecord(proof)?.patch_list_hash)
@@ -366,17 +367,17 @@ class ExtractionCacheTest {
                 assertEquals(cached, ordinaryLookup())
             }
 
-            ExtractionCache.put(family, cached.copy(patches = patches, completenessVersion = 5))
+            ExtractionCache.put(family, cached.copy(patches = patches, completenessVersion = AUDITED_EXPORT_COMPLETENESS))
             // Another source audited the same bytes before this URI requested an audit.
-            assertEquals(5, ordinaryLookup().completenessVersion)
+            assertEquals(AUDITED_EXPORT_COMPLETENESS, ordinaryLookup().completenessVersion)
             assertEquals(patches, ordinaryLookup().patches)
             processBundle(folder, fallback = { _, _ -> null })
             val audited = assertNotNull(readExtractionRecord(proof))
-            assertEquals(5, audited.completeness_version)
+            assertEquals(AUDITED_EXPORT_COMPLETENESS, audited.completeness_version)
             assertEquals(sha256(list), audited.patch_list_hash)
             assertEquals(patches, decodePatchList(list.readBytes())?.patches)
             assertTrue(historicalCandidates(root, 1, runtimeFingerprint()).isEmpty())
-            assertEquals(5, ordinaryLookup().completenessVersion)
+            assertEquals(AUDITED_EXPORT_COMPLETENESS, ordinaryLookup().completenessVersion)
             assertNull(extractWithRuntimes(artifact.toURI(), false, force = true, providerDigest = digest).patches)
         }
     }
@@ -405,13 +406,21 @@ class ExtractionCacheTest {
             assertEquals(5, retry.completeness_version)
             assertEquals(sha256(saved), retry.retained_audit_list_hash)
             assertContentEquals(saved, list.readBytes())
+
+            val embedded = EmbeddedPatchMetadata("v1", shorter)
+            val failed = refresh(RuntimeResult(null, "runtime_initialization_failure", hash,
+                embeddedMetadata = listOf(embedded)))
+            assertEquals("runtime_initialization_failure", failed.status)
+            assertEquals(5, failed.completeness_version)
+            assertNull(failed.fallback_patch_count)
+            assertContentEquals(saved, list.readBytes())
         }
     }
 
     @Test fun olderCheckpointCannotDisplaceAnAuditedResult() = isolated { root ->
         val artifact = File(root, "bundle.rvp").apply { writeText("not a patch archive") }
         val hash = sha256(artifact)
-        with(StoredInventory(root, version = 5, digest = hash, url = artifact.toURI().toString(), original = hash)) {
+        with(StoredInventory(root, version = AUDITED_EXPORT_COMPLETENESS, digest = hash, url = artifact.toURI().toString(), original = hash)) {
             val family = "ReVanced:v22"
             val audited = assertNotNull(readExtractionRecord(proof))
             val old = Json.encodeToString(LocalPatchesFile("v1", shorter, PATCH_METADATA_SCHEMA_VERSION)).toByteArray()
@@ -426,10 +435,10 @@ class ExtractionCacheTest {
             proof.writeText(Json.encodeToString(audited))
             ExtractionCache.readAndSeed(family, audited, bytes)
             ExtractionCache.readAndSeed(family, legacy, old)
-            assertEquals(5, ExtractionCache.get(family, hash, force = false)?.completenessVersion)
+            assertEquals(AUDITED_EXPORT_COMPLETENESS, ExtractionCache.get(family, hash, force = false)?.completenessVersion)
 
             processBundle(folder, fallback = { _, _ -> null })
-            assertEquals(5, readExtractionRecord(proof)?.completeness_version)
+            assertEquals(AUDITED_EXPORT_COMPLETENESS, readExtractionRecord(proof)?.completeness_version)
             assertEquals(decodePatchList(bytes)?.patches, decodePatchList(list.readBytes())?.patches)
         }
     }
@@ -1166,7 +1175,9 @@ class ExtractionCacheTest {
             assertNull(seed(legacy, version))
             if (version == 4) assertNull(seed(modern, version)) else assertNotNull(seed(modern, version))
         }
-        assertNotNull(seed(legacy, 5))
+        assertTrue(hasCurrentPatchCompleteness(family, inventory, 5, legacy))
+        assertNull(seed(legacy, 5))
+        assertNotNull(seed(legacy, AUDITED_EXPORT_COMPLETENESS))
         assertNotNull(seed(legacy, 3, """{"name":"versionCode","key":"versionCode","title":"Version code"}"""))
     }
 

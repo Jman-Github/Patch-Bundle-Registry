@@ -12,7 +12,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 
 private const val EMPTY_JVM_COMPLETENESS = 2
-internal const val AUDITED_EXPORT_COMPLETENESS = 5
+internal const val AUDITED_EXPORT_COMPLETENESS = 6
 private val exportFamilies = setOf("Morphe:V1", "ReVanced:v21", "ReVanced:v22")
 
 private val primitiveArrayTypes = setOf(
@@ -41,10 +41,11 @@ private fun hasNamedJvmExports(family: String, patches: JsonArray): Boolean =
         !((it as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
     }
 
-// Only v4 could pair a missing named export with a different, identical static export.
-// Recheck those proofs through the extraction queue without unpublishing stored lists.
+// V4 could pair a missing named export with another identical export. V5 could
+// miss runtime-specific subtypes or record a named singleton as an unnamed helper,
+// even in lists with no public patches. Recheck once without deleting stored lists.
 internal fun needsExportAudit(family: String, patches: JsonArray, version: Int): Boolean =
-    version == 4 && hasNamedJvmExports(family, patches)
+    (version == 4 && hasNamedJvmExports(family, patches)) || (version == 5 && family in exportFamilies)
 
 private fun hasLegacyOptionMetadata(family: String, patches: JsonArray, runtime: String?): Boolean {
     val morphe = family == "Morphe:V1"
@@ -142,8 +143,8 @@ internal fun ExtractionRecord.inventoryBinding(
     // A retry preserves the audit version for empty JVM lists, but not for named lists.
     val requireAuditedExports = when {
         embeddedCount != null -> false
-        completeness >= AUDITED_EXPORT_COMPLETENESS -> bundle.family in exportFamilies
-        !direct -> hasNamedJvmExports(bundle.family, list.patches)
+        completeness >= 5 -> bundle.family in exportFamilies
+        !direct -> bundle.family in exportFamilies && list.patches.isNotEmpty()
         else -> needsExportAudit(bundle.family, list.patches, completeness)
     }
     // Failed inspections usually lack a runtime, even when the original list had one.
@@ -218,12 +219,12 @@ internal fun decodePatchList(bytes: ByteArray): LocalPatchesFile? = try {
 /** Successful metadata remains owned by its source's existing checkpoint files. */
 internal object ExtractionCache {
     private val results = RuntimeResultCache()
-    private val locks = Array(64) { Any() }
+    private val locks = Array(64) { java.util.concurrent.locks.ReentrantLock() }
     private fun key(family: String, hash: String) =
         "$family:$hash:${PATCH_METADATA_SCHEMA_VERSION}:${runtimeConfigHash()}"
 
-    fun <T> withArtifact(family: String, hash: String, action: () -> T): T =
-        synchronized(locks[Math.floorMod(key(family, hash).hashCode(), locks.size)]) { action() }
+    fun <T> withArtifact(family: String, hash: String, deadline: Long? = null, action: () -> T): T =
+        locks[Math.floorMod(key(family, hash).hashCode(), locks.size)].withDeadline(deadline, action)
 
     fun get(family: String, hash: String,
             force: Boolean = System.getenv("CATALOG_FORCE") == "true"): RuntimeResult? =

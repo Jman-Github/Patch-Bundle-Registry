@@ -219,9 +219,9 @@ class ReseamPatchParserTest {
         val runtimes = selectRuntimes(config, "Reseam", null)
         val native = runtimes.first()
         assertEquals("reseam", native.loader)
-        assertEquals("app.reseam:reseam:1.4.1", native.coordinate)
+        assertEquals("app.reseam:reseam:1.6.0", native.coordinate)
         assertEquals(setOf("linux-x64", "windows-x64"), native.executables.keys)
-        for (version in listOf("1.4.1", "1.4.0")) {
+        for (version in listOf("1.6.0", "1.5.0", "1.4.1", "1.4.0")) {
             val selected = selectRuntimes(config, "Reseam", version)
             assertEquals("app.reseam:reseam:$version", selected.first().coordinate)
             assertEquals(selected.first(), prioritizeReseamEngine(runtimes, version).first())

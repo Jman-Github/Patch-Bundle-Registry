@@ -1,5 +1,9 @@
 import hashlib
+import json
+import subprocess
+import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +24,42 @@ def container(tmp_path, *, payload=b"jar", format_version=1, expected=None):
         archive.writestr("manifest.sig", b"s" * 64)
         archive.writestr("patches.jar", payload)
     return path
+
+
+def run_reader(path):
+    # The interpreter and script are fixed. Only the local test fixture varies.
+    return subprocess.run(  # noqa: S603
+        [sys.executable, Path(__file__).parents[1] / "scripts/reseam_legacy.py", path],
+        capture_output=True, text=True, timeout=10,
+    )
+
+
+def test_reader_distinguishes_rejected_container_from_missing_file(tmp_path):
+    path = container(tmp_path, expected="a" * 64)
+    rejected = run_reader(path)
+    assert rejected.returncode == 2
+    assert json.loads(rejected.stdout) == {"failure_kind": "invalid_container"}
+    path.unlink()
+    missing = run_reader(path)
+    assert missing.returncode != 0
+    assert not missing.stdout
+
+
+@pytest.mark.parametrize("entry", ["manifest.toml", "patches.jar"])
+@pytest.mark.parametrize("field,value", [("flags", 1), ("compression", 99)])
+def test_reader_rejects_unsupported_zip_entries(tmp_path, entry, field, value):
+    path = container(tmp_path)
+    data = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as archive:
+        local = archive.getinfo(entry).header_offset
+    central = data.index(entry.encode(), data.index(b"PK\x01\x02")) - 46
+    assert data[central:central + 4] == b"PK\x01\x02"
+    for offset in (local + 6, central + 8):
+        data[offset + (2 if field == "compression" else 0)] = value
+    path.write_bytes(data)
+    rejected = run_reader(path)
+    assert rejected.returncode == 2, rejected.stderr
+    assert json.loads(rejected.stdout) == {"failure_kind": "invalid_container"}
 
 
 def test_container_reader_preserves_signed_manifest_and_publisher(tmp_path):

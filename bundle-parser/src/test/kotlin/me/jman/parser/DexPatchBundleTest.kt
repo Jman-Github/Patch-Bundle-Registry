@@ -15,11 +15,13 @@ import kotlinx.serialization.json.*
 import org.objectweb.asm.*
 
 class DexPatchBundleTest {
-    private fun dex(root: File, name: String, patch: Boolean, stringToken: Boolean = false): File {
+    private fun dex(root: File, name: String, patch: Boolean, stringToken: Boolean = false,
+                    annotation: String? = null): File {
         val source = File(root, "$name.smali").apply {
             writeText("""
                 .class public Lfixture/$name;
                 .super Ljava/lang/Object;
+                ${if (annotation == null) "" else ".annotation runtime Lfixture/$annotation;\n.end annotation"}
                 ${if (stringToken) ".field public static final token:Ljava/lang/String; = \"Ljava/util/Object;\"" else ""}
                 ${if (patch) """
                 .annotation runtime Lapp/revanced/patcher/patch/annotation/Patch;
@@ -76,6 +78,46 @@ class DexPatchBundleTest {
             patchMetadataSignature(classWithPatchDependencies(emptyList(), intArrayOf(2, 1))))
     }
 
+    @Test fun hybridJvmOnlyIndirectAnnotationIsAConflict() = checkHybridAnnotation("Alias", null)
+
+    @Test fun hybridDexOnlyIndirectAnnotationIsAConflict() = checkHybridAnnotation(null, "Alias")
+
+    @Test fun hybridMatchingIndirectAnnotationsAreAccepted() = checkHybridAnnotation("Alias", "Alias")
+
+    @Test fun hybridUnrelatedAnnotationsDoNotAffectTheInventory() = checkHybridAnnotation("Helper", null)
+
+    @Test fun hybridUnrelatedPatcherMetadataIsNotAPatch() = checkHybridAnnotation("BuildHelper", null)
+
+    private fun checkHybridAnnotation(jvm: String?, dexAlias: String?) {
+        val root = createTempDirectory("hybrid-annotation-").toFile()
+        fun definition(name: String, vararg annotations: String) = ClassWriter(0).apply {
+            val flags = if (name == "Overlap") 0 else Opcodes.ACC_ANNOTATION or Opcodes.ACC_INTERFACE or Opcodes.ACC_ABSTRACT
+            visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC or flags, "fixture/$name", null, "java/lang/Object", null)
+            for (descriptor in annotations) visitAnnotation(descriptor, true).apply {
+                if (descriptor.endsWith("/Name;")) visit("name", "Indirect patch")
+                visitEnd()
+            }
+            visitEnd()
+        }.toByteArray()
+        try {
+            val file = archive(File(root, "hybrid.jar"), mapOf(
+                "fixture/Metadata.class" to definition("Metadata", "Lfixture/Alias;", "Lapp/revanced/patcher/annotation/Name;"),
+                "fixture/Alias.class" to definition("Alias", "Lfixture/Metadata;"),
+                "fixture/Helper.class" to definition("Helper", "Lfixture/Helper;"),
+                "fixture/BuildHelper.class" to definition("BuildHelper", "Lvendor/patcher/BuildInfo;"),
+                "fixture/Overlap.class" to definition("Overlap", *listOfNotNull(jvm?.let { "Lfixture/$it;" }).toTypedArray()),
+                "classes.dex" to dex(root, "Overlap", false, annotation = dexAlias).readBytes(),
+                "classes2.dex" to dex(root, "Independent", true).readBytes()))
+            fun inspect() = jvmInspectionArtifact(file, File(root, "out"))
+            if ((jvm == "Alias") != (dexAlias == "Alias")) {
+                assertFailsWith<IncompletePatchInventory> { inspect() }
+            } else {
+                val names = parseLegacyPatchBundle(inspect()).map { it.jsonObject.getValue("name").jsonPrimitive.content }
+                assertEquals(if (jvm == "Alias") listOf("DEX patch", "Indirect patch") else listOf("DEX patch"), names.sorted())
+            }
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun overlappingJvmAndDexClassShapesMustMatch() {
         fun defined(superName: String, interfaces: Array<String> = emptyArray()): ByteArray = ClassWriter(0).apply {
             visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "fixture/Shape", null, superName, interfaces)
@@ -108,12 +150,12 @@ class DexPatchBundleTest {
             val dex = archive(File(root, "dex.jar"), shared +
                 ("fixture/Owner.class" to owner("ResourcePatch")))
             val namespace = "app/revanced/patcher"
-            val jvmExports = declaredPatchExportSignatures(jvm, namespace)
-            val dexExports = declaredPatchExportSignatures(dex, namespace)
+            val overlaps = setOf("fixture/Owner.class")
             assertEquals(1, declaredPatchExportCount(jvm, namespace))
-            assertNotEquals(jvmExports, dexExports)
-            assertTrue(jvmExports.getValue("fixture/Owner.class").single().contains("BytecodePatch"))
-            assertTrue(dexExports.getValue("fixture/Owner.class").single().contains("ResourcePatch"))
+            assertEquals(1, declaredPatchExportCount(dex, namespace))
+            assertTrue(dexExports(jvm, jvm, overlaps).accepts(namespace))
+            assertFalse(dexExports(jvm, dex, overlaps).accepts(namespace))
+            assertFalse(dexExports(dex, jvm, overlaps).accepts(namespace))
         } finally { root.deleteRecursively() }
     }
 
@@ -129,6 +171,124 @@ class DexPatchBundleTest {
             val input = archive(File(root, "broken.mpp"), mapOf("classes.dex" to bytes))
             assertFailsWith<IncompletePatchInventory> {
                 jvmInspectionArtifact(input, File(root, "work"))
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun malformedDexStringIsAnArchiveRejection() {
+        val root = createTempDirectory("dex-encoding-").toFile()
+        try {
+            val bytes = dex(root, "Broken", true).readBytes()
+            val name = "Lfixture/Broken;".encodeToByteArray()
+            val offset = (0..bytes.size - name.size).first { bytes.copyOfRange(it, it + name.size).contentEquals(name) }
+            bytes[offset] = 0xff.toByte()
+            val input = archive(File(root, "broken.mpp"), mapOf("classes.dex" to bytes))
+            val output = File(root, "failure.json")
+            val worker = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").absolutePath,
+                "-cp", File("build/install/bundle-parser/lib/*").absolutePath, "me.jman.parser.MainKt",
+                "--prepare-dex", "Morphe:V1", input.path, output.path)
+                .restrictWorkerEnvironment().redirectErrorStream(true).redirectOutput(File(root, "worker.log")).start()
+            try {
+                assertTrue(worker.waitFor(30, java.util.concurrent.TimeUnit.SECONDS))
+                assertContains(output.readText(), "UTFDataFormatException")
+                assertEquals(2, worker.exitValue())
+            } finally { if (worker.isAlive) worker.destroyForcibly() }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun overlappingMethodsStillRequireValidInvokeRegisters() = checkInvokes(overlap = true)
+
+    @Test fun translatedMethodsRequireValidInvokeRegisters() = checkInvokes(overlap = false)
+
+    @Test fun overlappingMethodsRejectInvalidMethodIndexes() = checkInvokes(overlap = true, badIndex = true)
+
+    @Test fun translatedMethodsRejectInvalidMethodIndexes() = checkInvokes(overlap = false, badIndex = true)
+
+    @Test fun overlappingSwitchRequiresValidTargets() = checkSwitch(overlap = true)
+
+    @Test fun translatedSwitchRequiresValidTargets() = checkSwitch(overlap = false)
+
+    @Test fun overlappingSwitchRequiresMatchingPayload() = checkSwitch(overlap = true, secondKey = 3)
+
+    @Test fun translatedSwitchRequiresMatchingPayload() = checkSwitch(overlap = false, secondKey = 3)
+
+    private fun checkSwitch(overlap: Boolean, secondKey: Int = 2) {
+        val root = createTempDirectory("dex-switch-").toFile()
+        try {
+            val source = File(root, "Helper.smali").apply { writeText("""
+                .class public Lfixture/Helper;
+                .super Ljava/lang/Object;
+                .method public static choose(I)V
+                    .registers 1
+                    sparse-switch p0, :table
+                    :done
+                    return-void
+                    :table
+                    .sparse-switch
+                        0x1 -> :done
+                        0x$secondKey -> :done
+                    .end sparse-switch
+                .end method
+            """.trimIndent()) }
+            val target = File(root, "helper.dex")
+            assertTrue(Smali.assemble(SmaliOptions().apply { outputDexFile = target.path }, source.path))
+            val bytes = target.readBytes()
+            val entries = mutableMapOf("classes.dex" to dex(root, "Patch", true).readBytes(), "classes2.dex" to bytes)
+            if (overlap) entries["fixture/Helper.class"] = jvmClass("Helper")
+            fun inspect(name: String) = jvmInspectionArtifact(archive(File(root, "$name.mpp"), entries), File(root, name))
+            inspect("valid")
+            // Keep the sparse payload but change the opcode to packed-switch.
+            // With key 3 even the wrongly decoded targets point to a valid label.
+            val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val offset = (0..bytes.size - 10 step 2).single {
+                data.getShort(it).toInt() == 0x2c && data.getInt(it + 2) == 4 && data.getShort(it + 8).toInt() == 0x200
+            }
+            bytes[offset] = 0x2b
+            assertFailsWith<IncompletePatchInventory> { inspect("broken") }
+        } finally { root.deleteRecursively() }
+    }
+
+    private fun checkInvokes(overlap: Boolean, badIndex: Boolean = false) {
+        val root = createTempDirectory("dex-invoke-").toFile()
+        try {
+            val patch = dex(root, "Patch", true).readBytes()
+            fun inspect(name: String, invocation: String) {
+                val source = File(root, "Helper.smali").apply { writeText("""
+                    .class public Lfixture/Helper;
+                    .super Ljava/lang/Object;
+                    .method public static example(J)V
+                        .registers 2
+                        $invocation
+                        return-void
+                    .end method
+                """.trimIndent()) }
+                val target = File(root, "$name.dex")
+                assertTrue(Smali.assemble(SmaliOptions().apply { outputDexFile = target.path }, source.path))
+                val bytes = target.readBytes()
+                if (name == "bad-index") {
+                    // invoke-static/range {v0 .. v1}, method@BBBB followed by return-void.
+                    val code = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val offset = (0..bytes.size - 8 step 2).single {
+                        code.getShort(it).toInt() == 0x0277 && code.getInt(it + 4) == 0x000e0000
+                    }
+                    code.putShort(offset + 2, -1)
+                }
+                val entries = mutableMapOf("classes.dex" to patch, "classes2.dex" to bytes)
+                if (overlap) entries["fixture/Helper.class"] = jvmClass("Helper")
+                val input = archive(File(root, "$name.mpp"), entries)
+                jvmInspectionArtifact(input, File(root, name))
+            }
+            val wide = "invoke-static/range {p0 .. p1}, Ljava/lang/Long;->toString(J)Ljava/lang/String;"
+            inspect("valid", wide)
+            if (badIndex) {
+                assertFailsWith<IncompletePatchInventory> { inspect("bad-index", wide) }
+                return
+            }
+            assertFailsWith<IncompletePatchInventory> {
+                inspect("missing", "invoke-static {}, Ljava/lang/Integer;->toString(I)Ljava/lang/String;")
+            }
+            assertFailsWith<IncompletePatchInventory> {
+                inspect("short", "invoke-static {p0}, Ljava/lang/Long;->toString(J)Ljava/lang/String;")
             }
         } finally { root.deleteRecursively() }
     }
@@ -185,8 +345,25 @@ class DexPatchBundleTest {
             val hash = sha256(input)
             val converted = jvmInspectionArtifact(input, File(root, "converted"))
             assertEquals(hash, sha256(input))
+            // Only classes without JVM originals need executable DEX bodies.
+            JarFile(File(root, "converted/translated.jar")).use { jar ->
+                fun hasCode(name: String): Boolean {
+                    var code = false
+                    ClassReader(jar.getInputStream(jar.getJarEntry("fixture/$name.class"))).accept(
+                        object : ClassVisitor(Opcodes.ASM9) {
+                            override fun visitMethod(access: Int, name: String, descriptor: String,
+                                                     signature: String?, exceptions: Array<out String>?) =
+                                object : MethodVisitor(Opcodes.ASM9) {
+                                    override fun visitCode() { code = true }
+                                }
+                        }, 0)
+                    return code
+                }
+                assertTrue(hasCode("Patch"))
+                assertFalse(hasCode("Helper"))
+            }
             JarFile(converted).use { jar ->
-                assertNotNull(jar.getJarEntry("fixture/Helper.class"))
+                assertContentEquals(jvmClass("Helper"), jar.getInputStream(jar.getJarEntry("fixture/Helper.class")).readBytes())
                 assertNotNull(jar.getJarEntry("fixture/Patch.class"))
                 assertNull(jar.getJarEntry("fixture/Unapproved.class"))
                 assertContentEquals(unrelatedDex,

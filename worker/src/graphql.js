@@ -10,6 +10,7 @@ import site from "../../config/site.json" with {type:"json"};
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createPostgresMatcher } from "./postgres-regex.js";
 import { mergeJobs } from "./jobs.js";
+import { bundlePageKey, queryKey } from "./d1-catalog.js";
 import { createPostgresComparator } from "../../shared/postgres-collation.js";
 import { streamArguments, streamBatch } from "./streaming.js";
 import { CatalogError, checkPatchShardCount, compareValues, configureAggregateMatcher, configureCaseFolder, configureRegexMatcher, configureTextComparator, filterResult, isPublicPatch, matches, packagePages, pagination, selectRows, sortKeys } from "../../shared/catalog.js";
@@ -348,15 +349,15 @@ configureAggregateMatcher((rows, condition) => {
   });
   return results.includes(false) ? false : results.includes(null) ? null : true;
 });
-function excludedByDirectives(node, variables) {
+function selectionDirectives(node, variables) {
+  let skip = false, include = true;
   for (const directive of node.directives ?? []) {
     const condition = directive.arguments?.find(arg => arg.name.value === "if");
     if (!condition) continue;
-    const enabled = valueFromASTUntyped(condition.value, variables);
-    if ((directive.name.value === "skip" && enabled === true) ||
-        (directive.name.value === "include" && enabled === false)) return true;
+    if (directive.name.value === "skip") skip = valueFromASTUntyped(condition.value, variables);
+    if (directive.name.value === "include") include = valueFromASTUntyped(condition.value, variables);
   }
-  return false;
+  return {skip, include};
 }
 // Plan exactly the fields charged to this operation. The same fragment can be
 // reached under different roots, with different visibility and list multipliers.
@@ -364,6 +365,7 @@ function checkedOperationFields(document, operation, variables, rootSizes = {}) 
   const fragments = new Map(document.definitions.filter(d => d.kind === "FragmentDefinition")
     .map(d => [d.name.value, d]));
   const fields = [];
+  let invalidDirective = false;
   let cost = 0;
   const typeLists = new Set(["fields", "inputFields", "interfaces", "possibleTypes", "enumValues"]);
   function walk(set, depth, multiplier, parentType, stack = new Set(), context = {}) {
@@ -373,7 +375,14 @@ function checkedOperationFields(document, operation, variables, rootSizes = {}) 
     if (depth > (introspectionType ? 24 : 8))
       throw new CatalogError("GraphQL depth exceeds 8");
     for (const node of set.selections) {
-      if (excludedByDirectives(node, variables)) continue;
+      // GraphQL evaluates @skip first, regardless of the written order. A true
+      // skip suppresses @include, but a false include cannot hide an invalid skip.
+      if (node.directives?.length) {
+        const {skip, include} = selectionDirectives(node, variables);
+        if (skip === true) continue;
+        if (skip == null || include == null) invalidDirective = true;
+        if (include === false) continue;
+      }
       if (node.kind === "FragmentSpread") {
         if (stack.has(node.name.value)) throw new CatalogError("Cyclic GraphQL fragment");
         walk(fragments.get(node.name.value)?.selectionSet, depth, multiplier, parentType,
@@ -415,7 +424,7 @@ function checkedOperationFields(document, operation, variables, rootSizes = {}) 
   }
   walk(operation.selectionSet, 1, 1,
     operation.operation === "subscription" ? schema.getSubscriptionType() : schema.getQueryType());
-  return fields;
+  return {fields, invalidDirective};
 }
 
 function needsBundleDescriptions(fields, variables) {
@@ -497,7 +506,7 @@ async function executeQuery(catalog, payload, options) {
   }
   const variables = getVariableValues(schema, operation.variableDefinitions ?? [], payload.variables ?? {});
   if (variables.errors) return { errors: variables.errors.map(e => ({ message: e.message })) };
-  const fields = checkedOperationFields(document, operation, variables.coerced);
+  const {fields, invalidDirective} = checkedOperationFields(document, operation, variables.coerced);
   const live = fields.some(({node}) => node.name.value === "refresh_jobs" || node.name.value === "refresh_jobs_by_pk");
   if (operation.operation === "query" && !live) options.onCacheableQuery?.();
   // Compatibility lookups, scans and visibility checks share one budget across aliases.
@@ -513,7 +522,8 @@ async function executeQuery(catalog, payload, options) {
     const usesCounts = fields.some(({node, root}) => !root.name.value.startsWith("historical_") &&
       (node.name.value === "patch_count" || node.arguments?.some(arg =>
         usesPatchCount(valueFromASTUntyped(arg.value, variables.coerced)))));
-    const planned = await catalog.graph(schema, document, fields, variables.coerced, payload, aggregate, chargeShards, usesCounts);
+    const planned = await catalog.graph(schema, document, fields, variables.coerced, payload, aggregate, chargeShards,
+      usesCounts, invalidDirective);
     if (planned) return planned;
   }
   const needsPackageLinks = fields.some(({node}) => node.name.value.startsWith("patch_package") ||
@@ -989,8 +999,15 @@ async function executeQuery(catalog, payload, options) {
     if (args.distinct_on?.includes("patch_count")) await checkCounts(rows);
     return rows;
   }
-  async function selected(rows, args) {
-    return args.limit === 0 ? [] : selectRows(await prepared(rows, args), args).data;
+  async function selected(rows, args, pages) {
+    if (args.limit === 0) return [];
+    // Each alias must finish its own relationship reads, even for empty order
+    // elements. Only share the synchronous filter and sort of a prepared page.
+    const ready = await prepared(rows, args);
+    if (!pages) return selectRows(ready, args).data;
+    const key = bundlePageKey(args);
+    if (!pages.has(key)) pages.set(key, selectRows(ready, args).data);
+    return pages.get(key);
   }
   async function rowsFor(kind, args, window = false) {
     const where = args.where ?? {};
@@ -1066,10 +1083,16 @@ async function executeQuery(catalog, payload, options) {
     return tables[kind];
   }
   const rootValues = {};
+  const bundlePages = new Map();
   const streamState = { cursor: { ...(options.cursor ?? {}) }, empty: true };
   let cursorStream = false;
   for (const kind of Object.keys(definitions)) {
-    rootValues[kind] = async args => selected(await rowsFor(kind, args, true), args);
+    // Keep the same async path for every inventory root. An extra promise around
+    // a cached selection can change which concurrent error GraphQL reports.
+    rootValues[kind] = async args => {
+      if (kind === "bundle") catalog.chargeBundleDateWindow?.(args);
+      return selected(await rowsFor(kind, args, true), args, kind === "bundle" ? bundlePages : null);
+    };
     rootValues[kind + "_aggregate"] = async args =>
       aggregate(await prepared(await rowsFor(kind, args, args.limit != null), args), args,
         kind === "bundle" ? checkAggregate : null);
@@ -1117,7 +1140,7 @@ async function executeQuery(catalog, payload, options) {
   rootValues.patch = args => {
     // Share the bounded result across aliases, not each intermediate keyset page.
     if (!args.q) return patchWindow(args);
-    const key = JSON.stringify(args);
+    const key = queryKey(args);
     if (!textWindows.has(key)) textWindows.set(key, patchWindow(args));
     return textWindows.get(key);
   };
@@ -1323,7 +1346,7 @@ async function executeQuery(catalog, payload, options) {
     }
     const {plan} = patchOptions(args);
     if (!plan) return indexedPatchAggregate(args, fallbackPatchAggregate);
-    const key = JSON.stringify(args);
+    const key = queryKey(args);
     let full;
     const filtered = () => full ??= plan.statRows().then(rows => {
       chargePatchRows(rows.length);

@@ -51,11 +51,12 @@ private fun nonBundleResponse(type: String, prefix: ByteArray): Boolean {
 
 fun downloadToFile(url: URL, outputFile: File) = downloadToFile(url, outputFile, gitHostHeaders(url))
 
-internal fun downloadToFile(url: URL, outputFile: File, originCredentials: Map<String, String>) {
+internal fun downloadToFile(url: URL, outputFile: File, originCredentials: Map<String, String>,
+                            bundleDeadline: Long = Long.MAX_VALUE) {
     val maximum = System.getProperty("catalog.download.max_bytes", "268435456").toLong()
     val seconds = System.getProperty("catalog.download.timeout_seconds", "120").toLong()
     require(maximum in 1..1_073_741_824L && seconds in 1..600)
-    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+    val deadline = minOf(bundleDeadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds))
     require(url.userInfo == null) { "Bundle download URL must not contain credentials" }
     try {
         if (url.protocol == "http" || url.protocol == "https") {
@@ -124,6 +125,7 @@ internal inline fun <T> withRuntimeLoader(
             } finally {
                 if (worker != null) worker.delegate = worker.parent
                 thread.contextClassLoader = previous
+                runtime.checkClassReads()
             }
         }
     }
@@ -170,7 +172,36 @@ internal class ChildFirstRuntimeClassLoader(
         }
     }
 
-    override fun findClass(name: String): Class<*> {
+    // Discovery can catch a class-loading exception and try another facade.
+    // Remember failures reading or defining installed classes. The publisher's
+    // own classes are defined by the separate bundle loader.
+    @Volatile private var readFailure: RuntimeStartupFailure? = null
+
+    fun checkClassReads() {
+        readFailure?.let { throw it }
+    }
+
+    private fun failedClassRead(error: Throwable): Nothing {
+        throw RuntimeStartupFailure("Could not load patcher runtime class", error).also { readFailure = it }
+    }
+
+    override fun findClass(name: String): Class<*> = try {
+        findRuntimeClass(name)
+    } catch (error: ClassNotFoundException) {
+        // A missing optional facade is normal. URLClassLoader wraps actual
+        // read failures in the same exception, with an I/O cause.
+        if (error.cause !is IOException) throw error
+        failedClassRead(error)
+    } catch (error: Exception) {
+        // The compatibility adapters parse class bytes with ASM before defineClass.
+        failedClassRead(error)
+    } catch (error: LinkageError) {
+        // Defining installed bytes can also fail on a wrong binary name or
+        // missing superclass. A linkage error inside a patcher call is separate.
+        failedClassRead(error)
+    }
+
+    private fun findRuntimeClass(name: String): Class<*> {
         patcherJarLoaderBytes(name)?.let { return defineClass(name, it, 0, it.size) }
         if (allowLegacyShims) {
             legacyMethodReferenceBytes(name)?.let { return defineClass(name, it, 0, it.size) }
@@ -216,7 +247,10 @@ internal class ChildFirstRuntimeClassLoader(
     }
 }
 
-fun generatePatchesFromUrl(uri: URI): String {
+fun generatePatchesFromUrl(uri: URI): String = generatePatchesFromUrl(uri) {}
+
+internal fun generatePatchesFromUrl(uri: URI, requiredInstances: Map<String, Int>? = null,
+                                    checkExports: (ClassLoader) -> Unit): String {
     val classpathFiles = runtimeClasspathFiles(
         PATCHER22_CLASSPATH_PROPERTY,
         "Modern patcher 22 classpath"
@@ -226,15 +260,20 @@ fun generatePatchesFromUrl(uri: URI): String {
         downloadToFile(uri.toURL(), patchesFile)
 
         withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = false) { classLoader ->
+            checkExports(classLoader)
             val patches = loadModernPatchesFromJar(patchesFile, classLoader, classpathFiles)
-            return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches, ::convertRevancedPatch).toString()
+            return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches,
+                requiredInstances, ::convertRevancedPatch).toString()
         }
     } finally {
         patchesFile.delete()
     }
 }
 
-fun generatePatchesFromUrlWithLegacyPatcher(uri: URI): String {
+fun generatePatchesFromUrlWithLegacyPatcher(uri: URI): String = generatePatchesFromUrlWithLegacyPatcher(uri) {}
+
+internal fun generatePatchesFromUrlWithLegacyPatcher(uri: URI, requiredInstances: Map<String, Int>? = null,
+                                                     checkExports: (ClassLoader) -> Unit): String {
     val classpathFiles = runtimeClasspathFiles(
         LEGACY_PATCHER_CLASSPATH_PROPERTY,
         "Legacy patcher classpath"
@@ -244,49 +283,79 @@ fun generatePatchesFromUrlWithLegacyPatcher(uri: URI): String {
         downloadToFile(uri.toURL(), patchesFile)
 
         withRuntimeLoader(classpathFiles, patchesFile, allowLegacyShims = true) { classLoader ->
+            checkExports(classLoader)
             val patches = loadModernPatchesFromJar(patchesFile, classLoader, classpathFiles)
-            return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches, ::convertRevancedPatch).toString()
+            return completePatchMetadata(patchesFile, classLoader, "app/revanced/patcher", patches,
+                requiredInstances, ::convertRevancedPatch).toString()
         }
     } finally {
         patchesFile.delete()
     }
 }
 
-internal fun generateV3PatchList(file: File): JsonArray {
+// Only an absent facade warrants discovery of another API. Defer initialization
+// until invocation so the worker sees the cause if startup fails.
+private fun ClassLoader.optionalFacade(name: String): Class<*>? = try {
+    loadClass(name)
+} catch (_: ClassNotFoundException) {
+    null
+}
+
+internal fun generateV3PatchList(file: File, checkExports: (ClassLoader) -> Unit = {},
+                                requiredInstances: Map<String, Int>? = null): JsonArray {
     val classpath = runtimeClasspathFiles(LEGACY_PATCHER_CLASSPATH_PROPERTY, "V3 patcher classpath")
     return withRuntimeLoader(classpath, file, allowLegacyShims = true) { loader ->
-        val direct = runCatching { Class.forName("app.revanced.patcher.PatchBundleLoader\$Jar", true, loader) }
-            .getOrNull()
+        checkExports(loader)
+        val direct = loader.optionalFacade("app.revanced.patcher.PatchBundleLoader\$Jar")
         val loaded = if (direct != null) {
             direct.getConstructor(Array<File>::class.java).newInstance(arrayOf(file))
         } else {
-            val type = Class.forName("app.revanced.patcher.util.patch.PatchBundle\$Jar", true, loader)
+            val type = loader.loadClass("app.revanced.patcher.util.patch.PatchBundle\$Jar")
             val archive = type.getConstructor(String::class.java).newInstance(file.absolutePath)
             type.getMethod("loadPatches").invoke(archive)
         }
         val patches = loadedPatchObjects(loaded)
-        if (patches.any { it is Class<*> }) parseLegacyPatchBundle(file, patches.filterIsInstance<Class<*>>().map { it.name }.toSet())
-        else completePatchMetadata(file, loader, "app/revanced/patcher", patches, ::convertRevancedPatch)
+        if (patches.any { it is Class<*> }) {
+            if (requiredInstances != null)
+                throw IncompletePatchInventory("V3 fallback must account for named patch instances")
+            if (patches.any { it !is Class<*> })
+                throw IncompletePatchInventory("V3 loader returned both patch classes and instances", emptyMap())
+            parseLegacyPatchBundle(file, patches.filterIsInstance<Class<*>>().map { it.name }.toSet(), loader)
+        } else completePatchMetadata(file, loader, "app/revanced/patcher", patches, requiredInstances, ::convertRevancedPatch)
     }
 }
 
-private fun runtimeClasspathFiles(propertyName: String, displayName: String): List<File> {
+internal fun runtimeClasspathFiles(propertyName: String, displayName: String): List<File> {
     val classpathProperty = System.getProperty(propertyName)
         ?.takeIf { it.isNotBlank() }
-        ?: throw IllegalStateException("$displayName is not configured.")
+        ?: throw RuntimeStartupFailure("$displayName is not configured.")
+    return checkedRuntimeClasspath(classpathProperty, displayName)
+}
 
-    val classpathFiles = classpathProperty
+internal fun checkedRuntimeClasspath(classpath: String, displayName: String): List<File> {
+    val classpathFiles = classpath
         .split(File.pathSeparator)
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .map(::File)
-        .filter(File::exists)
 
-    if (classpathFiles.isEmpty()) {
-        throw IllegalStateException("$displayName is empty.")
+    // Never run an audit with only the surviving part of an installation.
+    if (classpathFiles.isEmpty()) throw RuntimeStartupFailure("$displayName is empty.")
+    for (entry in classpathFiles) {
+        if (!entry.canRead() || !(entry.isFile || entry.isDirectory))
+            throw RuntimeStartupFailure("$displayName is incomplete.")
+        // A readable, truncated dependency can be silently skipped by URLClassLoader.
+        if (entry.isFile) openRuntimeJar(entry).close()
     }
 
     return classpathFiles
+}
+
+// Keep installation errors separate from errors opening the publisher's archive.
+private fun openRuntimeJar(file: File): JarFile = try {
+    JarFile(file)
+} catch (error: IOException) {
+    throw RuntimeStartupFailure("Could not open patcher classpath JAR", error)
 }
 
 private fun loadModernPatchesFromJar(
@@ -295,9 +364,7 @@ private fun loadModernPatchesFromJar(
     classpathFiles: List<File>
 ): List<Any> {
     // Newer patcher facades accept enumerated class names instead of a file callback.
-    val facade = runCatching {
-        Class.forName("app.revanced.patcher.patch.PatchKt", true, modernClassLoader)
-    }.getOrNull()
+    val facade = modernClassLoader.optionalFacade("app.revanced.patcher.patch.PatchKt")
     val legacyFacade = facade?.methods?.firstOrNull {
         it.name == "loadPatchesFromJar" &&
             it.parameterTypes.contentEquals(arrayOf(Set::class.java))
@@ -405,17 +472,17 @@ private fun findStaticMethodsInPackage(
         }
         .toList()
 
-private fun loadClassesFromPackage(
+internal fun loadClassesFromPackage(
     classLoader: ClassLoader,
     classpathFiles: List<File>,
     packagePathPrefix: String
 ): List<Class<*>> {
     return classpathFiles.flatMap { jarFile ->
-        if (!jarFile.extension.equals("jar", ignoreCase = true)) {
+        if (jarFile.isDirectory || !jarFile.extension.equals("jar", ignoreCase = true)) {
             return@flatMap emptyList()
         }
 
-        JarFile(jarFile).use { jar ->
+        openRuntimeJar(jarFile).use { jar ->
             jar.entries().toList()
                 .filter { entry ->
                     entry.name.startsWith(packagePathPrefix) &&
@@ -452,7 +519,8 @@ internal fun convertRevancedPatch(patch: Any): JsonObject {
     return buildJsonObject {
         put("name", readReflectiveString(patch, "name")?.let(::JsonPrimitive) ?: JsonNull)
         put("description", toJsonElement(readReflectiveMemberValue(patch, "description")))
-        put("use", JsonPrimitive(readReflectiveBoolean(patch, "use") ?: true))
+        // Apply the default only after checking for a legacy annotation.
+        put("use", readReflectiveBoolean(patch, "use")?.let(::JsonPrimitive) ?: JsonNull)
         put("dependencies", dependencies)
         put("compatiblePackages", compatiblePackages)
         put("options", options)

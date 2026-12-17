@@ -135,7 +135,13 @@ The website checks for a new generation every 15 seconds while visible; active s
 
 Source-code, documentation and test archives are excluded from patch-bundle selection. If a release provides these alongside a compiled patch bundle, the compiled artifact is selected.
 
-Android DEX-only archives and metadata-only archives cannot be verified by the JVM extractor. Published patch metadata may still appear as an unverified fallback, including patch lists embedded in the downloaded archive. Embedded lists with an explicit version must match the release. GitHub and GitLab repository lists can omit their version at the matching release tag. Lists read from a branch must declare the requested version. An empty loader result does not verify these archives. Refresh notifications distinguish recovered, unverified metadata from extraction failures without a usable patch list.
+The extractor can inspect patch DEX files at the root of a bundle. It checks overlapping JVM and DEX declarations before using the JVM originals and translates classes found only in DEX. Extension DEX files and metadata alone cannot verify a patch inventory.
+
+The extractor rechecks version 5 Morphe and ReVanced inventories once. Version 6 checks patch types across compatible runtimes and preserves named legacy annotations. If a missing runtime prevents the extractor from identifying an export, the next refresh retries it.
+
+Each refresh inspects matching bundle formats and SHA-256 hashes once across current and historical releases. A conversion failure stops that inspection without trying other patcher versions. A compatible runtime can still be tried if another runtime rejects the prepared bundle. The default budget per bundle is 180 seconds (`worker.bundle_timeout_seconds`). Downloads, conversion, runtime attempts and publisher metadata requests share this budget. Conversion and each runtime, including its restarts, also have a 90-second limit (`worker.timeout_seconds`).
+
+Published patch metadata may still appear as an unverified fallback, including patch lists embedded in the downloaded archive. Embedded lists with an explicit version must match the release. GitHub and GitLab repository lists can omit their version at the matching release tag. Lists read from a branch must declare the requested version. Refresh notifications distinguish recovered, unverified metadata from extraction failures without a usable patch list.
 
 A verified list was extracted from the matching bundle and passed the registry's metadata checks. Fallback metadata remains unverified. `need_patches_update` is true while extraction is pending or needs a retry; it can be false for a rejected bundle whose retries are paused. Check `metadata_status` to determine whether a list is verified. Full release notes are available from bundle collections, detail and manager endpoints.
 

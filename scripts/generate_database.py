@@ -1078,17 +1078,27 @@ def build_database(root=ROOT, *, restore=True):
         if attempt_rank > timestamp_rank(bundle["patch_refresh_attempted_at"]):
             bundle.update(decision, patch_refresh_attempted_at=status["attempted_at"])
         if valid:
-            # Match ExtractionCache.inventoryBinding. An older loader cannot resolve a
-            # pending named-export audit. A fallback list does not require that audit.
+            # Match ExtractionCache.inventoryBinding. A failed audit keeps its
+            # version only for an empty list. Embedded fallback lists are exempt.
             count = status.get("fallback_patch_count")
             jvm = family in ("Morphe:V1", "ReVanced:v21", "ReVanced:v22")
-            audited = proof and jvm and status.get("completeness_version", 0) >= 5
+            completeness = status.get("completeness_version", 0)
+            if type(completeness) is not int:
+                completeness = 0
+            audited = proof and jvm and completeness >= 5
             retry = bool(
-                jvm and owner and file_hash and status.get("status") != "verified"
+                jvm and owner
+                and status.get("status") not in ("verified", "artifact_digest_mismatch")
+                and (file_hash or status.get("file_hash") is None)
                 and not (type(count) is int and count == len(patch_array))
-                and any((patch.get("name") or "").strip() for patch in patch_array)
+                and (patch_array or completeness >= 5)
             )
-            rank = (audited or retry, proof, same_version, attempt_rank, not historical)
+            # A later observation can carry a v5 list that missed subtypes only
+            # visible to a different patcher. Prefer the cross-runtime audit.
+            cross_runtime = audited and completeness >= 6
+            rank = (
+                audited or retry, proof, same_version, cross_runtime, attempt_rank, not historical,
+            )
             choices = inventories.setdefault(identity, {})
             if owner not in choices or rank >= choices[owner][0]:
                 # Equal ranks favor the last matching input, including across owners.
@@ -1246,6 +1256,19 @@ def build_database(root=ROOT, *, restore=True):
                  for key in matching_assets if key in input_bundles),
                 retained_owners,
             )
+        # A failed download can retain a bound list without observing the file.
+        # Let a sibling's actual download confirm its owner, never its contents
+        # or the time of the download. Keep the sibling's ID and observation.
+        retained_retries = {}
+        for key in matching_assets:
+            if bundles[key]["file_hash"]:
+                continue
+            for owner, choice in inventories.get(key, {}).items():
+                rank = choice[0]
+                if rank[0] and owner not in retired_at and (
+                    owner not in retained_retries or rank > retained_retries[owner][0]
+                ):
+                    retained_retries[owner] = choice
         candidates = []
         inventory_owners = {}
         for key in matching_assets:
@@ -1256,25 +1279,30 @@ def build_database(root=ROOT, *, restore=True):
             candidates.append(key)
             if key not in input_bundles:
                 continue
-            chosen = None
+            chosen = retained_retries.get(observed.lower()) if observed else None
             for owner, choice in inventories.pop(key, {}).items():
                 if not observed and owner in retired_at:
                     continue
                 if chosen is None or choice[0] >= chosen[0]:
                     chosen = choice
-                    inventory_owners[key] = choice[2]
             if chosen is None:
                 continue
-            rank, patches, _, decision = chosen
+            rank, patches, inventory_owners[key], decision = chosen
             audit, proof, same_version, *_ = rank
-            if proof or (audit and row["extraction_status"] == "verified"):
+            if proof:
                 row.update(decision)
+            elif audit and row["extraction_status"] == "verified":
+                # The retry owns the list, but its timeout did not observe the
+                # provider revision of the successful download.
+                row.update(decision, extracted_provider_digest=row["extracted_provider_digest"])
             items = patches["patches"]
             freshness = "verified" if proof else "unverified" if same_version else "stale"
             row.update(
                 metadata_status=freshness,
                 patch_metadata_version=patches.get("version"),
                 patch_metadata_schema_version=patches.get("metadata_schema_version", 0),
+                # A newer failure can change the retry decision, not this list's audit.
+                patch_completeness_version=decision["patch_completeness_version"],
                 patch_list_available=True,
                 patch_count=len(items) if proof else 0,
             )
@@ -1385,7 +1413,7 @@ def build_database(root=ROOT, *, restore=True):
                     "extraction_status", "extracted_provider_digest", "patcher_runtime",
                     "reseam_bundle", "extraction_terminal", "patcher_failure_fingerprint",
                     "patcher_failure_config_hash", "patcher_parser_revision",
-                    "patch_completeness_version", "runtime_attempts", "need_patches_update",
+                    "runtime_attempts", "need_patches_update",
                 ):
                     bundle[field] = latest_attempt[field]
             bundle["patch_refresh_attempted_at"] = latest_attempt["patch_refresh_attempted_at"]

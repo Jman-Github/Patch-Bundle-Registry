@@ -6,6 +6,34 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.*
 
 class BundleSupportTest {
+    @Test fun rejectedSupportRedirectIsNotAnInvalidPin() {
+        val root = createTempDirectory("support-redirect-").toFile()
+        try {
+            val hash = "a".repeat(64)
+            val bytes = "dependency".encodeToByteArray()
+            fun config(url: String) = RuntimeConfiguration(WorkerSettings(), emptyList(), bundle_support = listOf(
+                BundleSupport(listOf(hash), listOf(RuntimeExecutable(url, sha256(bytes))))
+            ))
+            val valid = config("https://example.test/base.rvp")
+            val problem = assertFailsWith<IOException> {
+                supportArtifacts(valid, hash, ExtractionBudget().deadline, root) { _, file ->
+                    file.writeText("partial")
+                    throw IllegalArgumentException("Refusing HTTPS downgrade redirect")
+                }
+            }
+            assertIs<IllegalArgumentException>(problem.cause)
+            assertTrue(root.walk().none { it.isFile })
+            assertFailsWith<IllegalArgumentException> {
+                supportArtifacts(config("http://example.test/base.rvp"), hash, root) { _, _ -> fail("insecure pin") }
+            }
+            assertFailsWith<ProviderCooldown> {
+                supportArtifacts(valid, hash, root) { _, _ -> throw ProviderCooldown("https://example.test") }
+            }
+            val retry = supportArtifacts(valid, hash, root) { _, file -> file.writeBytes(bytes) }
+            assertEquals(sha256(bytes), sha256(retry.single()))
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun pinnedCompilerDependenciesAreHashedCachedAndRestrictedToTheirArtifacts() {
         val root = createTempDirectory("bundle-support").toFile()
         try {

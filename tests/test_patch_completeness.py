@@ -199,13 +199,140 @@ def test_legacy_morphe_inventory_keeps_unclassified_exports_private(tmp_path, re
 ])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_bound_export_retry_survives_an_older_alias(tmp_path, sibling, spelling, fallback):
+    check_export_retry(tmp_path, sibling, spelling, fallback, "named")
+
+
+@pytest.mark.parametrize("sibling", [3, 6])
+@pytest.mark.parametrize("inventory", ["empty", "helper"])
+def test_bound_retry_without_public_names_survives_restore(tmp_path, sibling, inventory):
+    check_export_retry(tmp_path, sibling, "same", False, inventory)
+
+
+@pytest.mark.parametrize("spelling", ["same", "case", "prefix"])
+@pytest.mark.parametrize("audited", ["latest", "stable"])
+def test_empty_audit_survives_newer_embedded_fallback(tmp_path, spelling, audited):
+    folder = fixture(tmp_path)
+    checksum = "a" * 64
+    newer = "2026-02-03T00:00:00Z"
+    for channel in ("latest", "stable"):
+        keep = channel == audited
+        asset = folder / f"demo-{channel}-patches-bundle.json"
+        if spelling == "prefix":
+            digest = ("sha256:" if keep else "") + checksum
+            write(asset, {**db.read_json(asset), "provider_digest": digest})
+        path = folder / f"demo-{channel}-patches-list.json"
+        proof = folder / f"demo-{channel}-extraction.json"
+        if keep:
+            write(path, {**db.read_json(path), "patches": []})
+        write(proof, {
+            **db.read_json(proof), "bundle_type": "ReVanced:v22", "runtime": None,
+            "status": "runtime_timeout" if keep else "runtime_initialization_failure",
+            "attempted_at": "2026-02-02T00:00:00Z" if keep else newer,
+            "file_hash": checksum.upper() if not keep and spelling == "case" else checksum,
+            "patch_list_hash": None, "retained_audit_file_hash": checksum,
+            "retained_audit_list_hash": db.digest(path.read_bytes()),
+            "completeness_version": 5 if keep else 0, "fallback_patch_count": None if keep else 1,
+        })
+    _, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundle["metadata_status"] == "unverified" and bundle["need_patches_update"]
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    db.restore_catalog_cache(tmp_path)
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-patches-list.json"
+        restored = db.read_json(folder / f"demo-{channel}-extraction.json")
+        assert db.read_json(path)["patches"] == []
+        assert restored["status"] == "runtime_initialization_failure" and not restored["terminal"]
+        assert restored["attempted_at"] == newer
+        assert restored["retained_audit_file_hash"] == checksum
+        assert restored["retained_audit_list_hash"] == db.digest(path.read_bytes())
+        assert not restored["patch_list_hash"] and restored.get("fallback_patch_count") is None
+        assert restored["completeness_version"] == 5
+
+
+@pytest.mark.parametrize("timed_out", ["latest", "stable"])
+@pytest.mark.parametrize(
+    "case", ["named", "empty", "helper", "audited", "other", "fallback", "edited", "revision"]
+)
+def test_download_timeout_keeps_matching_export_audit(tmp_path, timed_out, case):
+    from scripts.release_assets import catalog_file_hash
+
+    folder = fixture(tmp_path)
+    owner = "a" * 64
+    observed = ("b" if case == "other" else "a") * 64
+    retry = case in ("named", "empty", "helper", "revision")
+    for channel in ("latest", "stable"):
+        proof = folder / f"demo-{channel}-extraction.json"
+        path = folder / f"demo-{channel}-patches-list.json"
+        record = {**db.read_json(proof), "bundle_type": "ReVanced:v22"}
+        if case == "revision":
+            # Discovery updated both inputs before the deferred retry ran.
+            raw = folder / f"demo-{channel}-patches-bundle.json"
+            write(raw, {**db.read_json(raw), "provider_digest": "revision-2"})
+            record["provider_digest"] = "revision-1" if channel == timed_out else "revision-2"
+        if channel == timed_out:
+            payload = db.read_json(path)
+            retained = payload["patches"] + [{"name": "Second"}]
+            if case == "empty":
+                retained = []
+            elif case == "helper":
+                retained = [{"name": None, "loader_excluded": True}]
+            write(path, {**payload, "patches": retained})
+            record.update(
+                status="artifact_download_timeout", file_hash=None, runtime=None,
+                patch_list_hash=None, retained_audit_file_hash=owner.upper(),
+                retained_audit_list_hash=db.digest(path.read_bytes()),
+                attempted_at="2026-02-02T00:00:00Z", completeness_version=0 if retained else 5,
+            )
+            if case == "fallback":
+                record["fallback_patch_count"] = len(retained)
+            if case == "edited":
+                record["retained_audit_list_hash"] = "0" * 64
+        else:
+            sibling = db.read_json(path)["patches"]
+            record.update(file_hash=observed, completeness_version=6 if case == "audited" else 3,
+                          attempted_at="2026-02-03T00:00:00Z")
+        write(proof, record)
+    _, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    assert bundle["metadata_status"] == ("unverified" if retry else "verified")
+    assert bundle["file_hash"] == observed
+    assert catalog_file_hash(bundle) == observed
+    if case == "revision":
+        assert bundle["extracted_provider_digest"] == "revision-2"
+    assert bundle["need_patches_update"] is retry
+    (tmp_path / "internal").rename(tmp_path / "previous-runner")
+    db.restore_catalog_cache(tmp_path)
+    for channel in ("latest", "stable"):
+        path = folder / f"demo-{channel}-patches-list.json"
+        restored = db.read_json(folder / f"demo-{channel}-extraction.json")
+        assert db.read_json(path)["patches"] == (retained if retry else sibling)
+        if case == "revision":
+            assert restored["provider_digest"] == "revision-2"
+            assert restored["file_hash"] == observed
+        if retry:
+            assert restored["status"] == "artifact_download_timeout" and not restored["terminal"]
+            assert restored["retained_audit_file_hash"] == owner
+            assert restored["retained_audit_list_hash"] == db.digest(path.read_bytes())
+            assert restored["completeness_version"] == (0 if retained else 5)
+            assert not restored["patch_list_hash"]
+        else:
+            assert restored["patch_list_hash"] == db.digest(path.read_bytes())
+
+
+def check_export_retry(tmp_path, sibling, spelling, fallback, inventory):
     folder = fixture(tmp_path)
     proof = folder / "demo-latest-extraction.json"
     path = folder / "demo-latest-patches-list.json"
     patches = db.read_json(path)
-    patches["patches"].append({"name": "Second"})
+    if inventory == "named":
+        patches["patches"].append({"name": "Second"})
+    elif inventory == "helper":
+        patches["patches"] = [{"name": None, "loader_excluded": True}]
+    else:
+        patches["patches"] = []
     write(path, patches)
     status = db.read_json(proof)
+    # The parser retains the old completeness only for an empty inventory.
+    status["completeness_version"] = 5 if inventory == "empty" else 0
     status.update(status="runtime_parsing_failure", runtime=None, patch_list_hash=None,
                   bundle_type="ReVanced:v22", retained_audit_list_hash=db.digest(path.read_bytes()),
                   retained_audit_file_hash=status["file_hash"], attempted_at="2026-02-02T00:00:00Z")
@@ -235,7 +362,8 @@ def test_bound_export_retry_survives_an_older_alias(tmp_path, sibling, spelling,
     retry = sibling < 4 and not fallback
     directory, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
     item, = db.read_json(directory / "history.json").values()
-    assert len(item["patches"]) == (2 if retry else 1)
+    expected = 2 if inventory == "named" else 0
+    assert len(item["patches"]) == (expected if retry else 1)
     assert bundle["need_patches_update"] is retry
     assert bundle["metadata_status"] == ("unverified" if retry else "verified")
     (tmp_path / "internal").rename(tmp_path / "previous-runner")
@@ -245,6 +373,7 @@ def test_bound_export_retry_survives_an_older_alias(tmp_path, sibling, spelling,
         assert restored["status"] == status["status"] and not restored["terminal"]
         assert restored["retained_audit_list_hash"] == db.digest(path.read_bytes())
         assert not restored["patch_list_hash"]
+        assert db.read_json(path)["patches"] == patches["patches"]
     else:
         assert restored["completeness_version"] == sibling
         assert restored["patch_list_hash"] == db.digest(path.read_bytes())

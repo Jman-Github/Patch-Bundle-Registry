@@ -24,8 +24,10 @@ internal fun reseamInternalDisplayName(id: String?): String? {
  * https://git.reseam.app/reseam/reseam/src/commit/b0f1fcba5f4e681e5526c267eae453242c21ca8f/crates/model/src/sdk.rs
  * https://git.reseam.app/reseam/reseam/src/commit/b0f1fcba5f4e681e5526c267eae453242c21ca8f/crates/model/src/patch.rs
  */
-internal fun parseReseamInspection(payload: String, hash: String, runtime: String): RuntimeResult {
-    val response = Json.parseToJsonElement(payload).jsonObject
+internal fun parseReseamInspection(payload: String, hash: String, runtime: String): RuntimeResult =
+    parseReseamInspection(Json.parseToJsonElement(payload).jsonObject, hash, runtime)
+
+internal fun parseReseamInspection(response: JsonObject, hash: String, runtime: String): RuntimeResult {
     val bundles = response.getValue("bundles").jsonArray
     require(bundles.size == 1) { "Expected one inspected bundle" }
     val bundle = bundles.single().jsonObject

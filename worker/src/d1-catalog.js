@@ -1,5 +1,5 @@
-import { ARCHIVE_OFFSET_BUDGET, Catalog, CatalogError, bundleImages, canonicalBundleType, compareValues, isInternalPatch, mayHaveInternalPatches, normalizeSource, pagination, patchMatchesText, patchPackages, selectRows } from "../../shared/catalog.js";
-import { execute, getNamedType, valueFromAST } from "graphql";
+import { ARCHIVE_OFFSET_BUDGET, Catalog, CatalogError, bundleImages, canonicalBundleType, compareValues, isInternalPatch, mayHaveInternalPatches, normalizeSource, pagination, patchMatchesText, patchPackages, selectRows, sortKeys } from "../../shared/catalog.js";
+import { execute, getArgumentValues, getNamedType, GraphQLError, valueFromAST } from "graphql";
 
 const relations = {
   source: { bundles: ["bundle", "id", "source_fk"], source_metadatum: ["source_metadata", "id", "source_fk"] },
@@ -17,6 +17,120 @@ const aggregateOperations = ["min","max","avg","sum","stddev","stddev_pop","stdd
 const singleRelations = new Set(["source:source_metadata", "source_metadata:source",
   "bundle:source", "patch:bundle", "patch_package:package", "patch_package:patch"]);
 const imageColumn = field => field === "icon_url" || field === "owner_avatar_url";
+function scopedBundleDate({where, order_by}) {
+  const source = where?.source, metadata = source?.source_metadatum;
+  const scoped = where?.id?._eq != null || source?.url?._eq != null || source?.url?._in?.length ||
+    (metadata?.owner_name?._eq != null && metadata?.repo_name?._eq != null);
+  return scoped && order_by.every(order => Object.keys(order).every(key => key === "created_at" || key === "id"));
+}
+
+// Float literals can overflow during coercion. JSON would collapse both signs
+// of infinity into null. A GraphQL input field name cannot contain '$'.
+export function queryKey(value) {
+  return JSON.stringify(value, (_, item) => typeof item === "number" && !Number.isFinite(item) ?
+    {$number:String(item)} : item);
+}
+
+// Normalize only the cache key. The query still runs with the original filter.
+// AND and OR are unordered, including the implicit AND between sibling fields.
+function dateLogicalKey(op, terms) {
+  const identity = op === "_and";
+  const unique = new Map();
+  for (const term of terms) {
+    if (term === identity) continue;
+    if (term === !identity) return !identity;
+    for (const part of term[0] === op ? term[1] : [term]) unique.set(queryKey(part), part);
+  }
+  if (!unique.size) return identity;
+  if (unique.size === 1) return unique.values().next().value;
+  return [op, [...unique.keys()].sort().map(key => unique.get(key))];
+}
+
+const inverseComparison = {
+  _eq:"_neq", _neq:"_eq", _in:"_nin", _nin:"_in", _lt:"_gte", _gte:"_lt", _gt:"_lte", _lte:"_gt",
+  _like:"_nlike", _nlike:"_like", _ilike:"_nilike", _nilike:"_ilike", _similar:"_nsimilar", _nsimilar:"_similar",
+  _regex:"_nregex", _nregex:"_regex", _iregex:"_niregex", _niregex:"_iregex"
+};
+function negateDateKey(term) {
+  if (typeof term === "boolean") return !term;
+  if (term[0] === "_not") return term[1];
+  if (term[0] === "_and" || term[0] === "_or")
+    return dateLogicalKey(term[0] === "_and" ? "_or" : "_and", term[1].map(negateDateKey));
+  // NOT EXISTS is not EXISTS with a negated child. Only invert scalar comparisons.
+  const op = term.at(-2);
+  if (op === "_is_null") return [...term.slice(0,-1), !term.at(-1)];
+  if (inverseComparison[op]) return [...term.slice(0,-2), inverseComparison[op], term.at(-1)];
+  return ["_not", term];
+}
+
+function dateComparisonTerms(key, comparison) {
+  const terms = [];
+  for (const [op, value] of Object.entries(comparison)) {
+    // Null comparison operands other than _is_null still produce SQL UNKNOWN.
+    if (op === "_is_null" && value == null) continue;
+    if ((op === "_in" || op === "_nin") && Array.isArray(value)) {
+      const members = [...new Set(value)].sort();
+      if (!members.length) terms.push(op === "_nin");
+      else if (members.length === 1) terms.push([...key, op === "_in" ? "_eq" : "_neq", members[0]]);
+      else terms.push([...key, op, members]);
+    } else terms.push([...key, op, value]);
+  }
+  return terms;
+}
+
+function dateFilterKey(where, kind) {
+  const terms = [];
+  for (const [field, condition] of Object.entries(where)) {
+    if (condition == null) continue;
+    const target = relations[kind]?.[field]?.[0];
+    if (field === "_and" || field === "_or") {
+      terms.push(dateLogicalKey(field, condition.map(item => dateFilterKey(item, kind))));
+    } else if (field === "_not") {
+      terms.push(negateDateKey(dateFilterKey(condition, kind)));
+    } else if (target) {
+      // Keep each EXISTS separate: two predicates may match different children.
+      terms.push([field, dateFilterKey(condition, target)]);
+    } else if (field.endsWith("_aggregate")) {
+      const child = relations[kind][field.slice(0,-10)][0];
+      for (const [op, args] of Object.entries(condition)) {
+        if (args == null) continue;
+        // Count tests column tuples for equality. Without columns it counts rows.
+        const columns = op === "count" ? [...new Set(args.arguments ?? [])].sort() : args.arguments;
+        const distinct = Boolean(args.distinct && columns.length && !["min","max","bool_and","bool_or"].includes(op));
+        const key = [field, op, columns, distinct, dateFilterKey(args.filter ?? {}, child)];
+        terms.push(...dateComparisonTerms(key, args.predicate));
+      }
+    } else {
+      terms.push(...dateComparisonTerms([field], condition));
+    }
+  }
+  return dateLogicalKey("_and", terms);
+}
+
+function bundleOrderKey(orderBy) {
+  // A repeated column can only compare rows that tied on its first occurrence.
+  const order = new Map();
+  for (const {path, direction} of sortKeys(orderBy)) {
+    const field = path.join(".");
+    if (!order.has(field)) order.set(field,
+      direction === "asc_nulls_last" ? "asc" : direction === "desc_nulls_first" ? "desc" : direction);
+  }
+  return order.size ? [...order] : [["id", "asc"]];
+}
+
+function bundleDateKey({where, order_by}) {
+  return [dateFilterKey(where ?? {}, "bundle"), bundleOrderKey(order_by)];
+}
+
+function distinctKey(columns) {
+  return columns?.length ? [...new Set(columns)].sort() : null;
+}
+
+export function bundlePageKey({where, order_by, distinct_on, offset, limit}) {
+  return queryKey([where ?? {}, bundleOrderKey(order_by),
+    distinctKey(distinct_on), offset ?? 0, limit ?? 25]);
+}
+
 function usesBundleImages(kind, expression) {
   if (Array.isArray(expression)) return expression.some(item=>usesBundleImages(kind,item));
   if (!expression || typeof expression !== "object") return false;
@@ -106,13 +220,18 @@ export class D1Catalog extends Catalog {
     this.archiveStats = new Map();
     this.fallbackWindows = new Set();
     this.materializedArchiveRows = 0;
+    this.bundleDateCandidates = new Map();
+    this.bundleDateOrders = new Map();
+    this.bundleDateResults = new Map();
+    this.bundleDateQueue = Promise.resolve();
+    this.remainingBundleKeys = 30000;
     this.scannedOffsetRows = 0;
     let remainingQueries = 300;
     this.remainingQueries = () => remainingQueries;
     this.db = {prepare: sql => {
       let statement = session.prepare(sql), bindings = [];
       const run = (mode, cache = true, offset = 0) => {
-        const key = cache && JSON.stringify([sql,bindings,mode]);
+        const key = cache && queryKey([sql,bindings,mode]);
         if (cache && this.queryCache.has(key)) return this.queryCache.get(key);
         if (offset) this.chargeOffset(offset);
         if (--remainingQueries < 0) throw new CatalogError("Query exceeds database budget",422);
@@ -413,18 +532,100 @@ export class D1Catalog extends Catalog {
       throw new CatalogError("Invalid pagination");
     const bindings = [kind];
     const filter = this.rowFilter(kind,args,bindings,extra);
+    const order = this.order(args, "r", kind);
+    // Unary + keeps SQLite from walking every numeric ID for sparse latest releases
+    // or a batch of source metadata. Sort the matching keys, not the whole history.
+    const preferFilter = order.startsWith(col("r","id")) &&
+      ((kind === "bundle" && args.where?.is_latest?._eq === true) ||
+       (kind === "source_metadata" && args.where?.source_fk?._in?.length));
     // Sort only record identities: retaining full JSON bodies up to a deep offset
     // exhausts D1's sorter memory. Load bodies after the requested page is known.
     const query = "SELECT r.data" + this.countProjection(kind, archived) +
       " FROM (SELECT r.kind,r.record_key,r.from_seq FROM catalog_records r WHERE r.kind=? AND " +
-      this.visible("r") + " AND " + filter + " ORDER BY " + this.order(args, "r", kind) + " LIMIT ? OFFSET ?) AS page " +
+      this.visible("r") + " AND " + filter + " ORDER BY " + (preferFilter ? "+" : "") + order + " LIMIT ? OFFSET ?) AS page " +
       "CROSS JOIN catalog_records r ON r.kind=page.kind AND r.record_key=page.record_key AND r.from_seq=page.from_seq " +
-      "ORDER BY " + this.order(args, "r", kind);
+      "ORDER BY " + order;
     // A single top-level archive page must remain reachable even for large tables.
     // Charge its full budget only on execution, not on a repeated cached lookup.
     const cost = archived && !extra ? Math.min(offset, ARCHIVE_OFFSET_BUDGET) : offset;
     const result = await this.db.prepare(query).bind(...bindings, limit, offset).all(cost);
     return result.results.map(item => recordRow(item.data, kind, Boolean(args.include_archived), item.public_count));
+  }
+  chargeFallbackWindow(key, {distinct_on, offset, limit}) {
+    // selectRows compares tuples for equality. Only the set of columns matters.
+    const window = queryKey([key, distinctKey(distinct_on), offset, limit]);
+    if (!this.fallbackWindows.has(window)) {
+      this.chargeOffset(offset);
+      this.fallbackWindows.add(window);
+    }
+  }
+  chargeBundleDateWindow(args) {
+    // Charge the same window once, even when other fields require the inventory plan.
+    // Leave invalid pagination to the field resolver.
+    const {offset, limit, distinct_on} = args;
+    if (!(offset > 0 && offset <= 10000) || limit != null && (limit <= 0 || limit > 100)) return;
+    if (this.document?.patchIndexesAligned || !args.order_by?.some(order => order.created_at)) return;
+    this.chargeFallbackWindow(["bundleDate", ...bundleDateKey(args)], {distinct_on, offset, limit:limit ?? 25});
+  }
+  async bundleDatePage(args) {
+    if (args.limit === 0) return [];
+    const {offset, limit} = pagination(args);
+    this.chargeBundleDateWindow(args);
+    const [filter, order] = bundleDateKey(args);
+    const scan = queryKey([filter, this.deriveBundleCounts]);
+    const key = queryKey([scan, order]);
+    // Serialize distinct scans against the remaining key budget. Different
+    // orders can sort the same candidates without charging for a second scan.
+    if (!this.bundleDateCandidates.has(scan)) {
+      const candidates = this.bundleDateQueue.then(() => this.scanBundleDates(args.where));
+      this.bundleDateCandidates.set(scan, candidates);
+      this.bundleDateQueue = candidates.then(() => undefined, () => undefined);
+    }
+    if (!this.bundleDateOrders.has(key)) {
+      this.bundleDateOrders.set(key, this.bundleDateCandidates.get(scan).then(candidates => {
+        // GraphQL dates are collated strings, not timestamps or SQLite binary text.
+        const limit = Math.max(1, candidates.length);
+        return selectRows(candidates, {order_by:args.order_by, limit}, limit).data.map(row => row.record_key);
+      }));
+    }
+    const keys = await this.bundleDateOrders.get(key);
+    const page = keys.slice(offset, offset + limit);
+    if (!page.length) return [];
+    const body = JSON.stringify(page);
+    const projection = this.countProjection("bundle", false);
+    const resultKey = projection + body;
+    // Cache the decoded rows instead of holding their raw JSON as well.
+    if (!this.bundleDateResults.has(resultKey)) {
+      const result = this.db.prepare(`SELECT r.data${projection}
+        FROM json_each(?) page CROSS JOIN catalog_records r ON r.kind='bundle'
+          AND r.record_key=page.value AND ${this.visible("r")} ORDER BY page.key`)
+        .bind(body).scan();
+      this.bundleDateResults.set(resultKey, result.then(({results}) =>
+        results.map(item => recordRow(item.data, "bundle", false, item.public_count))));
+    }
+    return this.bundleDateResults.get(resultKey);
+  }
+  async scanBundleDates({source, ...where}) {
+    const bindings = [];
+    let filter = this.filter("bundle", {where}, bindings);
+    // Resolve the source once. A correlated source predicate alone would still
+    // walk the entire bundle history for a single stable or prerelease lookup.
+    if (source) {
+      const selector = this.filter("source", {where:source}, bindings, "s");
+      filter += ` AND ${col("r","source_fk")} IN (SELECT ${col("s","id")} FROM catalog_records s
+        WHERE s.kind='source' AND ${this.visible("s")} AND ${selector})`;
+    }
+    // Keep the old scan ceiling of 300 pages of 100 rows without truncating a sort.
+    const keys = await this.db.prepare(`SELECT r.record_key, ${col("r","id")} AS id,
+      ${col("r","created_at")} AS created_at FROM catalog_records r
+      WHERE r.kind='bundle' AND ${this.visible("r")} AND ${filter} LIMIT ?`)
+      .bind(...bindings, this.remainingBundleKeys + 1).scan();
+    if (keys.results.length > this.remainingBundleKeys) {
+      this.remainingBundleKeys = 0;
+      throw new CatalogError("Query exceeds database budget",422);
+    }
+    this.remainingBundleKeys -= keys.results.length;
+    return keys.results.map(row => ({...row, __kind:"bundle"}));
   }
   async count(kind, args = {}, extra = null, countArgs = {}) {
     if (args.distinct_on?.length) throw new Unsupported();
@@ -1103,7 +1304,7 @@ export class D1Catalog extends Catalog {
     if (!tail) return aggregate([]);
     const remaining = {...args,offset:0};
     // The suffix contains the parent binding, order comparisons and seek position.
-    const key = JSON.stringify([kind,args.where,tail]);
+    const key = queryKey([kind,args.where,tail]);
     const stats = () => {
       if (!this.archiveStats.has(key)) {
         const result = this.scan(kind,args.where,tail,{includeArchived:true}).then(async rows=>{
@@ -1151,14 +1352,8 @@ export class D1Catalog extends Catalog {
     // Charge each skip once while sharing hydration across different windows.
     if (args.limit === 0) return [];
     const {offset} = pagination(args);
-    const key = JSON.stringify([kind,extra,args.where,args.order_by]);
-    if (offset) {
-      const window = JSON.stringify([key,args.distinct_on,offset,args.limit]);
-      if (!this.fallbackWindows.has(window)) {
-        this.chargeOffset(offset);
-        this.fallbackWindows.add(window);
-      }
-    }
+    const key = queryKey([kind,extra,args.where,args.order_by]);
+    if (offset) this.chargeFallbackWindow(key, args);
     if (!this.historicalFallbacks.has(key)) this.historicalFallbacks.set(key,prepareFallback());
     return this.historicalFallbacks.get(key);
   }
@@ -1226,42 +1421,118 @@ export class D1Catalog extends Catalog {
       throw error;
     }
   }
-  async graph(schema, document, fields, variables, payload, aggregate, chargeShards, usesBundleCounts) {
+  async graph(schema, document, fields, variables, payload, aggregate, chargeShards, usesBundleCounts, invalidDirective) {
     // Validate the complete executed query before any I/O so fallback never mixes plans.
     let supported = true;
-    for (const {node, fieldDef, root} of fields) {
+    const bundleDatePages = new Map();
+    const countFilters = [];
+    const wideFilter = sql => sql.length > 65536 || (sql.match(/ AND | OR /g)?.length ?? 0) > 512;
+    const dateFilters = new Set(), dateWindows = new Set(), dateRelations = new Set();
+
+    // A nested directive can fail only when its parent returns rows. Preserve
+    // inventory execution order rather than preempting that error in a shared sort.
+    let inventoryRequired = invalidDirective;
+    for (const {node, fieldDef, root, parentType} of fields) {
       const field = node.name.value;
+      let bundleRoot = node === root && (field === "bundle" || field === "release");
+      let args;
+      try {
+        args = fieldDef && node.arguments?.length ? getArgumentValues(fieldDef, node, variables) : {};
+      } catch (error) {
+        if (!(error instanceof GraphQLError)) throw error;
+        // A missing parent can leave this error unreachable. Preserve the plan
+        // implied by the other arguments, but leave errors and charges to execute().
+        bundleRoot = false;
+        inventoryRequired = true;
+        args = {};
+        for (const arg of node.arguments ?? []) {
+          const type = fieldDef.args.find(item => item.name === arg.name.value)?.type;
+          if (type) args[arg.name.value] = valueFromAST(arg.value, type, variables);
+        }
+      }
       if (field.endsWith("_stream") || field === "refresh_jobs" || field === "refresh_jobs_by_pk" ||
           aggregateOperations.includes(field)) supported = false;
       for (const arg of node.arguments ?? []) {
-        // Execution coerces singleton list literals (including nested _and and _or).
-        // Plan the same values rather than the untyped syntax tree.
         const argType = fieldDef?.args.find(item=>item.name===arg.name.value)?.type;
         if (!argType) continue;
-        const value = valueFromAST(arg.value, argType, variables);
+        const value = args[arg.name.value];
         try {
           if (arg.name.value === "where") {
             const kind = getNamedType(argType).name.replace(/_bool_exp$/,"");
             const archived = root.name.value.startsWith("historical_");
             const bindings = [kind];
-            this.filter(kind,{where:value,include_archived:archived},bindings);
+            const sql = this.filter(kind,{where:value,include_archived:archived},bindings);
             if (bindings.length + (node === root ? 0 : 1) > 95) supported = false;
+            // Only the date plan needs this limit. Other roots still use SQL
+            // existence checks and charge their own offsets.
+            if (wideFilter(sql)) inventoryRequired = true;
+            if (bundleRoot && usesBundleCounts) countFilters.push(value);
           }
           if (arg.name.value === "columns" && getNamedType(argType).name === "bundle_select_column" &&
               value?.some(imageColumn)) supported = false;
-          if (arg.name.value === "order_by") this.order({order_by:value});
           if (["distinct_on","q","package_name","bundle_id"].includes(arg.name.value) &&
               value != null && (!Array.isArray(value) || value.length)) supported = false;
         } catch (error) { if (error instanceof Unsupported) supported = false; else throw error; }
       }
+      // Aligned snapshots use the published index.
+      const datePage = !this.document?.patchIndexesAligned && bundleRoot && args.order_by?.some(order => order.created_at);
+
+      if (datePage && scopedBundleDate(args)) {
+        // The inventory resolver prepares relationships before reporting a bad
+        // window. Let it preserve error precedence across concurrent fields.
+        if (args.limit !== 0) {
+          try { pagination(args); }
+          catch (error) { if (error instanceof CatalogError) inventoryRequired = true; else throw error; }
+        }
+        const [filter, order] = bundleDateKey(args);
+        const window = queryKey([filter, order, args.offset ?? 0, args.limit ?? 25]);
+        bundleDatePages.set(node, window);
+        dateFilters.add(queryKey(filter));
+        dateWindows.add(window);
+      } else {
+        if (args.order_by) {
+          try { this.order(args); }
+          catch (error) { if (error instanceof Unsupported) supported = false; else throw error; }
+        }
+        // A date lookup must not switch unrelated roots or per-parent lists
+        // from one shared inventory to hundreds of individual SQL queries.
+        if (node === root && field !== "catalog_generation" && field !== "__typename") inventoryRequired = true;
+        const parent = parentType?.name;
+        const relation = relations[parent]?.[field.replace(/_aggregate$/, "")];
+        if (relation && !singleRelations.has(parent + ":" + relation[0])) inventoryRequired = true;
+        const target = relation?.[0] ?? (parent === "bundle" && imageColumn(field) ? "source" : null);
+        if (target && bundleDatePages.has(root))
+          dateRelations.add(JSON.stringify([bundleDatePages.get(root), parent, target]));
+      }
     }
+
     this.deriveBundleCounts = usesBundleCounts && await this.legacyAppIndex();
+    // On uncertified snapshots each public patch_count can expand into a
+    // subquery. Measure the SQL that will run, before sharing any alias's sort.
+    if (this.deriveBundleCounts && bundleDatePages.size && supported && !inventoryRequired)
+      inventoryRequired = countFilters.some(where => wideFilter(this.filter("bundle", {where}, [])));
+    // Count each shared scan, page and singular lookup once, regardless of aliases.
+    // Public pages have at most 100 rows and singular lookups batch 80 at a time.
+    const dateQueries = dateFilters.size + dateWindows.size + 2 * dateRelations.size;
+    if (bundleDatePages.size) {
+      // The inventory reads sources and bundles in pages of 100, including
+      // the final short page. Counts on recovered generations are estimates.
+      // Keep small indexed lookups, but avoid a separate scan per alias when
+      // the whole request could share a cheaper inventory.
+      const pages = n => Number.isSafeInteger(n) && n >= 0 ? Math.floor(n / 100) + 1 : 1;
+      const counts = this.manifest.counts;
+      const inventoryQueries = pages(counts?.sources) + pages(counts?.bundles);
+      const singlePage = 2 + 2 * singleRelations.size;
+      if (inventoryRequired || dateQueries > this.remainingQueries() ||
+          dateQueries > Math.max(singlePage, inventoryQueries)) return null;
+    }
     if (!supported) return null;
     return execute({schema, document, variableValues:variables, operationName:payload.operationName,
       fieldResolver: async (source, args, context, info) => {
         if (["query_root","subscription_root"].includes(info.parentType.name)) {
           let kind = info.fieldName === "release" ? "bundle" : info.fieldName;
           if (kind === "catalog_generation") return this.manifest.generation;
+          if (bundleDatePages.has(info.fieldNodes[0])) return this.bundleDatePage(args);
           if (kind === "historical_releases") return this.history(args);
           if (kind === "historical_release") return (await this.history({id:args.id,limit:1})).data[0] ?? null;
           if (kind === "historical_apps") return (await this.rows("app",{...args,include_archived:true,allowZeroLimit:true})).map(({__kind,__archived,...row})=>row);

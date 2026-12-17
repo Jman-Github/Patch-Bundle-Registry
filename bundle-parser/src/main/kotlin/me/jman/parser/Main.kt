@@ -569,10 +569,11 @@ internal fun generateFallbackPatchList(
     downloadUri: URI, version: String, family: String? = null,
     fetchRelease: ((ReleaseLocation) -> JsonObject?)? = null,
     downloadRepository: ((ReleaseLocation, String, String?) -> String?)? = null,
+    bundleDeadline: Long = Long.MAX_VALUE,
     download: ((String) -> String?)? = null,
 ): JsonArray? {
     if (family == "Reseam") return null // Only the signed catalog supplies Reseam metadata.
-    val lookup = MetadataLookup()
+    val lookup = MetadataLookup(bundleDeadline)
     val text: (String) -> String? = download ?: lookup::downloadPlainText
     val location = parseReleaseLocation(downloadUri)
     if (location == null) {
@@ -607,6 +608,7 @@ internal fun processBundle(
     selectedInputs: List<File>? = null,
     disabledInputs: Set<String> = emptySet(),
     retireOnly: Boolean = false,
+    batch: ExtractionBatch? = null,
     publishList: (File, ByteArray) -> Unit = ::atomicWriteBytes,
 ) {
     val bundleName = bundleFolder.name.removeSuffix("-patch-bundles")
@@ -649,11 +651,12 @@ internal fun processBundle(
                               parsedBundle.providerDigest, runtimeFingerprint())
             }
             val binding = existingContent?.binding
+            val budget = ExtractionBudget()
             val extracted = when {
                 retireOnly -> RuntimeResult(null, "provider_cooldown", paused = true)
                 extract != null -> extract(downloadUri, legacy)
                 else -> extractWithRuntimes(downloadUri, legacy, family, paused, force, parsedBundle.providerDigest,
-                    exportAuditHash = binding?.takeIf { it.requireAuditedExports }?.fileHash)
+                    exportAuditHash = binding?.takeIf { it.requireAuditedExports }?.fileHash, batch = batch, budget = budget)
             }
             val digestMismatch = extracted.status == "artifact_digest_mismatch" ||
                 (extracted.hash != null && !matchesProviderDigest(
@@ -744,7 +747,7 @@ internal fun processBundle(
                 extraction.patches?.let(::canonicalizePatchArray)
                     ?: embedded?.let(::canonicalizePatchArray)
                     ?: if (fallback != null) fallback(downloadUri, parsedBundle.version)
-                    else generateFallbackPatchList(downloadUri, parsedBundle.version, family)
+                    else generateFallbackPatchList(downloadUri, parsedBundle.version, family, bundleDeadline = budget.deadline)
             } catch (_: ProviderCooldown) {
                 pauseExtraction(cooldown = true)
                 return@processVariant
@@ -802,6 +805,10 @@ fun main(args: Array<String>) {
         }.toString())
         return
     }
+    if (args.firstOrNull() == "--prepare-dex" || args.firstOrNull() == "--prepare-jvm") {
+        prepareExportsWorker(args)
+        return
+    }
     if (args.firstOrNull() == "--runtime-worker") {
         runtimeWorker(args)
         return
@@ -829,14 +836,17 @@ fun main(args: Array<String>) {
         it.isDirectory && it.name !in disabledFolders && "bundles/${it.name}" !in disabledFolders
     }?.sortedBy { it.name } ?: emptyList()
     FreshAppPackages.reset()
+    val batch = ExtractionBatch()
     try {
         Logger.info("Extraction workers: $workers")
-        processDirectories(current, workers) { folder -> processBundle(folder, disabledInputs = disabledFolders) }
+        processDirectories(current, workers) { folder ->
+            processBundle(folder, disabledInputs = disabledFolders, batch = batch)
+        }
         val work = historicalWork(File(root, "internal/cache/history"), batchSize, runtimeFingerprint(), disabledFolders)
         Logger.info("History extraction queue: ${work.latest.size} latest, ${work.historical.size} older selected, ${work.deferred} deferred")
         fun processHistory(folders: Map<File, List<File>>, maxSeconds: Long? = null): Int =
             processDirectories(folders.keys.toList(), workers, maxSeconds) { folder ->
-                processBundle(folder, selectedInputs = folders.getValue(folder))
+                processBundle(folder, selectedInputs = folders.getValue(folder), batch = batch)
             }
         // Revalidate ownership locally, outside both extraction queues and their budgets.
         for (input in work.retirements) {
@@ -845,7 +855,10 @@ fun main(args: Array<String>) {
         processHistory(work.latest)
         val attempted = processHistory(work.historical, historySeconds)
         Logger.info("Historical extraction attempted $attempted bundles; ${work.deferred + work.historical.size - attempted} deferred to the next refresh")
-    } finally { FreshAppPackages.flush() }
+    } finally {
+        batch.close()
+        FreshAppPackages.flush()
+    }
 }
 
 internal data class ReleaseLocation(
@@ -1095,12 +1108,13 @@ private fun fetchMetadataResponse(
     url: String,
     accept: String? = null,
     originHeaders: Map<String, String> = emptyMap(),
+    bundleDeadline: Long,
 ): MetadataHttpResponse {
     val parsedUri = parseDownloadUri(url)
         ?.takeIf { it.scheme.lowercase(Locale.ROOT) in setOf("http", "https") }
         ?: error("Invalid metadata URL")
     val output = ByteArrayOutputStream()
-    val response = downloadHttp(parsedUri.toURL(), output, originHeaders, metadataDeadlineNanos(),
+    val response = downloadHttp(parsedUri.toURL(), output, originHeaders, minOf(bundleDeadline, metadataDeadlineNanos()),
         metadataMaxBytes().toLong(), "Metadata response exceeds size limit", accept)
     val code = response.statusCode()
     val body = if (code == HttpURLConnection.HTTP_OK)
@@ -1111,7 +1125,7 @@ private fun fetchMetadataResponse(
 
 // A missing ref is conclusive only if every candidate could be checked. Keep this state local
 // to one release so a successful sibling or branch can still complete the lookup.
-private class MetadataLookup {
+private class MetadataLookup(private val bundleDeadline: Long = Long.MAX_VALUE) {
     private var incomplete = false
     private var cooldown: ProviderCooldown? = null
 
@@ -1125,7 +1139,7 @@ private class MetadataLookup {
 
     fun request(url: String, accept: String? = null, originHeaders: Map<String, String>): MetadataHttpResponse {
         val response = try {
-            fetchMetadataResponse(url, accept, originHeaders)
+            fetchMetadataResponse(url, accept, originHeaders, bundleDeadline)
         } catch (error: Exception) {
             if (error is ProviderCooldown) cooldown = error
             if (error is InterruptedException) Thread.currentThread().interrupt()

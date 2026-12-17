@@ -82,13 +82,15 @@ class TaggedFallbackMetadataTest {
         assertTrue(calls.isEmpty())
     }
 
-    private fun runInstalledParser(root: File, historyLimit: Int? = null): File {
+    private fun runInstalledParser(root: File, historyLimit: Int? = null, metadataSeconds: Int = 1,
+                                   temporaryDirectory: File? = null): File {
         val log = File(root, "parser.log")
         val parser = ProcessBuilder(
             File(System.getProperty("java.home"), "bin/java").absolutePath,
-            "-Dcatalog.metadata.timeout_seconds=1", "-cp", File("build/install/bundle-parser/lib/*").absolutePath,
+            "-Dcatalog.metadata.timeout_seconds=$metadataSeconds", "-cp", File("build/install/bundle-parser/lib/*").absolutePath,
             "me.jman.parser.MainKt"
         ).directory(root).restrictWorkerEnvironment().apply {
+            if (temporaryDirectory != null) command().add(1, "-Djava.io.tmpdir=${temporaryDirectory.absolutePath}")
             if (historyLimit != null) environment()["CATALOG_HISTORICAL_BATCH_SIZE"] = historyLimit.toString()
         }.redirectErrorStream(true).redirectOutput(log).start()
         try {
@@ -250,7 +252,11 @@ class TaggedFallbackMetadataTest {
         } finally { blocked.stop(0); open.stop(0); root.deleteRecursively() }
     }
 
-    @Test fun cooledHistoryRetiresOnlyReplacedOwnedInventoriesAndRetriesAfterExpiry() {
+    @Test fun cooledHistoryRetiresOnlyReplacedOwnedInventoriesAndRetriesAfterExpiry() = cooledHistory(false)
+
+    @Test fun unavailableBatchStorageDoesNotBlockLocalRetirement() = cooledHistory(true)
+
+    private fun cooledHistory(blockTemporaryDirectory: Boolean) {
         val root = createTempDirectory("cooled-inventories-").toFile()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val requests = CopyOnWriteArrayList<String>()
@@ -292,7 +298,9 @@ class TaggedFallbackMetadataTest {
             File(root, "internal/cache/disabled-extraction.json").writeText(
                 """["history/${folder.name}/demo-disabled-patches-bundle.json"]""")
 
-            val log = runInstalledParser(root, historyLimit = 1).readText()
+            // The process cannot allocate a temporary directory, but the history folder is writable.
+            val blocked = if (blockTemporaryDirectory) File(root, "not-a-directory").apply { writeText("file") } else null
+            val log = runInstalledParser(root, historyLimit = 1, temporaryDirectory = blocked).readText()
             assertTrue(requests.isEmpty(), log)
             assertTrue("0 latest, 0 older selected, 0 deferred" in log, log)
             preserved.forEach { (file, before) -> assertEquals(before, file.readText(), file.name) }
@@ -311,6 +319,48 @@ class TaggedFallbackMetadataTest {
             handoff.writeText("""{"$origin":1}""")
             val retry = runInstalledParser(root, historyLimit = 1)
             assertEquals(listOf("/changed.rvp"), requests, retry.readText())
+        } finally { server.stop(0); root.deleteRecursively() }
+    }
+
+    @Test fun fallbackRequestsShareTheBinaryDeadlineAndRemainRetryable() {
+        val root = createTempDirectory("bundle-deadline-").toFile()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val authority = "127.0.0.1:${server.address.port}"
+        val refs = CopyOnWriteArrayList<String>()
+        server.createContext("/") { exchange ->
+            exchange.use {
+                val bytes = if (it.requestURI.path.startsWith("/api/")) {
+                    refs += it.requestURI.query
+                    if (refs.size == 1) Thread.sleep(1600)
+                    payload.toByteArray()
+                } else {
+                    if (refs.isEmpty()) Thread.sleep(750)
+                    "not a jar".toByteArray()
+                }
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.write(bytes)
+            }
+        }
+        server.start()
+        try {
+            val config = File(root, "config").apply { mkdir() }
+            File(config, "git-hosts.json").writeText("""{"$authority":"gitlab"}""")
+            File(config, "patcher-runtimes.json").writeText(
+                """{"worker":{"bundle_timeout_seconds":2},"runtimes":[]}""")
+            val folder = File(root, "internal/cache/bundles/demo-patch-bundles").apply { mkdirs() }
+            val uri = "http://$authority/group/project/-/releases/v1/downloads/patches.rvp"
+            File(folder, "demo-latest-patches-bundle.json").writeText("""{"version":"v1","download_url":"$uri"}""")
+            val proof = File(folder, "demo-latest-extraction.json")
+            val list = File(folder, "demo-latest-patches-list.json")
+            val log = runInstalledParser(root, metadataSeconds = 5)
+            val tag = "ref=refs/tags/v1"
+            assertEquals(listOf(tag), refs, log.readText())
+            assertFalse(list.exists(), "A late tag response must not publish a list")
+            assertFalse(assertNotNull(readExtractionRecord(proof)).terminal)
+            runInstalledParser(root, metadataSeconds = 5)
+            assertEquals(listOf(tag, tag), refs)
+            assertEquals(1, readExtractionRecord(proof)?.fallback_patch_count)
+            assertTrue(list.isFile)
         } finally { server.stop(0); root.deleteRecursively() }
     }
 

@@ -13,29 +13,41 @@ import java.util.zip.ZipFile
 import kotlinx.serialization.json.*
 import org.objectweb.asm.*
 
-private data class ReseamExport(val owner: String, val name: String, val method: Boolean)
+private data class ReseamExport(val owner: String, val name: String, val method: Boolean, val descriptor: String)
 
-/** Early containers embed their matching JVM SDK, before the native CLI supported JSON inspection. */
-internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
+private fun readLegacyHeader(artifact: File, workspace: File): JsonObject {
     workspace.mkdirs()
     // A configured checkout owns its reader, even if the launch directory also contains scripts.
     val configDir = defaultRuntimeConfigFile().absoluteFile.parentFile
     val root = if (configDir.name == "config") configDir.parentFile else catalogProjectRoot()
     val script = File(root, "scripts/reseam_legacy.py")
-    check(script.isFile) { "Legacy Reseam container reader is missing" }
+    if (!script.isFile) throw RuntimeStartupFailure("Legacy Reseam container reader is missing")
     val headerFile = File(workspace, "manifest.json")
-    val errorLog = File(workspace, "manifest-error.log")
-    val process = ProcessBuilder(System.getenv("PYTHON") ?: "python", script.absolutePath, artifact.absolutePath)
-        .redirectOutput(headerFile).redirectError(errorLog).start()
+    val process = try {
+        ProcessBuilder(System.getenv("PYTHON") ?: "python", script.absolutePath, artifact.absolutePath)
+            .redirectOutput(headerFile).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    } catch (error: java.io.IOException) {
+        throw RuntimeStartupFailure("Could not start the legacy Reseam container reader", error)
+    }
     try {
-        val finished = process.waitFor(15, TimeUnit.SECONDS)
-        require(finished && process.exitValue() == 0) {
-            val detail = if (!finished) "timed out" else runCatching {
-                errorLog.takeIf(File::isFile)?.readLines()?.lastOrNull { it.isNotBlank() }?.trim()?.take(200)
-            }.getOrNull()
-            if (detail.isNullOrEmpty()) "Legacy Reseam container validation failed"
-            else "Legacy Reseam container validation failed: $detail"
+        if (!process.waitFor(15, TimeUnit.SECONDS))
+            throw RuntimeStartupFailure("Legacy Reseam container reader timed out")
+        val header = try {
+            Json.parseToJsonElement(headerFile.readText()).jsonObject
+        } catch (error: Exception) {
+            throw RuntimeStartupFailure("Missing or invalid legacy Reseam reader response", error)
         }
+        // Python itself can exit with code 2 before the reader even starts.
+        if (process.exitValue() == 2 && header == buildJsonObject { put("failure_kind", "invalid_container") })
+            throw IllegalArgumentException("Invalid legacy Reseam container")
+        val publisher = header["publisher"] as? JsonObject
+        val jars = header["jars"] as? JsonArray
+        if (process.exitValue() != 0 || publisher == null || jars.isNullOrEmpty() ||
+            listOf("name", "author", "description", "public_key").any { (publisher[it] as? JsonPrimitive)?.isString != true } ||
+            jars.any { it !is JsonPrimitive || !it.isString } ||
+            listOf("manifest", "signature").any { (header[it] as? JsonPrimitive)?.isString != true })
+            throw RuntimeStartupFailure("Incomplete legacy Reseam reader response")
+        return header
     } finally {
         if (process.isAlive) {
             runCatching { process.toHandle().descendants().forEach { it.destroyForcibly() } }
@@ -43,7 +55,11 @@ internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
             process.waitFor(5, TimeUnit.SECONDS)
         }
     }
-    val header = Json.parseToJsonElement(headerFile.readText()).jsonObject
+}
+
+/** Early containers embed their matching JVM SDK, before the native CLI supported JSON inspection. */
+internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
+    val header = readLegacyHeader(artifact, workspace)
     val publisher = header.getValue("publisher").jsonObject
     val keyHex = publisher.getValue("public_key").jsonPrimitive.content
     val keyBytes = keyHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -99,8 +115,11 @@ internal fun inspectLegacyReseam(artifact: File, workspace: File): JsonObject {
             for (jar in jars) {
                 for (export in reseamExports(jar)) {
                     val owner = loader.loadClass(export.owner)
-                    val patch = if (export.method) owner.getDeclaredMethod(export.name).apply { isAccessible = true }.invoke(null)
-                        else owner.getDeclaredField(export.name).apply { isAccessible = true }.get(null)
+                    val patch = if (export.method)
+                        owner.patchGetter(export.name, export.descriptor).apply { isAccessible = true }.invoke(null)
+                    else owner.declaredFields.single {
+                        it.name == export.name && it.type == patchType
+                    }.apply { isAccessible = true }.get(null)
                     require(patch != null) { "Legacy Reseam patch export is null" }
                     visit(patch, export.name.removePrefix("get"))
                 }
@@ -132,14 +151,14 @@ private fun reseamExports(file: File): List<ReseamExport> {
                                             signature: String?, value: Any?): FieldVisitor? {
                         if (access and Opcodes.ACC_STATIC != 0 &&
                             descriptor == "Lapp/reseam/patch/ReseamPatch;")
-                            exports += ReseamExport(owner, name, false)
+                            exports += ReseamExport(owner, name, false, descriptor)
                         return null
                     }
                     override fun visitMethod(access: Int, name: String, descriptor: String,
                                              signature: String?, exceptions: Array<out String>?): MethodVisitor? {
                         if (access and Opcodes.ACC_STATIC != 0 && access and Opcodes.ACC_PUBLIC != 0 &&
                             descriptor == "()Lapp/reseam/patch/ReseamPatch;")
-                            exports += ReseamExport(owner, name, true)
+                            exports += ReseamExport(owner, name, true, descriptor)
                         return null
                     }
             }, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
