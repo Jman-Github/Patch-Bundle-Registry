@@ -13,15 +13,6 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
     text_key("", locale)
     profile = locale.lower().replace("-", "").replace("_", "").replace(".", "")
     binary_locale = profile in {"c", "posix", "cutf8"}
-    records = [
-        {
-            **row,
-            "catalog_id": row["id"],
-            "id": row["legacy_id"],
-            "bundle_fk": bundles[row["bundle_id"]]["legacy_id"],
-        }
-        for row in rows
-    ]
     columns = [
         "id",
         "catalog_id",
@@ -36,7 +27,7 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
         "hidden",
     ]
     result = {
-        "count": len(records),
+        "count": 0,
         "distinct": {},
         "nonnull": {},
         "aggregate": {},
@@ -44,22 +35,41 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
         "null_masks": {},
         "text_extrema": {name: {"min": {}, "max": {}} for name in ("C", "en_US.utf8")},
     }
-    for row in records:
-        mask = sum(1 << index for index, field in enumerate(columns) if row.get(field) is None)
+    # Keep just the scalar columns, not a second inventory of patch dictionaries.
+    projected = {field: [] for field in columns}
+    for row in rows:
+        result["count"] += 1
+        record = {
+            **row,
+            "catalog_id": row["id"],
+            "id": row["legacy_id"],
+            "bundle_fk": bundles[row["bundle_id"]]["legacy_id"],
+        }
+        mask = 0
+        for index, field in enumerate(columns):
+            value = record.get(field)
+            if value is None:
+                mask |= 1 << index
+            else:
+                projected[field].append(value)
         key = str(mask)
         result["null_masks"][key] = result["null_masks"].get(key, 0) + 1
     for field in columns:
-        values = [row[field] for row in records if row.get(field) is not None]
-        result["distinct"][field] = len(set(values))
+        values = projected.pop(field)
+        unique = set(values)
+        result["distinct"][field] = len(unique)
         result["nonnull"][field] = len(values)
         # Histories repeat patch text across releases. Calculate each distinct
         # text key once, and reuse it for both extrema.
         extrema = {}
         if values:
-            unique = set(values)
             if all(isinstance(value, str) for value in unique):
-                keyed = [(text_key(value), value) for value in unique]
-                utf8 = {"min": min(keyed)[1], "max": max(keyed)[1]}
+                keyed = ((text_key(value), value) for value in unique)
+                low = high = next(keyed)
+                for entry in keyed:
+                    low = min(low, entry)
+                    high = max(high, entry)
+                utf8 = {"min": low[1], "max": high[1]}
                 binary = {"min": min(unique), "max": max(unique)}
                 for name, selected in (("C", binary), ("en_US.utf8", utf8)):
                     for op, value in selected.items():
@@ -68,6 +78,11 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
             else:
                 extrema = {"min": min(unique), "max": max(unique)}
 
+        numeric = values and all(isinstance(item, int | float) for item in values)
+        if numeric:
+            total = sum(values)
+            average = total / len(values)
+            squares = sum((item - average) ** 2 for item in values)
         for op in [
             "min",
             "max",
@@ -86,10 +101,7 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
                     value = extrema["min"]
                 elif op == "max":
                     value = extrema["max"]
-                elif all(isinstance(item, int | float) for item in values):
-                    total = sum(values)
-                    average = total / len(values)
-                    squares = sum((item - average) ** 2 for item in values)
+                elif numeric:
                     sample = op in {"variance", "var_samp", "stddev", "stddev_samp"}
                     variance = (
                         None

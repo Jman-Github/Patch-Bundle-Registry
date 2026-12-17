@@ -111,6 +111,10 @@ def merge_ids(*registries):
 
 
 def public_patch_rows(records, *, snapshot=False, bundle_ids=None):
+    return dict(iter_public_patches(records, snapshot=snapshot, bundle_ids=bundle_ids))
+
+
+def iter_public_patches(records, *, snapshot=False, bundle_ids=None):
     # Snapshot statistics include every published patch for enabled sources.
     # D1 additionally excludes retired bundles and internal patches from older imports.
     enabled = {key for (kind, key), row in records.items() if kind == "source" and row["enabled"]}
@@ -120,11 +124,86 @@ def public_patch_rows(records, *, snapshot=False, bundle_ids=None):
         and (bundle_ids is None or key in bundle_ids)
         and (snapshot or row.get("availability") != "unavailable")
     }
-    return {
-        key: row for (kind, key), row in records.items()
-        if kind == "patch" and row["bundle_id"] in bundles
-        and (snapshot or not is_internal_patch(row))
-    }
+    for (kind, key), row in records.items():
+        if (kind == "patch" and row["bundle_id"] in bundles
+                and (snapshot or not is_internal_patch(row))):
+            yield key, row
+
+
+def indexes_match(indexed, records, recovered):
+    # Recovered pages are rebuilt from the reconciled records. Account for their
+    # new rows before comparing, but keep exact equality for every other row.
+    if recovered:
+        indexed.update(iter_public_patches(records, snapshot=True, bundle_ids=recovered))
+    for key, row in iter_public_patches(records):
+        if indexed.pop(key, None) != row:
+            return False
+    return not indexed
+
+
+def recovery_memory(stage):
+    if sys.platform != "linux":
+        return
+    try:
+        with Path("/proc/self/status").open(encoding="ascii", errors="replace") as status:
+            rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return
+    print(json.dumps({"cloudflare_memory": {
+        "phase": "index_recovered_inventory", "stage": stage, "rss_kib": rss,
+    }}), flush=True)
+
+
+@contextmanager
+def parked_inventory(records, recovered, patch_aliases, scratch):
+    """Keep only records that recovery reads or edits while rebuilding public indexes."""
+    working = {}
+    aliases = set(patch_aliases.values())
+    path = scratch / "inventory.jsonl.gz"
+    try:
+        # Write batches so the JSON reader can share field names across related rows.
+        # Leave keys in place to preserve iteration order and avoid growing a second map.
+        with gzip.open(path, "wb", compresslevel=1) as output:
+            batch = []
+            for identity in records:
+                kind, key = identity
+                row = records[identity]
+                keep = kind in {"app", "bundle", "package"} or (
+                    kind == "patch" and (
+                        row["bundle_id"] in recovered or key in aliases
+                    )
+                )
+                if not keep:
+                    shared = (
+                        kind == "patch" and row.get("compatiblePackages") is row["packages"]
+                    )
+                    if shared:
+                        row = {k: v for k, v in row.items() if k != "compatiblePackages"}
+                    batch.append((kind, key, row, shared))
+                    records[identity] = None
+                    del row
+                    if len(batch) == 512:
+                        output.write(encode(batch))
+                        batch.clear()
+                else:
+                    working[identity] = row
+                    records[identity] = None
+            if batch:
+                output.write(encode(batch))
+                batch.clear()
+            row = None
+        recovery_memory("before_indexes")
+        yield working
+        records.update(working)
+        with gzip.open(path, "rb") as stream:
+            for line in stream:
+                for kind, key, restored, shared in json.loads(line):
+                    if shared:
+                        restored["compatiblePackages"] = restored["packages"]
+                    records[kind, key] = restored
+        recovery_memory("restored_records")
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def missing_bundle_aliases(current, previous):
@@ -275,7 +354,9 @@ def retired_record(row):
     return {**row, "is_latest": False, "availability": "unavailable", "channels": []}
 
 
-def rollback_history(current, active, tip, configured, *, scans=None):
+def rollback_history(
+    current, active, tip, configured, *, scans=None, skipped_patches=()
+):
     """Reconcile the working record maps and return tip records requiring verification."""
     retained = {}
 
@@ -404,12 +485,18 @@ def rollback_history(current, active, tip, configured, *, scans=None):
     if recovered:
         # Replace the old inventory as a unit, including links whose patch IDs
         # survived the replacement. Only the in-memory working copy changes here.
-        stale = {key for (kind, key), row in active.items()
-                 if kind == "patch" and row["bundle_id"] in recovered}
+        stale = {
+            key for (kind, key), row in active.items()
+            if kind == "patch" and row["bundle_id"] in recovered
+        }
+        stale.update(
+            key for key in skipped_patches
+            if ("patch", key) in current and current["patch", key]["bundle_id"] in recovered
+        )
         links = [key for key, row in active.items()
                  if key[0] == "patch_package" and row["patch_id"] in stale]
         for key in stale:
-            del active["patch", key]
+            active.pop(("patch", key), None)
         for key in links:
             del active[key]
 
@@ -941,17 +1028,44 @@ class Cloud:
             temporary.write_bytes(body)
             temporary.replace(target)
 
-    def publication_records(self, document):
+    def publication_records(self, document, *, current=None, skipped_patches=None):
         records, archived = {}, {}
-        if document:
-            for item in self.iter_records(document):
-                identity = (item["kind"], item["key"])
-                if identity in records:
-                    raise ValueError("Previous snapshot contains duplicate record identities")
-                records[identity] = item["data"]
-                if item["kind"] == "patch" and "snapshot_compatibility" in item:
-                    archived[item["key"]] = item["snapshot_compatibility"]
+        if not document:
+            return records, archived
+        skipped = set()
+        for item in self.iter_records(document):
+            kind, key, row = item["kind"], item["key"], item["data"]
+            identity = (kind, key)
+            if identity in records or identity in skipped:
+                raise ValueError("Previous snapshot contains duplicate record identities")
+            if kind == "patch" and "snapshot_compatibility" in item:
+                archived[key] = item["snapshot_compatibility"]
+            # Reconciliation retains missing rows, never replaces a fresh patch or link.
+            # Only omit overlaps whose current owner already exists in this generation:
+            # a provisional bundle can still be rekeyed. Unordered legacy blocks simply
+            # keep more rows. The D1 diff reads the complete physical tip separately.
+            if current is not None and kind in ("patch", "patch_package") and identity in current:
+                fresh = current[identity]
+                owner = fresh if kind == "patch" else current.get(("patch", fresh["patch_id"]))
+                if owner and ("bundle", owner["bundle_id"]) in records and (
+                    kind != "patch" or row["bundle_id"] == owner["bundle_id"]
+                ):
+                    skipped.add(identity)
+                    if skipped_patches is not None and kind == "patch":
+                        skipped_patches.add(key)
+                    continue
+            records[identity] = row
         return records, archived
+
+    def diff_inputs(self, records, previous):
+        # Replay verified, locally cached blocks one at a time. After rollback
+        # or repair the physical tip can differ from the active snapshot.
+        if previous:
+            for item in self.iter_records(previous):
+                identity = item["kind"], item["key"]
+                yield *identity, records.pop(identity, None), item["data"]
+        for kind, key in sorted(records):
+            yield kind, key, records.pop((kind, key)), None
 
     def recovered_compatibility(self, document, bundle_ids):
         # D1 normalizes package restrictions for SQL. Recover the original JSON
@@ -1040,6 +1154,7 @@ class Cloud:
             if kind == "app" and row.get("metadata_source") != "manual"
         }
         apps.update(db.read_json(ROOT / "database/app-metadata.json", {}).get("apps", {}))
+        recovery_memory("loaded_pages")
         files = db.public_indexes(
             db.read_json(ROOT / "config/site.json"), sources, bundles, rows,
             db.read_json(ROOT / "database/ids.json"),
@@ -1075,15 +1190,31 @@ class Cloud:
         # It is not an extraction proof and must not populate the private patch list.
         from scripts.notify_catalog_update import notification_inventory
 
-        comparisons = {
+        notification_inventories = {}
+        comparison_bundles = {
             key: [] for key in recovered if records["bundle", key]["metadata_status"] == "verified"
         }
         for patch in rows:
-            if patch["bundle_id"] in comparisons:
-                comparisons[patch["bundle_id"]].append(patch)
+            if patch["bundle_id"] in comparison_bundles:
+                comparison_bundles[patch["bundle_id"]].append(patch)
+        patch = None
+        for key, patches in comparison_bundles.items():
+            notification_inventories[key] = notification_inventory(patches)
+        patches = None
+        del comparison_bundles, patches
+        count = len(rows)
+        del rows
         hashes = {name: row["sha256"] for name, row in manifest["files"].items()}
         history = base / "history.json"
-        if aliases or comparisons:
+
+        def snapshot_items():
+            recovery_memory("writing_indexes")
+            for name in list(files):
+                yield name, files.pop(name)
+            if not aliases and not notification_inventories:
+                yield "history.json", history
+                return
+            recovery_memory("before_history")
             # Verify the original input, but keep the corrected identity on the next
             # compact refresh. The failed extraction itself must remain unverified.
             body = history.read_bytes()
@@ -1095,12 +1226,14 @@ class Cloud:
                     raise ValueError("Conflicting recovered bundle identities")
                 private[key] = private.pop(alias)
                 private[key]["bundle"].update(id=key, legacy_id=records["bundle", key]["id"])
-            for key, patches in comparisons.items():
-                private[key]["notification_inventory"] = notification_inventory(patches)
-            files["history.json"] = dict(sorted(private.items()))
-        else:
-            files["history.json"] = history
-        generation, metadata = db.write_snapshot(scratch, files)
+            for key, inventory in notification_inventories.items():
+                private[key]["notification_inventory"] = inventory
+            entries = dict(sorted(private.items()))
+            del private
+            recovery_memory("writing_history")
+            yield "history.json", entries
+
+        generation, metadata = db.write_snapshot_items(scratch, snapshot_items())
         snapshot = "snapshots/" + generation
         if "history.json" not in hashes:
             with (scratch / snapshot / "history.json").open("rb") as stream:
@@ -1109,7 +1242,7 @@ class Cloud:
             raise ValueError("Snapshot base integrity mismatch")
         return {
             **manifest, "snapshot": snapshot, "generation": generation, "files": metadata,
-            "counts": {**manifest["counts"], "patches": len(rows)},
+            "counts": {**manifest["counts"], "patches": count},
         }
 
     def publish(self, require_complete=True, *, notification_output=None):
@@ -1176,6 +1309,8 @@ class Cloud:
                     for url in required
                 ):
                     raise ValueError("Historical reconciliation incomplete; publication refused")
+                del inventory, required, states, issue_sources
+            del snapshot_sources
         with self.phase("read_previous_generation"):
             active = self.active()
             if active and not require_complete:
@@ -1230,12 +1365,15 @@ class Cloud:
             # A rollback can leave a damaged physical tip. Only skip uploads and checks
             # for the active generation or objects independently verified in this run.
             trusted = self.object_digests(active_document) if active_document else set()
-            previous_data, archived = self.publication_records(active_document)
+            skipped_active_patches = set()
+            previous_data, archived = self.publication_records(
+                active_document, current=records, skipped_patches=skipped_active_patches
+            )
             tip_bundles = set()
             physical_data = previous_data
             after_rollback = bool(active_document and previous is not active_document)
             if previous is not active_document:
-                physical_data, tip_archived = self.publication_records(previous)
+                physical_data, tip_archived = self.publication_records(previous, current=records)
                 if active_document:
                     rollback = {}
                     if archive_path.exists():
@@ -1245,7 +1383,8 @@ class Cloud:
                     if rollback.get("generations") == lineage:
                         scans = rollback["scans"]
                     history = rollback_history(
-                        records, previous_data, physical_data, configured, scans=scans
+                        records, previous_data, physical_data, configured, scans=scans,
+                        skipped_patches=skipped_active_patches,
                     )
                     if history:
                         # A rollback may have followed a damaged publication. Check both stores
@@ -1318,6 +1457,7 @@ class Cloud:
                     patch = records.get(("patch", row["patch_id"]))
                     if patch is not None and patch["bundle_id"] in replace_associations:
                         superseded_associations.add(key[1])
+            patch = None  # Do not hold the last matching patch across the rebuild.
             # Retain upstream release deletions for configured (including disabled) sources.
             # Removing the source itself is an explicit purge.
             for key, row in previous_data.items():
@@ -1395,18 +1535,22 @@ class Cloud:
                                (active_document, needed - tip_bundles)):
             if document and keys:
                 archived.update(self.recovered_compatibility(document, keys))
+        row = old = None
+        del previous_data, physical_data
+        # Recovery only relabels packages and normalizes options on the recovered
+        # patches. Neither changes visibility or the comparison of untouched rows.
+        indexes_aligned = indexes_match(indexed_patches, records, recovered)
+        del indexed_patches
         if recovered or aliases:
-            with self.phase("index_recovered_inventory"):
+            with self.phase("index_recovered_inventory"), parked_inventory(
+                records, recovered, patch_aliases, scratch
+            ) as working:
                 manifest = self.recovered_snapshot(
-                    snapshot_root, manifest, records, recovered, archived, aliases, patch_aliases,
+                    snapshot_root, manifest, working, recovered, archived, aliases, patch_aliases,
                     scratch,
                 )
                 snapshot_root = scratch / manifest["snapshot"]
-                indexed_patches.update(
-                    public_patch_rows(records, snapshot=True, bundle_ids=recovered)
-                )
-        indexes_aligned = indexed_patches == public_patch_rows(records)
-        del indexed_patches
+            del working
         base_generation = manifest["generation"]
 
         def finish(document, *, activated_tip=False):
@@ -1457,7 +1601,7 @@ class Cloud:
             or had_pending_purge
         )
         if active and active["generation"] == generation:
-            del previous_data, physical_data, records
+            del records
             if source_purge_needed and not active_document.get("source_purge_pending"):
                 active_document["source_purge_pending"] = True
                 self.put(active["manifest_key"], encode(active_document))
@@ -1468,7 +1612,7 @@ class Cloud:
         existing = next((row for row in ready if row["generation"] == generation), None)
         repairing = False
         if existing:
-            del previous_data, records
+            del records
             with self.phase("verify_existing_generation"):
                 document = self.document(existing)
                 self.verify_document(document)
@@ -1515,22 +1659,12 @@ class Cloud:
                             or bool(document.get("source_purge_pending"))
                             or bool(previous and previous.get("source_purge_pending"))
                         )
-                        physical_data = (
-                            {
-                                (item["kind"], item["key"]): item["data"]
-                                for item in self.iter_records(tip_doc)
-                            }
-                            if tip_doc
-                            else {}
-                        )
                     records = {
                         (item["kind"], item["key"]): item["data"]
                         for item in self.iter_records(document)
                     }
-                    previous_data = {}
                     existing = None
             if existing:
-                del physical_data
                 if source_purge_needed and not document.get("source_purge_pending"):
                     document["source_purge_pending"] = True
                     self.put(existing["manifest_key"], encode(document))
@@ -1573,16 +1707,15 @@ class Cloud:
                     ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq=?", [abandoned]),
                 ])
                 self.sql("DELETE FROM catalog_generations WHERE seq=?", [abandoned])
-        # Drop both record maps before snapshot upload and archive compression.
+        # Keep only the archive rows after the diff consumes the new records.
         history_records = [
             {"kind": kind, "key": key, "data": row}
             for (kind, key), row in records.items()
             if kind in ("history_release", "history_source")
         ]
         with self.phase("diff_d1_records"):
-            del previous_data
             pending_rows = []
-            expired = sorted(key for key in physical_data if key not in records)
+            expired = []
             record_count = len(records)
             writes = 0
             changed_kinds, metadata_only = Counter(), Counter()
@@ -1592,11 +1725,11 @@ class Cloud:
                 "last_verified_at",
                 "patch_refresh_attempted_at",
             }
-            # Release both row objects as queued writes grow. The archive holds its own
-            # references to the history rows it needs after this loop.
-            for kind, key in sorted(records):
-                row = records.pop((kind, key))
-                old = physical_data.pop((kind, key), None)
+
+            for kind, key, row, old in self.diff_inputs(records, previous):
+                if row is None:
+                    expired.append((kind, key))
+                    continue
                 digest = record_hash(row)
                 if old is not None and record_hash(old) == digest:
                     continue
@@ -1610,7 +1743,10 @@ class Cloud:
                     k: v for k, v in row.items() if k not in volatile
                 }:
                     metadata_only[kind] += 1
-            del physical_data, records
+
+            pending_rows.sort(key=lambda row: (row[0], row[1]))
+            expired.sort()
+            del records
         names = set(manifest["files"]) | {"history.json"}
         paths = {name: snapshot_root / name for name in sorted(names)}
         with self.phase("upload_snapshot"):

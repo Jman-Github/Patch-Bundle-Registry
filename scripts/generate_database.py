@@ -660,6 +660,11 @@ def stable_refresh_attempts(output, previous_path, bundles, summaries):
 
 def write_snapshot(output, files):
     """Stage each JSON file without keeping a second, serialized catalog in memory."""
+    return write_snapshot_items(output, files.items())
+
+
+def write_snapshot_items(output, items):
+    """Allow recovery to release each public file before loading private history."""
     snapshots = (output / "snapshots").resolve()
     if not snapshots.is_relative_to(output.resolve()):
         raise ValueError("Snapshot directory escaped database output")
@@ -668,7 +673,7 @@ def write_snapshot(output, files):
     # Same filesystem as the destination for atomic rename; Git ignores interrupted builds.
     with TemporaryDirectory(dir=snapshots, prefix=".staging-") as folder:
         staged = Path(folder) / "snapshot"
-        for name, value in files.items():
+        for name, value in items:
             relative = Path(name)
             if relative.anchor or ".." in relative.parts:
                 raise ValueError("Expected a relative snapshot file name")
@@ -694,6 +699,7 @@ def write_snapshot(output, files):
                     "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
                     "bytes": path.stat().st_size,
                 }
+            value = None
         hashes = {name: row["sha256"] for name, row in metadata.items()}
         generation = digest(encoded(hashes))[:24]
         target = snapshots / generation
