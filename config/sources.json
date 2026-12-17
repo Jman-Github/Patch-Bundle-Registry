@@ -5779,5 +5779,40 @@
     "patches": "https://github.com/Summitfox/Morphe-Patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-59": {
+    "patches": "https://github.com/abadi718/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "oscartv-patches": {
+    "patches": "https://github.com/aelrased/OscarTV-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "swiftkey-gigaam-offline-voice": {
+    "patches": "https://github.com/ElectroUndead/SwiftKey-GigaAM-Offline-Voice",
+    "integrations": false,
+    "disabled": false
+  },
+  "laftel-patches": {
+    "patches": "https://github.com/hanabi-flex/laftel-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "stremio-morphe-patches-2": {
+    "patches": "https://github.com/KW1J/stremio-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "coloros17-gboard-patches": {
+    "patches": "https://github.com/lunar-os/coloros17-gboard-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "edits-morphe-patches": {
+    "patches": "https://github.com/supSugam/edits-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
