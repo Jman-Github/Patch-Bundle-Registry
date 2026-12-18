@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
+import {D1Catalog} from "../src/d1-catalog.js";
 import {ApiCatalog} from "../../shared/api-catalog.js";
 import {d1Fixture} from "./d1-fixture.js";
 
@@ -188,7 +189,74 @@ test("An oversized single patch fails clearly after bounded retries",async()=>{
   } finally {globalThis.fetch=original;f.sqlite.close();}
 });
 
-test("Frontend preserves generation and non-size errors, and rejects stalled cursors",async()=>{
+test("Legacy patch pages reject cursors beyond the offset budget before SQL and keep valid cursors working", async () => {
+  const f = d1Fixture();
+  try {
+    const template = JSON.parse(f.old.bodies["patches/00000.json"])[0];
+    f.add("patch", "extra", {...template, id: 3, legacy_id: 3, catalog_id: "extra",
+      bundle_fk: f.old.bundle.legacy_id, bundle_id: f.old.bundle.id, name: "Extra"});
+    const bundleId = f.old.bundle.id;
+    const query = "bundle_id=" + bundleId + "&include_unverified=true&limit=1&page_cursor=1";
+    for (const path of ["/api/v1/patches?" + query, "/patches?" + query,
+      "/bundles/" + bundleId + "/patches?include_unverified=true&limit=1&page_cursor=1"]) {
+      const response = await worker.fetch(new Request("https://api.test" + path), f.env);
+      assert.equal(response.status, 200, path + " " + await response.clone().text());
+      const page = await response.json();
+      assert.deepEqual(page.data.map(row => row.legacy_id), [3], path);
+    }
+    for (const path of ["/api/v1/patches?page_cursor=9000000000", "/patches?page_cursor=9000000000",
+      "/bundles/" + bundleId + "/patches?page_cursor=9000000000"]) {
+      f.queryLog.length = 0;
+      const response = await worker.fetch(new Request("https://api.test" + path), f.env);
+      assert.equal(response.status, 422, path);
+      assert.match((await response.json()).error, /database budget/, path);
+      assert.equal(f.queryLog.filter(sql => sql.includes("OFFSET ?")).length, 0, path);
+    }
+  } finally { f.sqlite.close(); }
+});
+
+test("Legacy patch windows charge offsets once per distinct query and reject over-budget cursors before dispatch", async () => {
+  const f = d1Fixture();
+  try {
+    const template = JSON.parse(f.old.bodies["patches/00000.json"])[0];
+    f.add("patch", "extra", {...template, id: 3, legacy_id: 3, catalog_id: "extra",
+      bundle_fk: f.old.bundle.legacy_id, bundle_id: f.old.bundle.id, name: "Extra"});
+    const catalog = await new D1Catalog(f.env).initialize();
+    const charges = [], charge = catalog.chargeOffset.bind(catalog);
+    catalog.chargeOffset = offset => { charges.push(offset); return charge(offset); };
+    const params = () => new URLSearchParams({bundle_id: f.old.bundle.id,
+      include_unverified: "true", page_cursor: "1", limit: "1"});
+    f.queryLog.length = 0;
+    const first = await catalog.patchWindow(params(), f.old.bundle.id);
+    assert.deepEqual(first.rows.map(row => row.legacy_id), [3]);
+    assert.deepEqual(charges, [1]);
+    assert.equal(catalog.scannedOffsetRows, 1);
+    const queries = f.queryLog.length;
+    const second = await catalog.patchWindow(params(), f.old.bundle.id);
+    assert.deepEqual(second.rows.map(row => row.legacy_id), [3]);
+    assert.equal(f.queryLog.length, queries);
+    assert.deepEqual(charges, [1]);
+    assert.equal(catalog.scannedOffsetRows, 1);
+
+    const fresh = await new D1Catalog(f.env).initialize();
+    const freshCharges = [], freshCharge = fresh.chargeOffset.bind(fresh);
+    fresh.chargeOffset = offset => { freshCharges.push(offset); return freshCharge(offset); };
+    f.queryLog.length = 0;
+    await assert.rejects(fresh.patchWindow(new URLSearchParams({page_cursor: "9000000000"}), undefined),
+      error => error.status === 422 && /database budget/.test(error.message));
+    assert.deepEqual(freshCharges, [9000000000]);
+    assert.equal(fresh.scannedOffsetRows, 0);
+    assert.equal(f.queryLog.filter(sql => sql.includes("OFFSET ?")).length, 0);
+
+    const nearLimit = await new D1Catalog(f.env).initialize();
+    nearLimit.scannedOffsetRows = 99999;
+    await assert.rejects(nearLimit.patchWindow(new URLSearchParams({page_cursor: "2"}), undefined),
+      error => error.status === 422 && /database budget/.test(error.message));
+    assert.equal(nearLimit.scannedOffsetRows, 99999);
+  } finally { f.sqlite.close(); }
+});
+
+test("Frontend preserves generation and non-size errors, and rejects stalled cursors", async () => {
   const original=globalThis.fetch;
   try {
     const api=new ApiCatalog("https://api.test");api.manifest={generation:"d".repeat(24)};

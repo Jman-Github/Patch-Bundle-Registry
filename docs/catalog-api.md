@@ -147,6 +147,12 @@ A verified list was extracted from the matching bundle and passed the registry's
 
 Each request uses one catalog generation. Responses support ETags and conditional GET, with a 60-second API cache lifetime. Refresh-status responses are not cached, and subscriptions evaluate against the latest published generation. Follow the generation checks below when reading multiple pages of history.
 
+For public collection and ordinary GraphQL requests, a Worker can reuse a ready generation for up to two seconds to find a completed response. On a miss it checks the active sequence on the primary. A fresh bookmark allows subsequent reads to use eligible replicas when replication is enabled. Concurrent identical requests in one Worker isolate can share a completed result, without sharing request streams.
+
+If a D1 read fails transiently, eligible public requests may receive a saved response less than 120 seconds old with `X-Catalog-Stale: 1` and `Cache-Control: no-store`. A Worker discards this fallback when it observes a generation change, including rollback. Health, manifests, historical queries, generation checks, private requests and explicit revalidation bypass this shortcut. Use `Cache-Control: no-cache` to force a fresh generation lookup. When no safe fallback exists, transient D1 errors return HTTP 503 with `Retry-After` in seconds and a `code` of `D1_OVERLOADED`, `D1_TIMEOUT` or `D1_UNAVAILABLE`. Other 503s do not automatically indicate database pressure.
+
+Settled subscriptions share one generation check per second while connected. If that check fails, the coordinator waits 11 seconds before trying again. Pending streams and live refresh jobs still run independently.
+
 Queries have bounded input, output and work: 100 rows per selection (25 by default), 36 catalog files, 12 MiB catalog input, 2 MiB response and at most 24 patch shards per GraphQL scan. POST bodies are limited to 32 KiB; normal queries to depth 8, 300 fields and complexity 20,000. Standard schema introspection is allowed separately.
 
 Narrow broad queries by source, bundle or package when a budget is exceeded. REST returns 422; GraphQL execution reports an error. These budgets apply to the public query surface, including compatibility queries.

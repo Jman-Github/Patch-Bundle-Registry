@@ -1,3 +1,6 @@
+import {readArchive, failureCode, routeGroup} from "./availability.js";
+import {d1Failure} from "./d1-guard.js";
+import {archiveId, beginBrowse, browseState, endBrowse, followBrowse, remember, staleBrowse} from "./browse-cache.js";
 import { browseApps } from "./d1-apps.js";
 import site from "../../config/site.json" with { type: "json" };
 import { D1Catalog, readCatalogDocument } from "./d1-catalog.js";
@@ -5,7 +8,9 @@ import { Catalog, CatalogError, bundleImages, canonicalBundleType, catalogOrigin
   compareReleaseDates, isPublicPatch, isReseamBundleType, normalizeSource, packagePages, pagination, selectRows } from "../../shared/catalog.js";
 import { appBundleIds, filterApps } from "../../shared/apps.js";
 import { latestReleaseIds } from "../../shared/site.js";
-import { runGraphQL, withPostgresLocale } from "./graphql.js";
+import { getDirectiveValues, getOperationAST, getVariableValues, GraphQLIncludeDirective,
+  GraphQLSkipDirective, parse, validate } from "graphql";
+import { runGraphQL, schema, withPostgresLocale } from "./graphql.js";
 import { openapi } from "./openapi.js";
 import { liveJobs, mergeJobs } from "./jobs.js";
 import { gitHosts } from "../../shared/hosts.js";
@@ -50,7 +55,7 @@ function allowedCorsOrigin(request, env) {
 }
 function corsHeaders(request, env) {
   const origin = allowedCorsOrigin(request, env);
-  const headers = { "Vary": "Origin", "Access-Control-Expose-Headers": "ETag, X-Catalog-Generation" };
+  const headers = { "Vary": "Origin", "Access-Control-Expose-Headers": "ETag, X-Catalog-Generation, X-Catalog-Stale, Retry-After" };
   if (origin) headers["Access-Control-Allow-Origin"] = origin;
   return headers;
 }
@@ -64,7 +69,7 @@ function matchesEtag(request, etag) {
   const tags = condition.match(/(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/g) ?? [];
   return tags.some(tag => opaque(tag) === opaque(etag));
 }
-async function jsonResponse(request, env, data, status, generation, cacheable = true) {
+async function jsonResponse(request, env, data, status, generation, cacheable = true, save) {
   const body = JSON.stringify(data);
   const prefix = generation ?? "";
   const prefixBytes = prefix.length ? encoder.encode(prefix).length : 0;
@@ -83,7 +88,14 @@ async function jsonResponse(request, env, data, status, generation, cacheable = 
   headers.ETag = '"' + await sha256Hex(bytes) + '"';
   if (status === 200 && matchesEtag(request, headers.ETag))
     return new Response(null, { status: 304, headers });
+  if (status === 200 && cacheable && body !== undefined) save?.(body,headers);
   return new Response(body === undefined || request.method === "HEAD" ? null : bytes.subarray(prefixBytes), { status, headers });
+}
+async function browseUnavailable(request,env,generation,{code,retryAfter}) {
+  const response = await jsonResponse(request,env,
+    {error:"Catalog request failed; retry shortly",code},503,generation,false);
+  response.headers.set("Retry-After",String(retryAfter));
+  return response;
 }
 function manifestResponse(request, env, manifest, cacheable = true) {
   // This immutable generation's file index is a static document, not a query page.
@@ -204,7 +216,10 @@ async function reseamReleaseIndex(bundle, env) {
       "/releases/download/" + encodeURIComponent(tag) + "/patches.json");
   let response;
   try { response = await fetchReseamIndex(releaseUrl, env); }
-  catch { throw new CatalogError("Reseam native release index is temporarily unavailable",503); }
+  catch (error) {
+    if (error instanceof CatalogError) throw error;
+    throw new CatalogError("Reseam native release index is temporarily unavailable",503);
+  }
   if (response.status === 404) throw new CatalogError("This release has no patches.json asset",404);
   if (!response.ok) throw new CatalogError("Reseam native release index is unavailable",503);
   let document;
@@ -679,9 +694,60 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
   }
   throw new CatalogError("Endpoint not found", 404);
 }
-function createD1Catalog(env, context) {
+// Reuse only completed primary reads, never a session or pending I/O across
+// requests. A bookmark keeps a replica from reading before the ready flip.
+const READY_MS = 2000;
+function getQueryPayload(url) {
+  return { query: url.searchParams.get("query"),
+    variables: parseRequestJSON(url.searchParams.get("variables") || "{}"),
+    operationName: url.searchParams.get("operationName") || undefined };
+}
+function browseQuery(payload) {
+  if (typeof payload?.query !== "string" || payload.query.length > 20000 ||
+    (payload.operationName != null && typeof payload.operationName !== "string") ||
+    (payload.variables != null && (typeof payload.variables !== "object" || Array.isArray(payload.variables)))) return false;
+  const document = parse(payload.query,{maxTokens:4000});
+  const operation = getOperationAST(document,payload.operationName);
+  if (operation?.operation !== "query" || validate(schema,document).length) return false;
+  const {coerced,errors} = getVariableValues(schema,operation.variableDefinitions ?? [],payload.variables ?? {});
+  if (errors) return false;
+  // Eligibility depends only on active fields, so expand each named fragment
+  // once, even if many different paths reach it. A skipped spread does not count.
+  const fragments = new Map(document.definitions.filter(node=>node.kind === "FragmentDefinition")
+    .map(node=>[node.name.value,node.selectionSet]));
+  const pending = [operation.selectionSet];
+  while (pending.length) {
+    for (const node of pending.pop().selections) {
+      if (getDirectiveValues(GraphQLSkipDirective,node,coerced)?.if === true ||
+        getDirectiveValues(GraphQLIncludeDirective,node,coerced)?.if === false) continue;
+      if (node.kind === "FragmentSpread") {
+        const name = node.name.value;
+        if (fragments.has(name)) pending.push(fragments.get(name));
+        fragments.delete(name);
+        continue;
+      }
+      if (node.kind === "Field" && (/historical_|generation|refresh_jobs|_stream|subscription|cursor/.test(node.name.value) ||
+        node.arguments?.some(arg=>["generation","after","page_cursor","cursor"].includes(arg.name.value)))) return false;
+      if (node.selectionSet) pending.push(node.selectionSet);
+    }
+  }
+  return true;
+}
+function browseRequest(request, url, graphql, postPayload) {
+  if (["If-None-Match","If-Modified-Since","If-Match","If-Unmodified-Since","If-Range","Range",
+    "Cache-Control","Pragma"].some(name=>request.headers.has(name)) ||
+    ["no-store","no-cache","reload"].includes(request.cache) ||
+    ["generation","after","page_cursor","cursor"].some(key=>url.searchParams.has(key))) return false;
+  if (graphql) {
+    // Leave malformed requests to the normal executor and its HTTP error handling.
+    try { return browseQuery(request.method === "POST" ? postPayload : getQueryPayload(url)); }
+    catch { return false; }
+  }
+  return /^\/(?:api\/v1\/)?(?:sources|bundles|apps|packages|patches|releases)\/?$/.test(url.pathname);
+}
+function createD1Catalog(env, context, bookmark) {
   if (!env.DB || !env.ARCHIVE) throw new CatalogError("D1/R2 bindings are required",503);
-  const catalog = new D1Catalog(env,{cacheDocuments:Boolean(context?.waitUntil)});
+  const catalog = new D1Catalog(env,{cacheDocuments:Boolean(context?.waitUntil),bookmark});
   catalog.regexLocale = env.POSTGRES_LOCALE ?? site.postgres_locale;
   if (env.REFRESH_STATUS || env.JOBS_FETCH) catalog.liveJobs = () => liveJobs(env);
   return catalog;
@@ -712,16 +778,22 @@ export async function executeCatalogQuery(env, context, payload, options = {}) {
     throw new CatalogError("Response too large; reduce the query limit",422);
   return result;
 }
+function parseRequestJSON(text) {
+  try { return JSON.parse(text); }
+  catch { throw new CatalogError("Invalid request JSON",400); }
+}
+
 export default {
   async fetch(request, env = {}, context) {
     const url = new URL(request.url);
-    let generation;
+    const received = Date.now();
+    let generation, state, key, flight, epoch, edgeHint;
     try {
       if (url.href.length > 12000) throw new CatalogError("Request URL too long", 414);
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: {
           ...corsHeaders(request, env), "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, If-None-Match", "Access-Control-Max-Age": "86400"
+          "Access-Control-Allow-Headers": "Content-Type, If-None-Match, Cache-Control", "Access-Control-Max-Age": "86400"
         } });
       }
       const graphql = ["/graphql", "/v1/graphql", "/hasura/v1/graphql"].includes(url.pathname);
@@ -789,7 +861,32 @@ export default {
         postBody = await limitedText(request, 32768);
       }
 
-      const d1 = env.CATALOG_BACKEND === "d1" ? createD1Catalog(env,context) : null;
+      const postPayload = post ? parseRequestJSON(postBody) : null;
+      if (env.CATALOG_BACKEND === "d1" && env.DB && env.ARCHIVE) state = browseState(env.DB);
+      const archive = state && archiveId(state,env.ARCHIVE);
+      // The deployed archive uses stable edge keys. Alternate bindings have
+      // isolate-local IDs only, so never send those requests to the shared cache.
+      const edge = archive ? null : globalThis.caches?.default;
+      const browse = state && publicRequest && context?.waitUntil && browseRequest(request,url,graphql,postPayload);
+      let bodyHash;
+      if (browse) {
+        if (post) bodyHash = await sha256Hex(encoder.encode(postBody));
+        key = JSON.stringify([archive,url.href,bodyHash,allowedCorsOrigin(request,env),env.POSTGRES_LOCALE]);
+        const slot = beginBrowse(state,key);
+        flight = slot.flight;
+        if (slot.pending) {
+          const shared = await followBrowse(state,key,slot.pending,isHead);
+          if (shared) return shared;
+          if (slot.pending.failure && slot.pending.epoch === state.epoch)
+            return browseUnavailable(request,env,slot.pending.generation,slot.pending.failure);
+          if (slot.pending.done && slot.pending.edgeHint?.epoch === state.epoch) edgeHint = slot.pending.edgeHint;
+        }
+        epoch = state.epoch;
+      }
+      const started = Date.now();
+      const previous = browse && edge && (edgeHint ?? state.ready);
+      const ready = previous && started >= previous.started && started - previous.started < READY_MS ? previous : null;
+      const d1 = env.CATALOG_BACKEND === "d1" ? createD1Catalog(env,context,ready?.bookmark) : null;
       const catalogData = d1 && url.pathname.startsWith("/catalog/data/");
       const manifest = catalogData && url.pathname === "/catalog/data/manifest.json";
       const snapshot = catalogData && !manifest;
@@ -797,7 +894,7 @@ export default {
       // Generation-addressed files never change. Serve repeats from the edge
       // before touching D1, the generation index, or R2.
       const snapshotCache = snapshotMatch && publicRequest && ["GET", "HEAD"].includes(request.method) && context?.waitUntil ?
-        globalThis.caches?.default : null;
+        edge : null;
       let snapshotKey;
       if (snapshotCache) {
         const cacheUrl = new URL(url);
@@ -811,9 +908,22 @@ export default {
           return headSafe(cached);
         }
       }
-      const active = d1 && await d1.activeGeneration(snapshotMatch?.[1]);
+      let active = ready?.active, bookmark;
+      const publishReady = () => {
+        if (bookmark && state.epoch === epoch && (!state.ready || state.ready.started < started))
+          state.ready = {started,active,bookmark};
+      };
+      const acceptPrimary = result => {
+        ({active,epoch} = result);
+        // A primary read can advance the epoch itself. An overlapping,
+        // fenced result has no epoch and cannot authorize shared failures.
+        if (flight) flight.epoch = epoch;
+        // REST and GraphQL can still reject the request after the primary read.
+        bookmark = browse && d1.bookmark();
+      };
+      if (d1 && !ready) acceptPrimary(await d1.readActive(snapshotMatch?.[1]));
       const fallback = d1 ? null : await createCatalog(env,context);
-      generation = active?.generation ?? fallback.manifest.generation;
+      if (!ready) generation = active?.generation ?? fallback.manifest.generation;
 
       // A browser holding this exact manifest needs only the ready pointer
       // to revalidate it. Do not load the archive again on a cold edge.
@@ -821,23 +931,43 @@ export default {
           matchesEtag(request, '"manifest-' + generation + '"'))
         return manifestResponse(request,env,{generation},publicRequest);
 
-      // Check the ready generation on the D1 primary before reusing a completed
-      // response. A cache hit needs neither the R2 index nor query execution.
+      // The ready generation partitions completed responses, including POSTs.
       const responseCache = !snapshot && publicRequest && (["GET", "HEAD"].includes(request.method) || (post && d1)) &&
-        context?.waitUntil ? globalThis.caches?.default : null;
+        context?.waitUntil ? edge : null;
       let responseKey;
       if (responseCache) {
         const cacheUrl = new URL(url);
         if (manifest || post) cacheUrl.search = "";
         // Keep POST bodies separate from caller-controlled GET parameters.
-        if (post) cacheUrl.searchParams.set("__catalog_body",await sha256Hex(encoder.encode(postBody)));
+        if (post) cacheUrl.searchParams.set("__catalog_body",bodyHash ?? await sha256Hex(encoder.encode(postBody)));
         else cacheUrl.searchParams.delete("__catalog_body");
         if (graphql) cacheUrl.searchParams.set("__catalog_graphql","v2");
-        cacheUrl.searchParams.set("__catalog_generation",generation);
+        let cacheGeneration = ready?.active.generation ?? generation;
+        cacheUrl.searchParams.set("__catalog_generation",cacheGeneration);
         cacheUrl.searchParams.set("__catalog_origin",allowedCorsOrigin(request,env) ?? "");
         responseKey = new Request(cacheUrl);
-        const cached = await responseCache.match(responseKey).catch(() => undefined);
-        if (cached) {
+        const usable = response => response && (!browse || (state.epoch === epoch &&
+          response.headers.get("X-Catalog-Generation") === cacheGeneration));
+        let cached = await responseCache.match(responseKey).catch(() => undefined);
+        if (ready && !usable(cached)) {
+          // A hint can locate a completed response, never authorize building
+          // one. Resolve the current sequence in the bookmarked read session.
+          cached = undefined;
+          acceptPrimary(await d1.readActive());
+          generation = active.generation;
+          if (generation !== cacheGeneration) {
+            cacheGeneration = generation;
+            cacheUrl.searchParams.set("__catalog_generation",generation);
+            responseKey = new Request(cacheUrl);
+            cached = await responseCache.match(responseKey).catch(() => undefined);
+          }
+        }
+        if (usable(cached)) {
+          if (cached.status === 200) publishReady();
+          // Followers repeat the edge lookup in their own I/O context. Only a
+          // fresh primary read can supply a new start time for this flight.
+          if (cached.status === 200 && flight && active !== ready?.active)
+            flight.edgeHint = {epoch,started,active,bookmark};
           const conditional = matchesEtag(request, cached.headers.get("ETag"));
           if (manifest) {
             const headers = new Headers(cached.headers);
@@ -860,7 +990,7 @@ export default {
           document = (await d1.initialize(active)).document;
         } else {
           if (!active.requested_manifest_key) throw new CatalogError("Catalog generation unavailable",404);
-          const stored = await env.ARCHIVE.get(active.requested_manifest_key);
+          const stored = await readArchive(env.ARCHIVE,"get",active.requested_manifest_key);
           if (!stored) throw new CatalogError("Catalog snapshot unavailable",503);
           document = await readCatalogDocument(stored,requestedGeneration);
         }
@@ -872,13 +1002,13 @@ export default {
           "X-Catalog-Generation":requestedGeneration,"X-Content-Type-Options":"nosniff"};
         const conditional = matchesEtag(request, headers.ETag);
         if ((conditional || isHead) && env.ARCHIVE.head) {
-          if (!await env.ARCHIVE.head(objectKey)) throw new CatalogError("Catalog object unavailable",503);
+          if (!await readArchive(env.ARCHIVE,"head",objectKey)) throw new CatalogError("Catalog object unavailable",503);
           return new Response(null,{status:conditional ? 304 : 200,headers});
         }
-        const object = await env.ARCHIVE.get(objectKey);
+        const object = await readArchive(env.ARCHIVE,"get",objectKey);
         if (!object) throw new CatalogError("Catalog object unavailable",503);
         if (conditional || isHead) return new Response(null,{status:conditional ? 304 : 200,headers});
-        const response = new Response(object.body ?? JSON.stringify(await object.json()),{headers});
+        const response = new Response(object.body ?? JSON.stringify(await readArchive(object,"json")),{headers});
         if (snapshotCache)
           context.waitUntil(snapshotCache.put(snapshotKey,response.clone()).catch(() => undefined));
         return response;
@@ -898,9 +1028,7 @@ export default {
       let result;
       let cacheable = !graphql && publicRequest;
       if (graphql) {
-        const payload = post ? JSON.parse(postBody) : { query: url.searchParams.get("query"),
-          variables: JSON.parse(url.searchParams.get("variables") || "{}"),
-          operationName: url.searchParams.get("operationName") || undefined };
+        const payload = post ? postPayload : getQueryPayload(url);
         result = await runGraphQL(catalog, payload, {
           onCacheableQuery: () => { cacheable = publicRequest; }
         });
@@ -908,14 +1036,35 @@ export default {
         () => rest(catalog, url, env, d1 && publicRequest && context?.waitUntil ?
           allowedCorsOrigin(request,env) ?? "" : undefined));
       cacheable &&= !result.errors;
-      const response = await jsonResponse(request, env, result, 200, generation, cacheable);
-      if (responseCache && !isHead && response.status === 200 && cacheable)
+      const response = await jsonResponse(request, env, result, 200, generation, cacheable,
+        flight && ((body,headers)=>remember(state,key,flight,epoch,body,headers)));
+      if (cacheable && response.status === 200) publishReady();
+      if (responseCache && !isHead && response.status === 200 && cacheable && (!browse || state.epoch === epoch))
         context.waitUntil(responseCache.put(responseKey,response.clone()).catch(() => undefined));
       return response;
     } catch (error) {
-      const status = error instanceof CatalogError ? error.status : error instanceof SyntaxError ? 400 : 503;
-      const message = error instanceof CatalogError || status === 400 ? error.message : "Catalog request failed; retry shortly";
-      return jsonResponse(request, env, { error: message }, status, generation, false);
+      const failure = d1Failure(error);
+      if (failure) {
+        const stale = flight && staleBrowse(state,key,flight,epoch,request.method === "HEAD");
+        console.warn({catalog_failure:failure.code,route:routeGroup(url.pathname),
+          status:stale ? 200 : 503,stale:Boolean(stale),elapsed_ms:Date.now()-received});
+        if (stale) return stale;
+        // A replacement can finish in the same epoch before followers poll.
+        // Only the current owner may publish a failure to those followers.
+        if (flight && state.flights.get(key) === flight) {
+          flight.failure = failure;
+          flight.generation = generation;
+        }
+        return browseUnavailable(request,env,generation,failure);
+      }
+      const status = error instanceof CatalogError ? error.status : 503;
+      const message = error instanceof CatalogError ? error.message : "Catalog request failed; retry shortly";
+      if (status < 500) return jsonResponse(request, env, { error: message }, status, generation, false);
+      const code = failureCode(error);
+      console.warn({catalog_failure:code,route:routeGroup(url.pathname),status,elapsed_ms:Date.now()-received});
+      return jsonResponse(request, env, {error:message,code}, status, generation, false);
+    } finally {
+      if (flight) endBrowse(state,key,flight);
     }
   }
 };

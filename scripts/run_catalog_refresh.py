@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -210,7 +211,11 @@ class Refresh:
             completed_at=instant(),
             error=None if code == 0 else f"{kind} refresh exited with code {code}",
         )
-        self.checkpoint(force=True)
+        boundary = nullcontext()
+        if self.cloudflare and checkpoint_error is not None:
+            boundary = self._cloud_client().pressure().phase_boundary()
+        with boundary:
+            self.checkpoint(force=True)
         if code and not optional:
             raise RuntimeError(job["error"]) from checkpoint_error
 

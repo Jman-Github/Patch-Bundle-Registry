@@ -672,7 +672,8 @@ test("Generation-aware polling skips settled data, but drains streams and polls 
   };
   values.set("connection:client",operations);
   const env={CATALOG_BACKEND:"d1",DB:{prepare:()=>({first:async()=>({generation})})},
-    SUBSCRIPTIONS:{idFromName:x=>x,get:()=>({fetch:async()=>{
+    SUBSCRIPTIONS:{idFromName:x=>x,get:name=>({fetch:async()=>{
+      if (name === "generation") return Response.json({generation});
       fetches++;return Response.json({data:{},extensions:{registryGeneration:generation}});
     }})}};
   const object=new CatalogSubscriptions({storage:st,getWebSockets:()=>[ws]},env);

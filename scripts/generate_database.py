@@ -441,11 +441,6 @@ def packages_for(patch):
     return result
 
 
-def grams(text):
-    text = text.lower()
-    return {text[i : i + 3] for i in range(max(0, len(text) - 2))}
-
-
 def javascript_lower_texts(pages):
     """Use JavaScript case conversion for the Worker's Unicode search postings."""
     if not pages:
@@ -1753,6 +1748,34 @@ def package_key(package, version):
     return json.dumps([package["name"], version], separators=(",", ":"))
 
 
+def add_page(postings, term, page_id):
+    # Each scan finishes a page before moving on. Only the last posting can
+    # duplicate this page, so we never need a second, set-based index.
+    pages = postings.setdefault(term, [])
+    if not pages or pages[-1] != page_id:
+        pages.append(page_id)
+
+
+def sorted_postings(postings):
+    # Numeric page order differs from lexical order past five digits.
+    for pages in postings.values():
+        pages.sort()
+    return dict(sorted(postings.items()))
+
+
+def add_search_text(search, short_search, text, page_id):
+    # The caller chooses Python or JavaScript lowercase rules for this index.
+    for position in range(len(text) - 2):
+        gram = text[position : position + 3]
+        add_page(search[f"{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"], gram, page_id)
+    for char in set(text):
+        add_page(short_search.setdefault(f"1-{ord(char) % 16}", {}), char, page_id)
+    for position in range(len(text) - 1):
+        gram = text[position : position + 2]
+        bucket = f"2-{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"
+        add_page(short_search.setdefault(bucket, {}), gram, page_id)
+
+
 def public_indexes(
     config, sources, bundles, rows, identifiers, app_metadata, *, output=None, previous_path=""
 ):
@@ -1985,9 +2008,9 @@ def public_indexes(
                 # paginating exact-name lookups by their posting lists.
                 if row.get("name") is not None:
                     patch_name_ids.setdefault(row["name"], []).append(row["legacy_id"])
-            index["bundles"].setdefault(row["bundle_id"], set()).add(page_id)
+            add_page(index["bundles"], row["bundle_id"], page_id)
             for package_name in {package["name"] for package in row["packages"]}:
-                index["packages"].setdefault(package_name, set()).add(page_id)
+                add_page(index["packages"], package_name, page_id)
                 counts = package_page_counts.setdefault(package_name, {})
                 counts.setdefault(page_id, 0)
                 if public:
@@ -1999,57 +2022,23 @@ def public_indexes(
                 # lowercase tables to find matching pages before loading them.
                 if any(ord(char) > 127 for char in original_text):
                     unicode_text.setdefault(page_id, []).append(original_text)
-                for gram in grams(original_text):
-                    search[f"{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"].setdefault(gram, set()).add(
-                        page_id
-                    )
-                text = ((row.get("name") or "") + " " + (row.get("description") or "")).lower()
-                for char in set(text):
-                    short_search.setdefault(f"1-{ord(char) % 16}", {}).setdefault(char, set()).add(
-                        page_id
-                    )
-                for position in range(len(text) - 1):
-                    gram = text[position : position + 2]
-                    short_search.setdefault(
-                        f"2-{ord(gram[0]) % 16}-{ord(gram[1]) % 16}", {}
-                    ).setdefault(gram, set()).add(page_id)
+                add_search_text(search, short_search, original_text.lower(), page_id)
     for bucket, values in search.items():
-        files[f"search-v2/{bucket}.json"] = {
-            key: sorted(value) for key, value in sorted(values.items())
-        }
+        files[f"search-v2/{bucket}.json"] = sorted_postings(values)
     for bucket, values in short_search.items():
-        files[f"search-short/{bucket}.json"] = {
-            key: sorted(value) for key, value in sorted(values.items())
-        }
+        files[f"search-short/{bucket}.json"] = sorted_postings(values)
+    del search, short_search
     unicode_search = {f"{first}-{second}": {} for first in range(16) for second in range(16)}
     unicode_short = {}
     for page_id, texts in javascript_lower_texts(unicode_text).items():
         for text in texts:
-            characters = list(text)
-            for position in range(len(characters) - 2):
-                gram = "".join(characters[position : position + 3])
-                unicode_search[f"{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"].setdefault(
-                    gram, set()
-                ).add(page_id)
-            for char in set(characters):
-                unicode_short.setdefault(f"1-{ord(char) % 16}", {}).setdefault(char, set()).add(
-                    page_id
-                )
-            for position in range(len(characters) - 1):
-                gram = "".join(characters[position : position + 2])
-                unicode_short.setdefault(
-                    f"2-{ord(gram[0]) % 16}-{ord(gram[1]) % 16}", {}
-                ).setdefault(gram, set()).add(page_id)
+            add_search_text(unicode_search, unicode_short, text, page_id)
     for bucket, values in unicode_search.items():
-        files[f"search-unicode-v2/{bucket}.json"] = {
-            key: sorted(value) for key, value in sorted(values.items())
-        }
+        files[f"search-unicode-v2/{bucket}.json"] = sorted_postings(values)
     for bucket, values in unicode_short.items():
-        files[f"search-unicode-short/{bucket}.json"] = {
-            key: sorted(value) for key, value in sorted(values.items())
-        }
+        files[f"search-unicode-short/{bucket}.json"] = sorted_postings(values)
     for group in ("packages", "bundles"):
-        index[group] = {key: sorted(value) for key, value in sorted(index[group].items())}
+        index[group] = sorted_postings(index[group])
     # A query scoped to specific bundles needs only their patch-page locations.
     # The full index also contains patch IDs, packages, and search data.
     files["patch-bundle-index.json"] = index["bundles"]

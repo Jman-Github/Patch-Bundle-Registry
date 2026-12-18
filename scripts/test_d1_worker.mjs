@@ -36,6 +36,13 @@ try {
     assert.equal(result.errors,undefined,JSON.stringify(result));
     return result.data;
   };
+  const ns=await mf.getDurableObjectNamespace("SUBSCRIPTIONS");
+  const probe=async()=>{
+    const response=await ns.get(ns.idFromName("generation")).fetch("https://subscription.internal/generation");
+    assert.equal(response.status,200);
+    return (await response.json()).generation;
+  };
+  assert.deepEqual(await Promise.all([probe(),probe()]),[f.old.manifest.generation,f.old.manifest.generation]);
   let after=null,total=0;
   do {
     const page=await request("/history/releases?limit=100"+(after?"&after="+encodeURIComponent(after):""));
@@ -79,6 +86,8 @@ try {
   await db.prepare("INSERT INTO catalog_generations VALUES(2,?,?,'ready','now')")
     .bind(next,keyNext).run();
   await db.prepare("UPDATE catalog_state SET active_seq=2").run();
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  assert.equal(await probe(),next);
   const rotated=await mf.dispatchFetch(manifestPath,{headers:{"If-None-Match":etag}});
   assert.equal(rotated.status,200);
   assert.equal(rotated.headers.get("X-Catalog-Generation"),next);

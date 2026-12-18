@@ -88,17 +88,15 @@ jobs:
               echo "D1 migrations succeeded on attempt $attempt."
               exit 0
             fi
-            if ! grep -Fq 'code: 7429' "$log"; then
+            if ! grep -Eq '(^|[^[:alnum:]_])code: 7429([^[:alnum:]_]|$)' "$log"; then
               exit "$status"
             fi
             if [ "$attempt" -ge "$max_attempts" ]; then
               echo "::error::D1 migration still failed with code 7429 after $max_attempts attempts."
               exit "$status"
             fi
-            cooldown=$((attempt * 30))
-            if [ "$cooldown" -gt 60 ]; then
-              cooldown=60
-            fi
+            # Keep the minimum recovery window without synchronized retries.
+            cooldown=$((attempt == 1 ? 30 + RANDOM % 11 : 60 + RANDOM % 16))
             echo "::warning::D1 reported code 7429 during migration. Cooling down ${cooldown}s before retrying."
             sleep "$cooldown"
           done
@@ -123,3 +121,7 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.STAGING_CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.STAGING_CF_ACCESS_CLIENT_SECRET }}
         run: node scripts/verify_history_api.mjs
+      - name: Report recent D1 pressure
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: node scripts/d1_metrics.mjs

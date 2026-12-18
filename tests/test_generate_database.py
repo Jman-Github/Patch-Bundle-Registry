@@ -504,6 +504,44 @@ def test_search_postings_exclude_disabled_source_history(tmp_path):
     assert not (path / "search-short/2-1-4.json").exists()
 
 
+def test_page_postings_do_not_keep_a_set_per_search_term(tmp_path, monkeypatch):
+    import weakref
+
+    folder = fixture(tmp_path)
+    for path in folder.glob("*-patches-list.json"):
+        payload = db.read_json(path)
+        original, = payload["patches"]
+        payload["patches"] = [
+            {**original, "name": f"café café {index}"} for index in range(5)
+        ]
+        write(path, payload)
+        proof = path.with_name(path.name.replace("-patches-list", "-extraction"))
+        write(proof, {**db.read_json(proof), "patch_list_hash": db.digest(path.read_bytes())})
+
+    live = weakref.WeakValueDictionary()
+    peak = 0
+
+    class PostingSet(set):
+        def add(self, value):
+            nonlocal peak
+            if isinstance(value, str) and value.startswith("patches/"):
+                live[id(self)] = self
+                peak = max(peak, len(live))
+            super().add(value)
+
+    monkeypatch.setattr(db, "set", PostingSet, raising=False)
+    root, _ = snapshot(tmp_path, db.build_database(tmp_path))
+    pages = [f"patches/{i:05d}.json" for i in range(3)]
+    for prefix in ("search", "search-unicode"):
+        assert db.read_json(root / f"{prefix}-v2/3-1.json")["caf"] == pages
+        assert db.read_json(root / f"{prefix}-short/1-9.json")["é"] == pages
+        assert db.read_json(root / f"{prefix}-short/2-3-1.json")["ca"] == pages
+    index = db.read_json(root / "patch-index.json")
+    assert index["packages"]["com.video"] == pages
+    assert list(index["bundles"].values()) == [pages]
+    assert peak <= 2  # At most the one package and one bundle, not every search term.
+
+
 def test_unicode_search_postings_track_only_public_patches(tmp_path):
     folder = fixture(tmp_path)
     for channel in ("latest", "stable"):

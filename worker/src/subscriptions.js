@@ -1,8 +1,40 @@
-import { subscriptionPayload } from "./graphql.js";
+import {getDirectiveValues, getOperationAST, getVariableValues, GraphQLIncludeDirective,
+  GraphQLSkipDirective, parse} from "graphql";
+import {schema, subscriptionPayload} from "./graphql.js";
+import {d1Failure, guardD1Read} from "./d1-guard.js";
+import {CatalogError} from "../../shared/catalog.js";
 import { executeCatalogQuery } from "./index.js";
 import {admission,handleAdmission,SESSION_MS} from "./subscription-admission.js";
 
 const INTERVAL = 1000;
+const jobRoots = new Set(["refresh_jobs","refresh_jobs_by_pk","refresh_jobs_stream"]);
+// Only visit the selected operation's root, never aliases or nested result fields.
+function selectsJobs({query,operationName,variables}) {
+  const document = parse(query,{maxTokens:4000});
+  const operation = getOperationAST(document,operationName);
+  const values = getVariableValues(schema,operation.variableDefinitions ?? [],variables ?? {});
+  if (values.errors) return true; // Let the evaluator report invalid variables.
+  const fragments = Object.create(null);
+  for (const node of document.definitions) {
+    if (node.kind === "FragmentDefinition") fragments[node.name.value] = node;
+  }
+  const seen = new Set();
+  const pending = [operation.selectionSet];
+  while (pending.length) {
+    for (const node of pending.pop().selections) {
+      if (getDirectiveValues(GraphQLSkipDirective,node,values.coerced)?.if ||
+          getDirectiveValues(GraphQLIncludeDirective,node,values.coerced)?.if === false) continue;
+      if (node.kind === "Field") {
+        if (jobRoots.has(node.name.value)) return true;
+      } else if (node.kind === "InlineFragment") pending.push(node.selectionSet);
+      else if (!seen.has(node.name.value)) {
+        seen.add(node.name.value);
+        pending.push(fragments[node.name.value].selectionSet);
+      }
+    }
+  }
+  return false;
+}
 const bytes = value => new TextEncoder().encode(value).length;
 async function fingerprint(text) {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(text)))]
@@ -10,7 +42,35 @@ async function fingerprint(text) {
 }
 export class CatalogSubscriptions {
   constructor(ctx,env) { this.ctx = ctx; this.env = env; this.evaluating = new Set(); }
+  // A single named object coalesces settled subscription checks. Never turn a
+  // failed probe into an evaluation of every operation on every connection.
+  async probe() {
+    const now = Date.now();
+    if (now < this.nextProbe) return this.generation;
+    if (!this.pendingProbe) {
+      this.pendingProbe = this.readGeneration().finally(() => { this.pendingProbe = null; });
+    }
+    return this.pendingProbe;
+  }
+  async readGeneration() {
+    try {
+      const db = this.env.DB.withSession?.("first-primary") ?? this.env.DB;
+      const row = await guardD1Read(this.env.DB, () => db.prepare(
+        "SELECT g.generation FROM catalog_state s JOIN catalog_generations g " +
+        "ON g.seq=s.active_seq WHERE s.id=1 AND g.status='ready'").first());
+      if (!row?.generation) throw new Error("No ready generation");
+      this.generation = row.generation;
+      this.nextProbe = Date.now() + INTERVAL;
+    } catch {
+      this.generation = null;
+      this.nextProbe = Date.now() + 11000;
+      console.warn({d1_subscription_probe:"unavailable"});
+    }
+    return this.generation;
+  }
   async fetch(request) {
+    if (new URL(request.url).pathname === "/generation" && request.method === "GET")
+      return Response.json({generation:await this.probe()});
     // This path is reachable only through the namespace binding, not the public
     // router. Give each evaluation its own invocation and subrequest budget.
     if (new URL(request.url).pathname === "/admission" && request.method === "POST")
@@ -21,7 +81,10 @@ export class CatalogSubscriptions {
         return Response.json(await executeCatalogQuery(this.env,this.ctx,payload,
           {subscription:true,cursor}));
       } catch(error) {
-        return Response.json({error:error.message},{status:error.status ?? 503});
+        const failure = d1Failure(error);
+        if (failure) return Response.json({error:"Catalog temporarily unavailable",...failure},{status:503});
+        if (error instanceof CatalogError) return Response.json({error:error.message},{status:error.status});
+        return Response.json({error:"Subscription evaluation failed"},{status:503});
       }
     }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
@@ -104,13 +167,14 @@ export class CatalogSubscriptions {
       if (Object.keys(operations).length >= 4) {
         this.sendError(ws,msg.id,"At most four operations per connection"); return;
       }
-      let converted;
-      try { converted = subscriptionPayload(msg.payload); }
-      catch(error) { this.sendError(ws,msg.id,error.message); return; }
-      const operation = {payload:converted.payload,token:crypto.randomUUID(),live:converted.stream};
+      let operation;
+      try {
+        const {payload,stream} = subscriptionPayload(msg.payload);
+        operation = {payload,token:crypto.randomUUID(),live:stream,volatile:stream && selectsJobs(payload)};
+      } catch(error) { this.sendError(ws,msg.id,error.message); return; }
       operations[msg.id] = operation;
       await this.ctx.storage.put(key,operations);
-      await this.emit(ws,state,msg.id,operation,converted.stream);
+      await this.emit(ws,state,msg.id,operation);
       await this.schedule();
     } catch { await this.terminate(ws,state,4400,"Invalid subscription message"); }
   }
@@ -128,7 +192,26 @@ export class CatalogSubscriptions {
         body:JSON.stringify({payload:operation.payload,cursor:operation.cursor})
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error ?? "Subscription evaluation failed");
+      if (!response.ok) {
+        // Only defer live reads. Never advance a cursor or revive a cancelled
+        // operation when the evaluator reports transient database pressure.
+        if (stream && response.status === 503 &&
+            ["D1_OVERLOADED","D1_TIMEOUT","D1_UNAVAILABLE"].includes(result.code) &&
+            (operation.deferrals ?? 0) < 4) {
+          const operations = await this.ctx.storage.get(key);
+          if (operations?.[id]?.token !== operation.token) return;
+          const count = (operation.deferrals ?? 0) + 1;
+          operations[id].deferrals = count;
+          const advice = Number.isFinite(result.retryAfter) ? Math.min(60,result.retryAfter)*1000 : 0;
+          const backoff = INTERVAL * 2 ** count + Math.floor(Math.random()*INTERVAL);
+          operations[id].retryAt = Date.now() + Math.max(advice,backoff);
+          await this.ctx.storage.put(key,operations);
+          return;
+        }
+        throw new Error(result.error ?? "Subscription evaluation failed");
+      }
+      delete operation.retryAt;
+      delete operation.deferrals;
       const cursorStream = result.extensions?.registryStream;
       operation.generation=result.extensions?.registryGeneration;
       operation.settled=!cursorStream || cursorStream.empty;
@@ -162,12 +245,7 @@ export class CatalogSubscriptions {
   async alarm() {
     const sockets = this.ctx.getWebSockets();
     let active = false, busy = false;
-    let generation=null;
-    if (this.env.CATALOG_BACKEND==="d1" && this.env.DB) {
-      const db=this.env.DB.withSession?this.env.DB.withSession("first-primary"):this.env.DB;
-      try { generation=(await db.prepare("SELECT g.generation FROM catalog_state s JOIN catalog_generations g ON g.seq=s.active_seq WHERE s.id=1 AND g.status='ready'").first())?.generation; }
-      catch { /* Let normal evaluations report an outage; do not stop the alarm. */ }
-    }
+    let generation;
     for (const ws of sockets) {
       let state = ws.deserializeAttachment();
       if (state.lease === false) continue;
@@ -184,14 +262,35 @@ export class CatalogSubscriptions {
           active=true;
         }
         if (!state.initialized && Date.now()-state.opened > 30000) { await this.terminate(ws,state,4408,"Initialization timeout"); continue; }
-        const operations = await this.ctx.storage.get("connection:" + state.id) ?? Object.create(null);
+        const key = "connection:" + state.id;
+        let operations = await this.ctx.storage.get(key) ?? Object.create(null);
         if (!state.initialized || Object.keys(operations).length) active = true;
         if (!state.initialized) busy=true;
-        for (const [id,operation] of Object.entries(operations)) {
+        // Only identities survive an await. An initial evaluation may advance a
+        // cursor or set a cooldown while another operation is being polled.
+        for (const [id,{token}] of Object.entries(operations)) {
           busy=true;
-          const volatile=/\brefresh_jobs(?:_by_pk|_stream)?\b/.test(operation.payload.query);
-          if (generation && operation.generation===generation && operation.settled && !volatile) continue;
+          operations ??= await this.ctx.storage.get(key);
+          let operation = operations?.[id];
+          if (!operation || operation.token !== token || operation.retryAt > Date.now()) continue;
+          // Hibernated operations admitted before this flag was stored still need classification.
+          if (operation.settled && this.env.CATALOG_BACKEND === "d1" && this.env.DB &&
+              !(operation.volatile ??= selectsJobs(operation.payload))) {
+            if (generation === undefined) {
+              generation = null;
+              try {
+                const ns = this.env.SUBSCRIPTIONS;
+                const response = await ns.get(ns.idFromName("generation")).fetch("https://subscription.internal/generation");
+                if (response.ok) generation = (await response.json()).generation ?? null;
+              } catch { /* Retry on the next alarm without dropping the subscription. */ }
+              operations = await this.ctx.storage.get(key);
+              operation = operations?.[id];
+              if (!operation || operation.token !== token || operation.retryAt > Date.now()) continue;
+            }
+            if (operation.settled && (!generation || operation.generation === generation)) continue;
+          }
           await this.emit(ws,state,id,operation);
+          operations = null;
         }
         if (state.initialized) this.send(ws,state.protocol === "graphql-transport-ws" ? "ping" : "ka");
       } catch {

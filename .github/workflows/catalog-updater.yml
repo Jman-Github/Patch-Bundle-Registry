@@ -242,11 +242,14 @@ jobs:
         run: python -m scripts.run_catalog_refresh --cloudflare
       - name: Validate catalog snapshot
         run: python -u scripts/validate_database.py
+      - name: Resume interrupted source removal
+        run: python -u -m scripts.cloudflare_catalog resume-purge
       - name: Publish catalog atomically
         id: publish
         run: >-
           python -u -m scripts.cloudflare_catalog publish
           --notification-output "$RUNNER_TEMP/catalog-published.json"
+          --handoff "$RUNNER_TEMP/catalog-handoff.json"
       - name: Notify cloud catalog update
         if: always() && (steps.refresh.outcome == 'success' || steps.refresh.outcome == 'failure')
         continue-on-error: true
@@ -256,17 +259,33 @@ jobs:
         run: >-
           python scripts/notify_catalog_update.py notify --baseline "$RUNNER_TEMP/catalog-before.json"
           --published "$RUNNER_TEMP/catalog-published.json"
+      # Maintenance can succeed only after mandatory removal. Retention is optional.
+      - name: Complete source removal and retention in a fresh process
+        id: maintenance
+        run: >-
+          python -u -m scripts.cloudflare_catalog maintain
+          --handoff "$RUNNER_TEMP/catalog-handoff.json"
       - name: Upload catalog for Pages
-        if: vars.CATALOG_PAGES_ENABLED == 'true' && vars.CATALOG_BACKEND == 'd1'
+        if: >-
+          steps.publish.outcome == 'success' && !cancelled() &&
+          steps.maintenance.outcome == 'success' &&
+          vars.CATALOG_PAGES_ENABLED == 'true' && vars.CATALOG_BACKEND == 'd1'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: catalog-site
           path: site-dist
+          if-no-files-found: error
           include-hidden-files: true
           retention-days: 2
       - name: Save resumable progress, including on failure
         if: always() && steps.resume.outcome == 'success'
+        env:
+          CATALOG_PURGE_COMPLETE: ${{ steps.maintenance.outcome == 'success' }}
         run: python -m scripts.cloudflare_catalog checkpoint
+      - name: Report recent D1 pressure
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: node scripts/d1_metrics.mjs
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

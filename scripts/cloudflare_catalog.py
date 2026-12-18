@@ -25,10 +25,20 @@ from scripts.catalog_reconciliation import (
 )
 from scripts.catalog_records import catalog_records, encode, record_hash
 from scripts.cloudflare_http import (
+    diagnose_overload,
     error_details,
     is_d1_overloaded,
+    public_status,
     query_error_details,
     retry_after,
+)
+from scripts.cloudflare_pressure import (
+    BulkWrite,
+    D1CooldownPending,
+    ReplayableWrite,
+    VerificationRead,
+    WritePressure,
+    record_metadata,
 )
 from scripts.cloudflare_progress import Progress
 from scripts.cloudflare_storage import (
@@ -58,6 +68,14 @@ D1_CLEANUP_SCAN_SIZE = 10_000
 D1_WRITE_BATCH_SIZE = 1000
 D1_CLEANUP_INTERVAL_SECONDS = 1.0
 D1_OVERLOAD_ATTEMPTS = 9
+
+
+def source_purge_pending(document):
+    # Legacy manifests omitted this flag. Never coerce other JSON values to bool.
+    pending = document.get("source_purge_pending", False)
+    if not isinstance(pending, bool):
+        raise ValueError("Invalid source purge state")
+    return pending
 
 
 def document_files(document):
@@ -540,6 +558,7 @@ class Cloud:
 
         self.account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
         self.database = os.environ.get("CATALOG_D1_ID")
+        self.status_probe = public_status
         self.bucket = os.environ.get("CATALOG_R2_BUCKET") or "patch-bundle-registry"
         self.http = httpx.Client(
             base_url="https://api.cloudflare.com/client/v4/accounts/" + self.account,
@@ -591,6 +610,13 @@ class Cloud:
         )
 
     def close(self):
+        # run_operation closes on both success and failure. Only deadlines
+        # need immediate persistence inside the transport retry loop.
+        if hasattr(self, "_pressure"):
+            try:
+                self._pressure.save_pacing()
+            except OSError:
+                print("::warning::Could not save D1 pacing for the next step", flush=True)
         http = getattr(self, "http", None)
         if http is not None and hasattr(http, "close"):
             http.close()
@@ -657,52 +683,90 @@ class Cloud:
         path.write_bytes(encode([*history[-23:], metrics]))
         print(json.dumps({"cloudflare_performance": metrics}), flush=True)
 
+    def pressure(self):
+        if not hasattr(self, "_pressure"):
+            self._pressure = WritePressure(getattr(self, "database", None))
+        return self._pressure
+
     def api(self, method, path, *, retry_safe=False, **kwargs):
         safe = retry_safe or method.upper() in {"GET", "HEAD"}
+        d1 = path.startswith("/d1/database/")
+        metrics = getattr(self, "_transfers", None) if d1 else None
+        probe_only = d1 and self.pressure().open_until is not None
         for attempt in range(D1_OVERLOAD_ATTEMPTS):
+            started = time.monotonic()
             try:
-                response = self.http.request(method, path, **kwargs)
+                try:
+                    response = self.http.request(method, path, **kwargs)
+                finally:
+                    if metrics is not None:
+                        metrics.add("d1_attempt_ms", (time.monotonic() - started) * 1000)
+                        metrics.add("d1_attempt_ms_samples")
             except httpx.TransportError as error:
                 cause = error
                 certificate_error = False
                 while cause is not None:
                     certificate_error |= isinstance(cause, ssl.SSLError)
                     cause = cause.__cause__
-                if certificate_error or not safe or attempt >= 4:
+                retryable = safe and attempt < 4 and not probe_only and not certificate_error
+                if d1 and not certificate_error:
+                    delay = self.pressure().retry_delay(attempt, 0, retryable)
+                if not retryable:
                     raise RuntimeError(
                         "Cloudflare connection failed; verify any uncertain write before retrying"
                     ) from error
-                time.sleep(2**attempt + random.uniform(0, 1))  # noqa: S311
+                if not d1:
+                    delay = 2**attempt + random.uniform(0, 1)  # noqa: S311
+                if metrics is not None:
+                    metrics.add("d1_retry_wait_seconds", delay)
+                time.sleep(delay)
                 continue
-            details = error_details(response) if not response.is_success else ""
             if response.status_code in (429, 500, 502, 503, 504):
-                if not safe and response.status_code != 429:
+                requested = retry_after(response.headers.get("Retry-After", ""))
+                overloaded = d1 and is_d1_overloaded(response)
+                attempts = D1_OVERLOAD_ATTEMPTS if overloaded else 5
+                exhausted = probe_only or attempt + 1 >= attempts
+                if d1:
+                    pressure = self.pressure()
+                    delay = pressure.retry_delay(
+                        attempt, requested, safe and not exhausted, overloaded=overloaded
+                    )
+                details = error_details(response)
+                if overloaded:
+                    if hasattr(self, "_transfers"):
+                        self._transfers.add("d1_overloads")
+                    probe = getattr(self, "status_probe", None)
+                    if probe is not None:
+                        self.status_probe = None  # One anonymous check per publisher run.
+                        status = diagnose_overload(probe)
+                        print(json.dumps({"cloudflare_status": status}), flush=True)
+                    if probe is not None or pressure.circuit_path is not None:
+                        delay = max(0, pressure.open_until - time.monotonic())
+                if not safe and (d1 or response.status_code != 429):
                     raise RuntimeError(
                         "Cloudflare write outcome is uncertain; verify before retrying" + details
                     )
-                overloaded = path.startswith("/d1/database/") and is_d1_overloaded(response)
-                attempts = D1_OVERLOAD_ATTEMPTS if safe and overloaded else 5
-                if attempt + 1 >= attempts:
+                if exhausted:
                     break
-                requested = retry_after(response.headers.get("Retry-After", ""))
                 if requested > 60:
                     raise RuntimeError(
                         "Cloudflare requested a cooldown longer than 60 seconds; retry later"
                         + details
                     )
-                # 7429 describes a ten-second resource window. Give it a full
-                # window to recover rather than probing again after one second.
-                backoff = min(60, 11 * 2**attempt) if overloaded else 2**attempt
-                delay = max(requested, min(60, backoff + random.uniform(0, 1)))  # noqa: S311
+                if not d1:
+                    delay = max(requested, 2**attempt + random.uniform(0, 1))  # noqa: S311
                 print(json.dumps({"cloudflare_retry": {
                     "http_status": response.status_code, "attempt": attempt + 1,
                     "delay_seconds": round(delay, 3), "details": details,
                 }}), flush=True)
+                if metrics is not None:
+                    metrics.add("d1_retry_wait_seconds", delay)
                 time.sleep(delay)
                 continue
             if not response.is_success:
                 raise RuntimeError(
-                    "Cloudflare API failed with HTTP " + str(response.status_code) + details
+                    f"Cloudflare API failed with HTTP {response.status_code}"
+                    + error_details(response)
                 )
             result = response.json()
             if not result.get("success"):
@@ -715,41 +779,75 @@ class Cloud:
         )
 
     def sql(self, sql, params=()):
-        self.transfers().add("d1_requests")
-        result = self.api(
-            "POST",
-            "/d1/database/" + self.database + "/query",
-            retry_safe=sql.lstrip().upper().startswith(("SELECT", "UPDATE", "DELETE"))
-            or "ON CONFLICT" in sql.upper(),
-            json={"sql": sql, "params": list(params)},
-        )
-        if not all(row.get("success") for row in result):
-            raise RuntimeError("D1 query failed" + query_error_details(result))
-        return result[0].get("results", [])
+        if not self.database:
+            raise RuntimeError("CATALOG_D1_ID is required for D1 queries")
+        metrics = self.transfers()
+        read = sql.lstrip().upper().startswith("SELECT ") and ";" not in sql
+        pressure = self.pressure()
+        with pressure.query(
+            metrics, isinstance(sql, BulkWrite), verify=isinstance(sql, VerificationRead)
+        ):
+            metrics.add("d1_requests")
+            result = self.api(
+                "POST",
+                f"/d1/database/{self.database}/query",
+                retry_safe=read or isinstance(sql, ReplayableWrite),
+                json={"sql": sql, "params": list(params)},
+            )
+            pressure.server_ms = record_metadata(metrics, result)
+            if not all(row.get("success") for row in result):
+                raise RuntimeError("D1 query failed" + query_error_details(result))
+            return result[0].get("results", [])
+
+    def replayable_write(self, statement, params=()):
+        return self.sql(ReplayableWrite(statement), params)
+
+    def bulk_write(self, statement, params):
+        return self.sql(BulkWrite(statement), params)
 
     def cleanup_query(self, statement, params):
         # Keep one pause between cleanup requests, across scan pages, mutation
         # batches, and consecutive cleanup calls. Monotonic time ignores clock jumps.
-        delay = getattr(self, "_cleanup_not_before", 0.0) - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
+        pressure = self.pressure()
+        pressure.pace(getattr(self, "_transfers", None), D1_CLEANUP_INTERVAL_SECONDS)
+        pressure.cleanup = True
         try:
             return self.sql(statement, params)
         finally:
             # Failed requests consume resources too. Keep pacing on resumption.
-            self._cleanup_not_before = time.monotonic() + D1_CLEANUP_INTERVAL_SECONDS
+            pressure.cleanup = False
+            pressure.last_finish = time.monotonic()
 
     def apply_cleanup_batch(self, statement, params, rowids):
+        restricted = statement + " AND rowid IN (SELECT value FROM json_each(?))"  # noqa: S608
+        if ";" not in statement and statement.startswith((
+            "DELETE FROM catalog_records WHERE ", "UPDATE catalog_records SET to_seq=NULL WHERE ",
+        )):
+            restricted = ReplayableWrite(restricted)
         self.cleanup_query(
-            statement + " AND rowid IN (SELECT value FROM json_each(?))",  # noqa: S608
+            restricted,
             [*params, encode(rowids).decode()],
         )
         self.transfers().add("d1_cleanup_batches")
 
+    def apply_cleanup_page(self, operations, matches, progress, completed, scanned):
+        groups = [[] for _ in operations]
+        for rowid, action in matches:
+            if action is not None:
+                groups[action - 1].append(rowid)
+        for (statement, params), targets in zip(operations, groups, strict=True):
+            for start in range(0, len(targets), D1_CLEANUP_BATCH_SIZE):
+                batch = targets[start : start + D1_CLEANUP_BATCH_SIZE]
+                self.apply_cleanup_batch(statement, params, batch)
+                completed += len(batch)
+                progress.update(rows=completed, rows_scanned=scanned)
+        progress.update(rows=completed, rows_scanned=scanned)
+        return completed
+
     def cleanup_records(self, statement, params=()):
         self.cleanup_record_operations([(statement, params)])
 
-    def cleanup_record_operations(self, operations):
+    def cleanup_record_operations(self, operations, *, automatic_retention=False):
         # Classify a bounded rowid page once. The first matching operation wins:
         # a discarded future version must be deleted, never reopened.
         cases, bindings = [], []
@@ -768,20 +866,19 @@ class Cloud:
                     + " ORDER BY rowid LIMIT ?",
                     [*bindings, *([cursor] if cursor is not None else []), D1_CLEANUP_SCAN_SIZE],
                 )
+                # Once a version is gone, finish retiring its generation and objects.
+                if automatic_retention and not completed and self.pressure().defer_retention:
+                    return False
                 if not rows:
-                    return
+                    return True
                 scanned += len(rows)
-                for action, (statement, params) in enumerate(operations, 1):
-                    targets = [row["rowid"] for row in rows if row["action"] == action]
-                    for start in range(0, len(targets), D1_CLEANUP_BATCH_SIZE):
-                        batch = targets[start : start + D1_CLEANUP_BATCH_SIZE]
-                        self.apply_cleanup_batch(statement, params, batch)
-                        completed += len(batch)
-                        progress.update(rows=completed, rows_scanned=scanned)
-                progress.update(rows=completed, rows_scanned=scanned)
+                matches = ((row["rowid"], row["action"]) for row in rows)
+                completed = self.apply_cleanup_page(
+                    operations, matches, progress, completed, scanned
+                )
                 cursor = rows[-1]["rowid"]
                 if len(rows) < D1_CLEANUP_SCAN_SIZE:
-                    return
+                    return True
 
     def put(self, key, body):
         expected = hashlib.md5(body, usedforsecurity=False).hexdigest()
@@ -1245,14 +1342,17 @@ class Cloud:
             "counts": {**manifest["counts"], "patches": count},
         }
 
-    def publish(self, require_complete=True, *, notification_output=None):
+    def publish(self, require_complete=True, *, notification_output=None, handoff=None):
+        if (handoff is not None and notification_output is not None
+                and handoff.resolve() == notification_output.resolve()):
+            raise ValueError("Publication handoff and notification output must be different paths")
         self.publication_metrics = {}
         self.transfers().confirmed.clear()
         self.transfers().probe_digests.clear()
         with self.phase("publish"), TemporaryDirectory() as scratch:
-            return self._publish(require_complete, Path(scratch), notification_output)
+            return self._publish(require_complete, Path(scratch), notification_output, handoff)
 
-    def _publish(self, require_complete, scratch, notification_output):
+    def _publish(self, require_complete, scratch, notification_output, handoff):
         archive_name = "internal/cache/history/archive.json"
         archive_path = ROOT / archive_name
 
@@ -1318,7 +1418,7 @@ class Cloud:
                     "Seed is only allowed for an empty catalog; use normal publication"
                 )
             active_document = self.document(active) if active else None
-            if active_document and active_document.get("source_purge_pending"):
+            if active_document and source_purge_pending(active_document):
                 # A prior purge may have discarded generation rows before removing
                 # their record versions. Finish it before choosing or reusing a seq.
                 try:
@@ -1354,7 +1454,7 @@ class Cloud:
                 if tip and active and tip["seq"] == active["seq"]
                 else self.document(tip) if tip else None
             )
-            had_pending_purge = bool(previous and previous.get("source_purge_pending"))
+            had_pending_purge = previous is not None and source_purge_pending(previous)
             if previous and "reserved_ids" in previous:
                 # A direct publish can bypass the normal download after a failed repair.
                 local_ids = json.loads((ROOT / "database/ids.json").read_bytes())
@@ -1566,7 +1666,10 @@ class Cloud:
                     # Activation already committed. Still report it and run retention.
                     print(f"Could not refresh local history after activation: {error}", flush=True)
             try:
-                self.finish_publication(document)
+                if handoff is None:
+                    self.finish_publication(document)
+                else:
+                    self.record_activation(document, handoff)
             finally:
                 # Activation precedes retention. Even a cleanup failure must report
                 # the activated snapshot, not the local, pre-reconciliation build.
@@ -1602,7 +1705,7 @@ class Cloud:
         )
         if active and active["generation"] == generation:
             del records
-            if source_purge_needed and not active_document.get("source_purge_pending"):
+            if source_purge_needed and not source_purge_pending(active_document):
                 active_document["source_purge_pending"] = True
                 self.put(active["manifest_key"], encode(active_document))
             finish(active_document)
@@ -1615,6 +1718,7 @@ class Cloud:
             del records
             with self.phase("verify_existing_generation"):
                 document = self.document(existing)
+                existing_pending = source_purge_pending(document)
                 self.verify_document(document)
                 try:
                     self.verify_database(existing["seq"], document)
@@ -1639,37 +1743,38 @@ class Cloud:
                     if was_tip:
                         if not base:
                             raise
+                        base_pending = source_purge_pending(base_doc)
                         self.reserve_tip_ids(base, base_doc, document)
                         # An interrupted cleanup must be recovered as staging, never
                         # used as the physical base of a different publication.
-                        self.sql(
+                        self.replayable_write(
                             "UPDATE catalog_generations SET status='staging' WHERE seq=?",
                             [existing["seq"]],
                         )
                         self.rewind_records(base["seq"] if base else 0)
-                    self.sql("DELETE FROM catalog_generations WHERE seq=?", [existing["seq"]])
+                    self.replayable_write(
+                        "DELETE FROM catalog_generations WHERE seq=?", [existing["seq"]]
+                    )
                     generations = [row for row in generations if row["seq"] != existing["seq"]]
                     ready = [row for row in ready if row["seq"] != existing["seq"]]
                     tip = ready[0] if ready else None
                     if was_tip:
                         tip_doc = base_doc
                         previous = tip_doc
-                        had_pending_purge = (
-                            had_pending_purge
-                            or bool(document.get("source_purge_pending"))
-                            or bool(previous and previous.get("source_purge_pending"))
-                        )
+                        had_pending_purge = had_pending_purge or existing_pending or base_pending
                     records = {
                         (item["kind"], item["key"]): item["data"]
                         for item in self.iter_records(document)
                     }
                     existing = None
             if existing:
-                if source_purge_needed and not document.get("source_purge_pending"):
+                if source_purge_needed and not existing_pending:
                     document["source_purge_pending"] = True
                     self.put(existing["manifest_key"], encode(document))
                 with self.phase("activate_generation"):
-                    self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [existing["seq"]])
+                    self.replayable_write(
+                        "UPDATE catalog_state SET active_seq=? WHERE id=1", [existing["seq"]]
+                    )
                 finish(document, activated_tip=existing["seq"] == tip["seq"])
                 print("Reactivated verified existing generation")
                 return
@@ -1706,7 +1811,7 @@ class Cloud:
                     ("DELETE FROM catalog_records WHERE from_seq=?", [abandoned]),
                     ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq=?", [abandoned]),
                 ])
-                self.sql("DELETE FROM catalog_generations WHERE seq=?", [abandoned])
+                self.replayable_write("DELETE FROM catalog_generations WHERE seq=?", [abandoned])
         # Keep only the archive rows after the diff consumes the new records.
         history_records = [
             {"kind": kind, "key": key, "data": row}
@@ -1788,7 +1893,7 @@ class Cloud:
             manifest_body = encode(document)
             if not resume or staged_manifest != (manifest_key, manifest_body):
                 self.put(manifest_key, manifest_body)
-            self.sql(
+            self.replayable_write(
                 "INSERT INTO catalog_generations(seq,generation,manifest_key,status)"
                 " VALUES(?,?,?,'staging') ON CONFLICT DO NOTHING",
                 [seq, generation, manifest_key],
@@ -1847,43 +1952,161 @@ class Cloud:
                 self.verify_database(seq, document)
         # Atomic activation. The workflow concurrency group is the single-writer lock.
         with self.phase("activate_generation"):
-            self.sql("UPDATE catalog_generations SET status='ready' WHERE seq=?", [seq])
-            self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [seq])
+            self.replayable_write(
+                "UPDATE catalog_generations SET status='ready' WHERE seq=?", [seq]
+            )
+            self.replayable_write("UPDATE catalog_state SET active_seq=? WHERE id=1", [seq])
         finish(document, activated_tip=True)
         print(json.dumps({"generation": generation, "records_changed": writes, "records": count}))
 
-    def finish_publication(self, document):
-        generation = document["manifest"]["generation"]
+    def resume_purge(self):
+        # Complete interrupted removal before loading the next full record map.
+        active = self.active()
+        if not active:
+            return
+        document = self.document(active)
+        if source_purge_pending(document):
+            try:
+                self.verify_document(document, metadata_only=True)
+                self.finish_source_purge(document)
+            except Exception:
+                self.publication_metrics = {"pending_source_purge_generation": active["generation"]}
+                raise
+
+    @staticmethod
+    def step_output(name):
         github_output = os.environ.get("GITHUB_OUTPUT")
         if github_output:
             try:
                 with open(github_output, "a", encoding="utf-8") as output:
-                    output.write("activated=true\n")
+                    output.write(f"{name}=true\n")
             except OSError as error:
                 print("Could not record publication step output: " + str(error), flush=True)
+
+    def record_activation(self, document, handoff=None):
+        generation = document["manifest"]["generation"]
+        self.step_output("activated")
         self.publication_metrics = getattr(self, "publication_metrics", {})
         outcome = {"generation": generation, "published": True, "retention": "pending"}
         self.publication_metrics["publication_outcome"] = outcome
         print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+        if handoff is None:
+            return
+        if document.get("source_purge_pending") is True:
+            outcome["source_purge"] = "pending"
+        receipt = {
+            **outcome,
+            "run_id": os.getenv("GITHUB_RUN_ID"),
+            "attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
+            "recorded_at": int(time.time()),
+            "manifest_sha256": hashlib.sha256(encode(document)).hexdigest(),
+        }
+        # A single bounded audit record, never an authority for destructive work.
+        key = "receipts/latest-activation.json"
+        body = encode(receipt)
+        try:
+            if not self.put(key, body) and self.get(key) != body:
+                raise ValueError("Receipt mismatch")
+        except Exception:
+            # A receipt outage must not block mandatory removal after activation.
+            print("::warning::Could not verify the R2 activation receipt", flush=True)
+            self.transfers().add("activation_receipt_failures")
+        pressure = self.pressure()
+        try:
+            atomic_write(handoff, encode({
+                **receipt,
+                "interval": pressure.retry_floor,
+                "pacing": pressure.pacing_snapshot(),
+                "defer": pressure.defer_retention,
+                "open_until": pressure.open_until,
+                "congested": pressure.congested,
+            }))
+        except Exception:
+            # The fresh process cannot start without its handoff. Only finish
+            # removal already committed by this activation, never retention.
+            if document.get("source_purge_pending") is True:
+                with self.phase("purge_removed_sources"):
+                    self.finish_source_purge(document)
+                outcome.pop("source_purge", None)
+            raise
+        if outcome.get("source_purge") == "pending":
+            outcome["source_purge"] = "pending_at_activation"
+
+    def maintain(self, handoff):
+        receipt = json.loads(handoff.read_bytes())
+        # close() persists pacing even on failure. Reject foreign state first.
+        if (not isinstance(receipt, dict) or receipt.get("published") is not True
+                or receipt.get("run_id") != os.getenv("GITHUB_RUN_ID")
+                or receipt.get("attempt") != os.getenv("GITHUB_RUN_ATTEMPT")):
+            raise ValueError("Stale publication handoff")
+        # Both steps run on the same host. Keep the outstanding cooldown and
+        # one-shot probe across the process boundary, including the first SELECT.
+        pressure = self.pressure()
+        if receipt["open_until"] is not None:
+            pressure.open_until = max(pressure.open_until or 0, receipt["open_until"])
+            pressure.pause_pending = True
+        pressure.restore_handoff(receipt)
+        active = self.active()
+        if not active or receipt.get("generation") != active["generation"]:
+            raise ValueError("Stale publication handoff")
+        document = self.document(active)
+        if hashlib.sha256(encode(document)).hexdigest() != receipt.get("manifest_sha256"):
+            raise ValueError("Generation changed since publication handoff")
+        self.verify_document(document, metadata_only=True)
+        pressure.last_finish = time.monotonic()
+        self.publication_metrics = {"publication_outcome": {
+            "generation": active["generation"], "published": True, "retention": "pending",
+        }}
+        self.run_maintenance(document, defer=receipt["defer"], split=True)
+
+    def finish_publication(self, document):
+        self.record_activation(document)
+        self.run_maintenance(document)
+
+    def run_maintenance(self, document, *, defer=False, split=False):
+        outcome = self.publication_metrics["publication_outcome"]
+        generation = outcome["generation"]
         try:
             with self.phase("purge_removed_sources"):
-                self.finish_source_purge(document)
+                # A local marker can belong to a later build. Never let it
+                # promote a verified, non-pending handoff to a destructive purge.
+                pending = source_purge_pending(document)
+                if not split or pending:
+                    self.finish_source_purge(document)
+                elif (ROOT / "internal/cache/source-removals.json").exists():
+                    raise ValueError("Source removal was not pending at publication handoff")
         except Exception as error:
             outcome["source_purge"] = "pending"
             print(json.dumps({"cloudflare_publication": outcome}), flush=True)
             error.add_note(f"Catalog {generation} is active. Removed-source cleanup is pending.")
             raise
+        # Only automatic retention is optional. Activation and mandatory source
+        # removal keep their existing failure and checkpoint semantics.
+        if split:
+            outcome["source_purge"] = "completed" if pending else "not required"
+        deferred = defer or self.pressure().defer_retention
         try:
-            self.prune("PRUNE", verify=False)
+            if not deferred:
+                deferred = not self.prune("PRUNE", verify=False, automatic=True)
         except Exception as error:
             outcome["retention"] = "failed"
             print(json.dumps({"cloudflare_publication": outcome}), flush=True)
+            if split:
+                # Pages consumes artifacts only from successful updater runs.
+                print(
+                    f"::warning::Catalog {generation} published; retention cleanup failed "
+                    f"({type(error).__name__}). Retry on the next publication or prune.",
+                    flush=True,
+                )
+                return
             error.add_note(
-                "Catalog " + generation + " published successfully; retention cleanup failed. "
+                f"Catalog {generation} published successfully; retention cleanup failed. "
                 "Cleanup remains pending and will be retried on a later publication or prune."
             )
             raise
-        outcome["retention"] = "completed"
+        if deferred:
+            self.transfers().add("d1_retention_deferrals")
+        outcome["retention"] = "deferred" if deferred else "completed"
         print(json.dumps({"cloudflare_publication": outcome}), flush=True)
 
     def reserve_tip_ids(self, base, base_doc, tip_doc):
@@ -1910,37 +2133,149 @@ class Cloud:
             ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?", [sequence]),
         ])
 
+    def purge_cursor(self, key, sequence):
+        from scripts.cloudflare_checkpoint import missing
+
+        try:
+            body = self.get(key)
+        except Exception as error:
+            if not missing(error, key):
+                print("::warning::Purge cursor unavailable; restarting scan", flush=True)
+            return None
+        try:
+            saved = json.loads(body)
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if not isinstance(saved, dict) or saved.get("sequence") != sequence:
+            return None
+        cursor = saved.get("cursor")
+        if type(cursor) is not int or not -(2**63) <= cursor < 2**63:
+            return None
+
+        # R2 can outlive a D1 restore, even with the same generation and sequence.
+        # Check the entire skipped prefix in bounded chunks under the writer lock.
+        # Neither a surviving boundary row nor a matching row count is proof.
+        lower = None
+        limit = 4 * D1_CLEANUP_SCAN_SIZE
+        while True:
+            page = self.cleanup_query(
+                "SELECT max(rowid) AS last, count(*) AS n, max(from_seq) AS newest,"  # noqa: S608
+                " count(to_seq) AS closed FROM (SELECT rowid,from_seq,to_seq FROM catalog_records"
+                " WHERE rowid<=?" + (" AND rowid>?" if lower is not None else "")
+                + " ORDER BY rowid LIMIT ?)",
+                [cursor, *([lower] if lower is not None else []), limit],
+            )[0]
+            if page["closed"] or (page["n"] and page["newest"] > sequence):
+                return None
+            if page["n"] < limit or page["last"] == cursor:
+                return cursor
+            lower = page["last"]
+
     def purge_record_versions(self, sequence):
-        self.cleanup_record_operations([
+        operations = [
             (
                 "DELETE FROM catalog_records WHERE NOT "
                 "(from_seq<=? AND (to_seq IS NULL OR to_seq>?))",
                 [sequence, sequence],
             ),
             ("UPDATE catalog_records SET to_seq=NULL WHERE to_seq>?", [sequence]),
-        ])
+        ]
+        key = getattr(self, "_purge_progress_key", None)
+        cursor = self.purge_cursor(key, sequence) if key else None
+        limit = D1_CLEANUP_SCAN_SIZE
+        completed = scanned = 0
+        with Progress("d1_cleanup") as progress:
+            while True:
+                # Limit physical rows before filtering. Send only actionable rowids
+                # and the page boundary, including when every version is current.
+                page = self.cleanup_query(
+                    "SELECT rowid_end, n, targets FROM ("  # noqa: S608
+                    "SELECT max(rowid) AS rowid_end,"
+                    " count(*) AS n, json_group_array(json_array(rowid,"
+                    " CASE WHEN from_seq>? OR to_seq<=? THEN 1 ELSE 2 END))"
+                    " FILTER (WHERE from_seq>? OR to_seq IS NOT NULL) AS targets"
+                    " FROM (SELECT rowid,from_seq,to_seq FROM catalog_records"
+                    + (" WHERE rowid>?" if cursor is not None else "")
+                    + " ORDER BY rowid LIMIT ?))",
+                    [*([sequence] * 3), *([cursor] if cursor is not None else []), limit],
+                )[0]
+                if not page["n"]:
+                    return
+                scanned += page["n"]
+                rows = json.loads(page["targets"])
+                completed = self.apply_cleanup_page(operations, rows, progress, completed, scanned)
+                cursor = page["rowid_end"]
+                if key:
+                    body = encode({"sequence": sequence, "cursor": cursor})
+                    try:
+                        self.put(key, body)
+                    except Exception:
+                        print("::warning::Continuing purge without cursor updates", flush=True)
+                        key = None
+                if page["n"] < limit:
+                    return
+                # Amortize paced reads across sparse stretches, but cap work even
+                # when the next page is unexpectedly dense.
+                limit = D1_CLEANUP_SCAN_SIZE * (4 if len(rows) * 100 < limit else 1)
+
+    def delete_obsolete(self, batch, operation):
+        from scripts.cloudflare_checkpoint import evict_key
+
+        # Never mix disposable cursors with required deletions: a request-level
+        # failure would leave the outcome of the required keys unknown.
+        cursors = {
+            key for key in batch if re.fullmatch(r"generations/[a-f0-9]{24}\.json\.purge", key)
+        }
+        required = set(batch) - cursors
+
+        def remove(keys):
+            result = self.s3.delete_objects(
+                Bucket=self.bucket,
+                Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
+            )
+            return {row["Key"] for row in result.get("Errors", [])}
+
+        if required:
+            failed = remove(required)
+            for key in required - failed:
+                if key.startswith("objects/"):
+                    self.transfers().path(key[8:]).unlink(missing_ok=True)
+                evict_key(self, key)
+            if failed:
+                raise RuntimeError(f"R2 {operation} could not delete all obsolete objects")
+        if cursors:
+            try:
+                failed = remove(cursors)
+            except Exception:
+                failed = cursors
+            if failed:
+                print("::warning::Could not remove obsolete purge cursors", flush=True)
 
     def finish_source_purge(self, document):
-        if not document.get("source_purge_pending") and not (
-            ROOT / "internal/cache/source-removals.json"
-        ).exists():
+        pending = source_purge_pending(document)
+        if not pending and not (ROOT / "internal/cache/source-removals.json").exists():
             return
         active = self.active()
         if not active or active["generation"] != document["manifest"]["generation"]:
             raise ValueError("Source purge requires the active verified generation")
-        if not document.get("source_purge_pending"):
+        if not pending:
             document["source_purge_pending"] = True
             self.put(active["manifest_key"], encode(document))
         sequence = active["seq"]
         # Older snapshots contain removed data and cannot remain restorable. Keep
         # the newly verified snapshot and all records visible in that snapshot.
-        self.sql("DELETE FROM catalog_generations WHERE seq<>?", [sequence])
-        self.purge_record_versions(sequence)
+        self.replayable_write("DELETE FROM catalog_generations WHERE seq<>?", [sequence])
+        # The ordinary obsolete-generation sweep also removes this small sidecar.
+        self._purge_progress_key = active["manifest_key"] + ".purge"
+        try:
+            self.purge_record_versions(sequence)
+        finally:
+            del self._purge_progress_key
         retained = {"objects/" + digest for digest in self.object_digests(document)}
         retained.add(active["manifest_key"])
         # The local build may lack inventories recovered in the active generation.
         retained_packages = set()
-        for row in self.read_records(document):
+        for row in self.iter_records(document):
             if row["kind"] == "app":
                 retained_packages.add(row["key"])
             if row["kind"] == "history_release" and len(encode(row["data"])) > 1_500_000:
@@ -1950,7 +2285,7 @@ class Cloud:
         clean_snapshots(ROOT, retained_packages=retained_packages)
         (ROOT / "internal/cache/source-removals.json").unlink(missing_ok=True)
         self.checkpoint()
-        from scripts.cloudflare_checkpoint import evict_key, retained_keys
+        from scripts.cloudflare_checkpoint import retained_keys
 
         retained.update(retained_keys(self, ROOT))
         obsolete = []
@@ -1967,28 +2302,16 @@ class Cloud:
                 scanned += len(page.get("Contents", []))
                 progress.update(objects_scanned=scanned)
 
-        def delete(keys):
-            result = self.s3.delete_objects(
-                Bucket=self.bucket,
-                Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
-            )
-            failed = {row["Key"] for row in result.get("Errors", [])}
-            for key in set(keys) - failed:
-                if key.startswith("objects/"):
-                    self.transfers().path(key[8:]).unlink(missing_ok=True)
-                evict_key(self, key)
-            if failed:
-                raise RuntimeError("R2 source purge could not delete all obsolete objects")
-
         self.transfers().parallel(
-            delete, [obsolete[start : start + 1000] for start in range(0, len(obsolete), 1000)],
+            lambda batch: self.delete_obsolete(batch, "source purge"),
+            [obsolete[start : start + 1000] for start in range(0, len(obsolete), 1000)],
             operation="r2_delete_source_purge",
         )
         # Last write is the durable completion marker; a later publish retries
         # interrupted cleanup even when the catalog contents are unchanged.
         document["source_purge_pending"] = False
         self.put(active["manifest_key"], encode(document))
-        print(f"Purged removed sources; deleted {len(obsolete)} obsolete R2 objects")
+        print(f"Purged removed sources; processed {len(obsolete)} obsolete R2 objects")
 
     def upload_records(self, records, known):
         records = list(records)
@@ -2107,14 +2430,13 @@ class Cloud:
         # record on a page cannot slip past verification on the next page.
         after = ("", "", 0)
         while True:
-            rows = self.sql(
+            rows = self.sql(VerificationRead(
                 "SELECT kind,record_key,content_hash,from_seq,rowid AS rid,"
                 "length(CAST(data AS BLOB)) AS bytes FROM catalog_records "
                 "WHERE from_seq<=? AND (to_seq IS NULL OR to_seq>?) "
                 "AND (kind,record_key,from_seq)>(?,?,?) "
-                "ORDER BY kind,record_key,from_seq LIMIT 1000",
-                [sequence, sequence, *after],
-            )
+                "ORDER BY kind,record_key,from_seq LIMIT 1000"
+            ), [sequence, sequence, *after])
             # The hash column describes the original R2 record, not necessarily
             # the JSON served by D1. Limit body reads by bytes as well as row count.
             batch, size = {}, 0
@@ -2138,10 +2460,10 @@ class Cloud:
             raise GenerationMismatch("D1 generation does not match verified R2 records")
 
     def verify_bodies(self, expected):
-        rows = self.sql(
+        rows = self.sql(VerificationRead(
             "SELECT rowid AS rid,data FROM catalog_records "
-            "WHERE rowid IN (SELECT value FROM json_each(?))", [encode(list(expected)).decode()],
-        )
+            "WHERE rowid IN (SELECT value FROM json_each(?))"
+        ), [encode(list(expected)).decode()])
         for row in rows:
             digest = expected.pop(row["rid"], None)
             data = row["data"]
@@ -2204,7 +2526,7 @@ class Cloud:
             and active["generation"] == document["manifest"]["generation"]
         ):
             return
-        self.sql("UPDATE catalog_state SET active_seq=? WHERE id=1", [row["seq"]])
+        self.replayable_write("UPDATE catalog_state SET active_seq=? WHERE id=1", [row["seq"]])
         self._clear_r2_checkpoint()
 
     def rebuild(self, document, confirmation):
@@ -2220,12 +2542,12 @@ class Cloud:
             if row["kind"] == "history_release" and len(encode(row["data"])) > 1_500_000
         }
         # Explicit disaster recovery only. Verified R2 data is loaded before D1 is cleared.
-        self.sql("UPDATE catalog_state SET active_seq=NULL WHERE id=1")
-        self.sql("DELETE FROM catalog_records")
-        self.sql("DELETE FROM catalog_generations")
+        self.replayable_write("UPDATE catalog_state SET active_seq=NULL WHERE id=1")
+        self.replayable_write("DELETE FROM catalog_records")
+        self.replayable_write("DELETE FROM catalog_generations")
         manifest = document["manifest"]
         key = "generations/" + manifest["generation"] + ".json"
-        self.sql(
+        self.replayable_write(
             "INSERT INTO catalog_generations(seq,generation,manifest_key,status)"
             " VALUES(1,?,?,'staging') ON CONFLICT DO NOTHING",
             [manifest["generation"], key],
@@ -2248,8 +2570,8 @@ class Cloud:
             self.insert_rows(batch)
         if self.sql("SELECT COUNT(*) AS n FROM catalog_records")[0]["n"] != len(records):
             raise ValueError("Rebuilt D1 count mismatch")
-        self.sql("UPDATE catalog_generations SET status='ready' WHERE seq=1")
-        self.sql("UPDATE catalog_state SET active_seq=1 WHERE id=1")
+        self.replayable_write("UPDATE catalog_generations SET status='ready' WHERE seq=1")
+        self.replayable_write("UPDATE catalog_state SET active_seq=1 WHERE id=1")
         self._clear_r2_checkpoint()
         print("Rebuilt verified generation " + manifest["generation"])
 
@@ -2273,7 +2595,7 @@ class Cloud:
                 nonlocal completed
                 if not batch:
                     return
-                self.sql(
+                self.bulk_write(
                     "INSERT INTO catalog_records(kind,record_key,from_seq,data,content_hash) "
                     "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),"
                     "json_extract(value,'$[2]'),json_extract(value,'$[3]'),"
@@ -2291,7 +2613,7 @@ class Cloud:
                     flush()
                     batch, size = [], 2
                 if length > 512_000:
-                    self.sql(
+                    self.bulk_write(
                         "INSERT INTO catalog_records(kind,record_key,from_seq,data,content_hash) "
                         "VALUES(?,?,?,?,?)" + conflict,
                         row,
@@ -2315,7 +2637,7 @@ class Cloud:
                 nonlocal completed
                 if not batch:
                     return
-                self.sql(
+                self.bulk_write(
                     "UPDATE catalog_records SET to_seq=? WHERE to_seq IS NULL AND "
                     "(kind, record_key) IN ("
                     "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') "
@@ -2336,16 +2658,20 @@ class Cloud:
                 size += length
             flush()
 
-    def prune(self, confirmation, *, verify=True):
+    def prune(self, confirmation, *, verify=True, automatic=False):
         with self.phase("retention"):
-            return self._prune(confirmation, verify=verify)
+            return self._prune(confirmation, verify=verify, automatic=automatic)
 
-    def _prune(self, confirmation, *, verify=True):
+    def _prune(self, confirmation, *, verify=True, automatic=False):
         retain = int(os.environ.get("CATALOG_RETENTION_GENERATIONS") or "8")
         if retain < 2:
             raise ValueError("CATALOG_RETENTION_GENERATIONS must be at least 2")
         generations = self.sql("SELECT * FROM catalog_generations ORDER BY seq DESC")
+        if automatic and self.pressure().defer_retention:
+            return False
         active = self.active()
+        if automatic and self.pressure().defer_retention:
+            return False
         keep = generations[:retain] + [
             row for row in generations
             if row["status"] == "staging" or (active and row["seq"] == active["seq"])
@@ -2377,8 +2703,10 @@ class Cloud:
                 if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
                     raise ValueError("Invalid retained document reference")
                 objects.add(digest)
+            if automatic and self.pressure().defer_retention:
+                return False
         obsolete = [row for row in generations if row["manifest_key"] not in keys]
-        from scripts.cloudflare_checkpoint import evict_key, retained_keys
+        from scripts.cloudflare_checkpoint import retained_keys
 
         checkpoints = retained_keys(self, ROOT)
         orphaned = []
@@ -2403,30 +2731,23 @@ class Cloud:
             # A normal unchanged refresh has no expired versions to remove.
             # Explicit maintenance can still clean previously orphaned D1 versions.
             floor = min(row["seq"] for row in keep)
-            self.cleanup_records("DELETE FROM catalog_records WHERE to_seq<=?", [floor])
+            if not self.cleanup_record_operations(
+                [("DELETE FROM catalog_records WHERE to_seq<=?", [floor])],
+                automatic_retention=automatic,
+            ):
+                return False
         if obsolete:
-            self.sql(
+            self.replayable_write(
                 "DELETE FROM catalog_generations WHERE seq IN (SELECT value FROM json_each(?))",
                 [encode([row["seq"] for row in obsolete]).decode()],
             )
 
-        def delete(batch):
-            result = self.s3.delete_objects(
-                Bucket=self.bucket,
-                Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
-            )
-            failed = {row["Key"] for row in result.get("Errors", [])}
-            for key in set(batch) - failed:
-                if key.startswith("objects/"):
-                    self.transfers().path(key[8:]).unlink(missing_ok=True)
-                evict_key(self, key)
-            if failed:
-                raise RuntimeError("R2 retention could not delete all obsolete objects")
-
         self.transfers().parallel(
-            delete, [orphaned[start:start + 1000] for start in range(0, len(orphaned), 1000)],
+            lambda batch: self.delete_obsolete(batch, "retention"),
+            [orphaned[start:start + 1000] for start in range(0, len(orphaned), 1000)],
             operation="r2_delete_retention",
         )
+        return True
 
     def provision(self):
         name = os.environ.get("CATALOG_D1_NAME") or "patch-bundle-registry"
@@ -2447,6 +2768,8 @@ def main():
         choices=[
             "provision",
             "publish",
+            "resume-purge",
+            "maintain",
             "seed",
             "download",
             "checkpoint",
@@ -2460,6 +2783,7 @@ def main():
     parser.add_argument("--generation")
     parser.add_argument("--refresh-inputs", action="store_true")
     parser.add_argument("--notification-output", type=Path)
+    parser.add_argument("--handoff", type=Path)
     parser.add_argument("--require-complete", action="store_true")
     parser.add_argument(
         "--metadata-only",
@@ -2468,8 +2792,22 @@ def main():
     )
     parser.add_argument("--confirm")
     args = parser.parse_args()
+    if args.operation == "maintain" and not args.handoff:
+        parser.error("maintain requires --handoff")
+    if args.handoff and args.operation not in ("publish", "maintain"):
+        parser.error("--handoff is only supported for publish and maintain")
     if args.metadata_only and args.operation != "verify":
         parser.error("--metadata-only is only supported for verify")
+    if args.operation in {"publish", "seed", "resume-purge", "maintain", "prune"}:
+        from scripts.cloudflare_resources import monitor_resources
+
+        with monitor_resources():
+            run_operation(args)
+    else:
+        run_operation(args)
+
+
+def run_operation(args):
     cloud = Cloud()
     started = time.perf_counter()
     try:
@@ -2479,9 +2817,22 @@ def main():
             cloud.publish(
                 require_complete=args.operation == "publish",
                 notification_output=args.notification_output,
+                handoff=args.handoff,
             )
+        elif args.operation == "maintain":
+            cloud.maintain(args.handoff)
+        elif args.operation == "resume-purge":
+            cloud.resume_purge()
         elif args.operation == "checkpoint":
-            cloud.checkpoint()
+            try:
+                cloud.checkpoint()
+            except D1CooldownPending:
+                # Only the final progress snapshot is optional after delivery
+                # gates pass. Never bypass catalog identity checks to save it.
+                if os.getenv("CATALOG_PURGE_COMPLETE") != "true":
+                    raise
+                print("::warning::Checkpoint deferred by D1 cooldown; no progress saved.",
+                      flush=True)
         elif args.operation == "prune":
             cloud.prune(args.confirm)
         elif args.operation == "resume":
@@ -2547,8 +2898,13 @@ def main():
                             f"Catalog generation `{generation}` published successfully.\n\n"
                             f"Retention cleanup: **{outcome['retention']}**.\n"
                         )
-                    if pending_generation or outcome.get("source_purge") == "pending":
+                    purge = outcome.get("source_purge")
+                    if pending_generation or purge == "pending":
                         output.write("\nRemoved-source cleanup is **pending**.\n")
+                    elif purge == "pending_at_activation":
+                        output.write("\nRemoved-source cleanup was **pending** at activation.\n")
+                    elif purge:
+                        output.write(f"\nRemoved-source cleanup: **{purge}**.\n")
         except (OSError, ValueError) as error:
             # Diagnostics and a disposable cache must not mask the operation's outcome.
             print("Could not save Cloudflare publication summary: " + str(error), flush=True)
