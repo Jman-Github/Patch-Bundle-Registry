@@ -274,7 +274,12 @@ def test_cleanup_retries_the_same_targets_after_an_uncertain_write(
     expected_pages = [page for page in pages for _ in range(2 if page == repeated else 1)]
     assert [json.loads(payload["params"][-1]) for payload in mutations] == expected_pages
     assert obj.transfers().metrics["d1_cleanup_batches"] == len(pages)
-    assert delays == ([11] if failure == "http-7429" else [1])
+    if failure == "http-7429":
+        # Retry waits until the persisted deadline, so runner state and elapsed
+        # time can make the wait slightly shorter than 11 seconds.
+        assert len(delays) == 1 and 10 < delays[0] <= 11
+    else:
+        assert delays == [1]
 
 
 @pytest.mark.parametrize("phase", ["rows", "boundaries"])
