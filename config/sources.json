@@ -5819,5 +5819,20 @@
     "patches": "https://codeberg.org/yosarso/yosarso-patches",
     "integrations": false,
     "disabled": false
+  },
+  "jigar-morphe": {
+    "patches": "https://github.com/official-Arvind/Jigar-Morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "oneplus-ir-patches": {
+    "patches": "https://github.com/saleh536000/oneplus-ir-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-60": {
+    "patches": "https://github.com/WunderWungiel/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
