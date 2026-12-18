@@ -1770,11 +1770,6 @@
     "integrations": false,
     "disabled": false
   },
-  "psyquix": {
-    "patches": "https://github.com/Psyquix/Morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "snowyegret23": {
     "patches": "https://github.com/snowyegret23/morphe-patches",
     "integrations": false,
