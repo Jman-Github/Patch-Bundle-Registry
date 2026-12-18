@@ -6089,5 +6089,10 @@
     "patches": "https://gitlab.com/slyakot/slyakot-patches",
     "integrations": false,
     "disabled": false
+  },
+  "tweakbox-patches": {
+    "patches": "https://github.com/kryptobolt07/tweakbox-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
