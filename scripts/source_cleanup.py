@@ -275,26 +275,26 @@ def filter_records(root, records):
             row, canonical_bundle_type(bundles[row["bundle_id"]].get("bundle_type"))
         )
     }
-    associations = {
-        key: row
-        for (kind, key), row in records.items()
+    packages = {
+        row["package_fk"]
+        for (kind, _), row in records.items()
         if kind == "patch_package" and row["patch_id"] in patches
     }
-    packages = {row["package_fk"] for row in associations.values()}
     retained = {}
-    for (kind, key), row in records.items():
+    for identity, row in records.items():
+        kind, key = identity
         keep = (
             (kind in ("source", "source_metadata") and key in sources)
             or (kind == "bundle" and key in bundles)
             or (kind == "patch" and key in patches)
-            or (kind == "patch_package" and key in associations)
+            or (kind == "patch_package" and row["patch_id"] in patches)
             or (kind == "package" and row["id"] in packages)
             or (kind == "history_source" and key.lower() in configured)
             or (kind == "history_release" and row["source_url"].lower() in configured)
             or kind == "refresh_jobs"
         )
         if keep:
-            retained[(kind, key)] = row
+            retained[identity] = row
     for key, row in sources.items():
         retained[("source", key)] = {
             **row,

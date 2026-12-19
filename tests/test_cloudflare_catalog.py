@@ -876,9 +876,8 @@ def test_retired_patch_recovers_original_restrictions(tmp_path, monkeypatch, leg
         # patch shards have been removed.
         upload = memory.upload_records
 
-        def without_compatibility(records, known):
-            return upload(({k: v for k, v in item.items() if k != "snapshot_compatibility"}
-                           for item in records), known)
+        def without_compatibility(records, known, **kwargs):
+            return upload(records, known)
 
         monkeypatch.setattr(memory, "upload_records", without_compatibility)
 

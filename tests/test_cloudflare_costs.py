@@ -3,11 +3,57 @@ import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
 from test_cloudflare_catalog import MemoryCloud, archive, catalog, release
 
 from scripts import cloudflare_catalog as cloud
 from scripts import generate_database as db
 from scripts.cloudflare_storage import BlobCache
+
+
+def test_reconciliation_reuses_existing_record_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    _, records = cloud.catalog_records(tmp_path)
+    identities = {key: key for key in records}
+    retained = cloud.filter_records(tmp_path, cloud.reconcile_retained_records(records))
+    assert any(kind == "patch" for kind, _ in retained)
+    assert all(key is identities[key] for key in retained if key[0] in ("patch", "patch_package"))
+
+
+def test_backup_groups_record_keys_before_building_envelopes(tmp_path, monkeypatch):
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    records = {
+        ("patch_package", "7:1"): {"patch_id": "p"},
+        ("patch", "p"): {"bundle_id": "b"},
+        ("patch", "a"): {"bundle_id": "b"},
+    }
+    archived = {"p": None}
+    expected = [{"kind": k, "key": key, "data": records[k, key]} for k, key in sorted(records)]
+    expected[1]["snapshot_compatibility"] = None
+    baseline = memory.upload_records(expected, set())
+    parallel = memory.transfers().parallel
+
+    def inspect(action, items, operation):
+        assert all(identity in records for _, block in items for identity in block)
+        return parallel(action, items, operation)
+
+    monkeypatch.setattr(memory.transfers(), "parallel", inspect)
+    assert memory.upload_records(records, set(), retired={"b"}, archived=archived) == baseline
+
+
+def test_full_verification_streams_record_blocks(tmp_path, monkeypatch):
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    monkeypatch.setattr(memory, "read_records", lambda doc: pytest.fail("loaded all blocks"))
+    memory.publish()
+    document = memory.document(memory.active())
+    rows = list(memory.iter_records(document))
+    monkeypatch.setattr(memory, "iter_records", lambda doc: iter([*rows[:-1], rows[0]]))
+    with pytest.raises(ValueError, match="count or identity"):
+        memory.verify_document(document)
 
 
 def test_generations_store_manifest_digests_once(tmp_path, monkeypatch):

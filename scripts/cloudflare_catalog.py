@@ -1465,7 +1465,7 @@ class Cloud:
             # A rollback can leave a damaged physical tip. Only skip uploads and checks
             # for the active generation or objects independently verified in this run.
             trusted = self.object_digests(active_document) if active_document else set()
-            skipped_active_patches = set()
+            skipped_active_patches = set() if previous is not active_document else None
             previous_data, archived = self.publication_records(
                 active_document, current=records, skipped_patches=skipped_active_patches
             )
@@ -1501,6 +1501,7 @@ class Cloud:
                         previous_data.update(history)
                     del history
                 del tip_archived
+            del skipped_active_patches
         with self.phase("reconcile_records"):
             removed = {
                 (row.get("url") or row.get("source_url") or key).lower()
@@ -1599,7 +1600,8 @@ class Cloud:
                         row["bundle_ids"] = sorted({
                             aliases.get(key, key) for key in row.get("bundle_ids", [])
                         })
-            records = filter_records(ROOT, reconcile_retained_records(records))
+            records = reconcile_retained_records(records)
+            records = filter_records(ROOT, records)
             recovered = {key for key in recovered if ("bundle", key) in records}
             if recovered:
                 hidden_counts = Counter(
@@ -1681,17 +1683,9 @@ class Cloud:
                     except Exception as error:
                         print(f"Could not capture published catalog for notifications: {error}")
 
-        def backup_records(records, archived):
-            for kind, key in sorted(records):
-                row = records[kind, key]
-                item = {"kind": kind, "key": key, "data": row}
-                if kind == "patch" and row["bundle_id"] in retired and key in archived:
-                    item["snapshot_compatibility"] = archived[key]
-                yield item
-
         with self.phase("upload_record_blocks"):
             known = trusted.copy()
-            record_blocks = self.upload_records(backup_records(records, archived), known)
+            record_blocks = self.upload_records(records, known, retired=retired, archived=archived)
             del archived
             record_digest = hashlib.sha256(encode(record_blocks)).hexdigest()
             identity_digest = hashlib.sha256((ROOT / "database/ids.json").read_bytes()).hexdigest()
@@ -2313,33 +2307,56 @@ class Cloud:
         self.put(active["manifest_key"], encode(document))
         print(f"Purged removed sources; processed {len(obsolete)} obsolete R2 objects")
 
-    def upload_records(self, records, known):
-        records = list(records)
-        # A new release adds hundreds of patches and patch-package links. Hashing
-        # their own keys spread them across every block, so each publish rewrote
-        # most blocks. Keep each bundle's rows together instead.
-        patch_bundles = {
-            item["key"]: item["data"]["bundle_id"]
-            for item in records
-            if item["kind"] == "patch" and isinstance(item["data"].get("bundle_id"), str)
-        }
-
-        def locality(item):
-            if item["kind"] == "patch":
-                return item["data"].get("bundle_id") or item["key"]
-            if item["kind"] == "patch_package":
-                return patch_bundles.get(item["data"].get("patch_id")) or item["key"]
-            return item["key"]
-
+    def upload_records(self, records, known, *, retired=(), archived=None):
+        # Group references to existing keys. Building all the backup envelopes up
+        # front duplicates millions of dictionaries while the catalog is resident.
         blocks = {}
-        for item in records:
-            prefix = hashlib.sha256(str(locality(item)).encode()).hexdigest()[:2]
-            # Mutable timestamps/jobs must not rewrite unrelated patch relationships.
-            blocks.setdefault((item["kind"], prefix), []).append(item)
+        indexed = isinstance(records, dict)
+        if indexed:
+            for identity, row in records.items():
+                kind, key = identity
+                owner = None
+                if kind == "patch":
+                    owner = row.get("bundle_id")
+                elif kind == "patch_package":
+                    patch = records.get(("patch", row.get("patch_id")))
+                    if patch and isinstance(patch.get("bundle_id"), str):
+                        owner = patch["bundle_id"]
+                prefix = hashlib.sha256(str(owner or key).encode()).hexdigest()[:2]
+                blocks.setdefault((kind, prefix), []).append(identity)
+        else:
+            # Prebuilt envelopes can arrive in arbitrary order, including links first.
+            records = list(records)
+            owners = {
+                item["key"]: item["data"]["bundle_id"] for item in records
+                if item["kind"] == "patch" and isinstance(item["data"].get("bundle_id"), str)
+            }
+            for item in records:
+                kind, row = item["kind"], item["data"]
+                owner = row.get("bundle_id") if kind == "patch" else None
+                if kind == "patch_package":
+                    owner = owners.get(row.get("patch_id"))
+                prefix = hashlib.sha256(str(owner or item["key"]).encode()).hexdigest()[:2]
+                blocks.setdefault((kind, prefix), []).append(item)
+
+        def upload(block):
+            _, keys = block
+            items = keys
+            if indexed:
+                # Preserve the old global sort within each immutable block.
+                keys.sort()
+                items = []
+                for kind, key in keys:
+                    row = records[kind, key]
+                    item = {"kind": kind, "key": key, "data": row}
+                    if (kind == "patch" and archived is not None and key in archived
+                            and row["bundle_id"] in retired):
+                        item["snapshot_compatibility"] = archived[key]
+                    items.append(item)
+            return self.blob(gzip.compress(encode(items), compresslevel=1, mtime=0), known)
+
         return self.transfers().parallel(
-            lambda item: self.blob(gzip.compress(encode(item[1]), compresslevel=1, mtime=0), known),
-            sorted(blocks.items()),
-            operation="r2_upload_records",
+            upload, sorted(blocks.items()), operation="r2_upload_records",
         )
 
     def read_records(self, document):
@@ -2396,18 +2413,20 @@ class Cloud:
         if document.get("refresh_inputs"):
             self.refresh_entries(document)
         if not skip_digests:
-            records = self.read_records(document)
-            if len(records) != document["record_count"] or len(
-                {(row["kind"], row["key"]) for row in records}
-            ) != len(records):
-                raise ValueError("Snapshot record count or identity mismatch")
+            seen = set()
             external = set()
-            for row in records:
+            for row in self.iter_records(document):
+                identity = row["kind"], row["key"]
+                if identity in seen:
+                    raise ValueError("Snapshot record count or identity mismatch")
+                seen.add(identity)
                 if row["kind"] != "history_release":
                     continue
                 body = encode(row["data"])
                 if len(body) > 1_500_000:
                     external.add(hashlib.sha256(body).hexdigest())
+            if len(seen) != document["record_count"]:
+                raise ValueError("Snapshot record count or identity mismatch")
             if "record_objects" in document:
                 # The fresh object audit above covered every digest in this index.
                 if set(document["record_objects"]) != external:

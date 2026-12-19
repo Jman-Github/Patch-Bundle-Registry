@@ -501,6 +501,70 @@ def test_full_linked_page_uses_its_own_size_without_pagination_headers(size_para
     )
 
 
+@pytest.mark.parametrize("project,order,valid", [
+    ("team%2Fdemo", "desc", True), ("other%2Fdemo", "desc", False),
+    ("team%2Fdemo", "asc", False),
+])
+def test_gitlab_last_link_echoes_project_and_sort_defaults(project, order, valid):
+    url = "https://gitlab.com/api/v4/projects/team%2Fdemo/releases"
+    last = f"{url}?id={project}&order_by=released_at&page=1&per_page=100&sort={order}"
+
+    def handler(request):
+        return httpx.Response(200, json=[release("v1")], headers={
+            "Link": f'<{last}>; rel="last"', "X-Page": "1", "X-Total-Pages": "1",
+            "X-Total": "1", "X-Next-Page": "",
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await bundles._fetch_releases(client, url)
+
+    if valid:
+        assert asyncio.run(run()) == [release("v1")]
+    else:
+        with pytest.raises(ValueError, match="no usable continuation"):
+            asyncio.run(run())
+
+
+def test_gitlab_last_link_must_preserve_requested_page_size():
+    url = "https://gitlab.com/api/v4/projects/team%2Fdemo/releases"
+    last = (
+        f"{url}?id=team%2Fdemo&order_by=released_at&page=1&sort=desc"
+    )
+
+    def handler(request):
+        assert request.url.params["per_page"] == "100"
+        return httpx.Response(200, json=[release("v1")], headers={
+            "Link": f'<{last}>; rel="last"', "X-Page": "1", "X-Total-Pages": "1",
+            "X-Total": "1", "X-Next-Page": "",
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await bundles._fetch_releases(client, url)
+
+    with pytest.raises(ValueError, match="no usable continuation"):
+        asyncio.run(run())
+
+
+def test_gitlab_next_link_cannot_switch_project_echo():
+    url = "https://gitlab.com/api/v4/projects/team%2Fdemo/releases"
+    next_url = f"{url}?id=other%2Fdemo&page=2&per_page=100"
+
+    def handler(request):
+        return httpx.Response(200, json=[release("v1")], headers={
+            "Link": f'<{next_url}>; rel="next"', "X-Page": "1", "X-Total-Pages": "2",
+            "X-Total": "1", "X-Next-Page": "2",
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await bundles._fetch_releases(client, url)
+
+    with pytest.raises(ValueError, match="changed repository"):
+        asyncio.run(run())
+
+
 @pytest.mark.parametrize("status", [200, 304])
 def test_last_link_alone_cannot_truncate_numbered_history(status):
     url = f"{REPO}/releases?per_page=2&page=1"

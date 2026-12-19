@@ -401,7 +401,8 @@ def reconcile_retained_records(records):
         if kind == "patch" and row["bundle_id"] in removed
     }
     result = {}
-    for (kind, key), row in records.items():
+    for identity, row in records.items():
+        kind, key = identity
         if kind == "bundle" and key in removed:
             continue
         if kind == "patch" and key in removed_patches:
@@ -432,5 +433,5 @@ def reconcile_retained_records(records):
                 row = {**row, **release_bundle_links(matching)}
             else:
                 row = {**row, "bundle_ids": sorted(ids)}
-        result[(kind, key)] = row
+        result[identity] = row
     return result

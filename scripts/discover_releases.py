@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 from httpx import URL, AsyncClient, HTTPError, HTTPStatusError, InvalidURL, Response, Timeout
 
@@ -478,6 +478,18 @@ def _release_total(response, previous):
     return total
 
 
+def _gitlab_release_defaults(url):
+    path = urlparse(str(url)).path
+    match = re.fullmatch(r"/api/v4/projects/([^/]+)/releases", path)
+    if not match:
+        return {}
+    project = unquote(match[1])
+    echoed = url.params.get_list("id")
+    if echoed and echoed != [project]:
+        raise ValueError("Release pagination changed repository")
+    return {"id": [project], "order_by": ["released_at"], "sort": ["desc"]}
+
+
 def _next_release_page(
     response, count, cached=None, *, last_url, infer_numbered, cursor, size, confirmed_size,
     reached_total,
@@ -485,11 +497,12 @@ def _next_release_page(
     links = response.links
     if link := links.get("next", {}).get("url"):
         following = urljoin(str(response.url), link)
+        try:
+            target = URL(following)
+        except InvalidURL as exc:
+            raise ValueError("Invalid next release page URL") from exc
+        _gitlab_release_defaults(target)
         if infer_numbered and confirmed_size is not None:
-            try:
-                target = URL(following)
-            except InvalidURL as exc:
-                raise ValueError("Invalid next release page URL") from exc
             if _numbered_release_page(target) is not None and not (
                 "per_page" in target.params or "limit" in target.params
             ):
@@ -507,13 +520,22 @@ def _next_release_page(
         same_endpoint = last_url.copy_with(query=None) == response.url.copy_with(query=None)
         if same_endpoint and last_url.params == response.url.params:
             return None
-        # Some hosts advertise only the last page. Keep the original filters and
-        # visit each numbered page before treating the inventory as complete.
+        # GitLab echoes the encoded project and implicit sort on its last link.
+        # Only accept defaults for this exact project, never changed filters.
+        defaults = _gitlab_release_defaults(response.url)
+        keys = (
+            last_url.params.keys() | response.url.params.keys()
+            if defaults else last_url.params.keys()
+        )
         if (
             not same_endpoint
             or "page" not in last_url.params
-            or any(last_url.params.get_list(key) != response.url.params.get_list(key)
-                   for key in last_url.params if key != "page")
+            or any(
+                last_url.params.get_list(key) != (
+                    response.url.params.get_list(key) or defaults.get(key, [])
+                )
+                for key in keys - {"page"}
+            )
         ):
             raise ValueError("Last release page has no usable continuation")
         current = int(response.url.params.get("page", "1"))

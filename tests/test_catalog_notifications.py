@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -170,6 +171,65 @@ def catalog(root, patch_options=None):
         }
     write(snapshot / "history.json", history)
     return snapshot, history
+
+
+def test_capture_streams_history_across_chunk_boundaries(tmp_path, monkeypatch):
+    snapshot, history = catalog(tmp_path)
+    expected = notify.capture(tmp_path)
+    history["old"]["notes"] = '雪}\",{' * 300000
+    path = snapshot / "history.json"
+    path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    original = notify.read
+
+    def small_only(file):
+        assert file != path, "loaded entire history"
+        return original(file)
+
+    monkeypatch.setattr(notify, "read", small_only)
+    assert notify.capture(tmp_path) == expected
+    assert [item["notes"] for item in notify.history_items(path) if "notes" in item] == [
+        history["old"]["notes"]
+    ]
+    for invalid in ('{"a": {', '{"a": {},}', '{} {}'):
+        path.write_text(invalid, encoding="utf-8")
+        with pytest.raises(ValueError):
+            list(notify.history_items(path))
+
+
+def test_history_items_reject_duplicate_keys_and_early_syntax_errors(tmp_path, monkeypatch):
+    duplicate = tmp_path / "duplicate.json"
+    duplicate.write_text('{"a": {"bundle": {}}, "a": {"bundle": {}}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate notification history key"):
+        list(notify.history_items(duplicate))
+
+    malformed = tmp_path / "malformed.json"
+    malformed.write_text('{"a": {"bundle": [1, 2}' + " " * 2_000_000 + "}", encoding="utf-8")
+    real_open = Path.open
+    reads = []
+
+    class CountingStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stream.close()
+
+        def read(self, size):
+            data = self.stream.read(size)
+            reads.append(len(data))
+            return data
+
+    def tracked_open(self, *args, **kwargs):
+        stream = real_open(self, *args, **kwargs)
+        return CountingStream(stream) if self == malformed else stream
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    with pytest.raises(ValueError, match="Invalid notification history entry"):
+        list(notify.history_items(malformed))
+    assert sum(reads) < 200_000
 
 
 def test_capture_uses_public_latest_releases_and_survives_snapshot_pruning(tmp_path):

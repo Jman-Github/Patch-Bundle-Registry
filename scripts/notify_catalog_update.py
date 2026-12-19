@@ -74,9 +74,153 @@ def capture(root):
     return capture_snapshot(root / "database" / snapshot)
 
 
+def history_items(path):
+    """Decode one bundle at a time, including pretty-printed and compact histories."""
+    decoder = json.JSONDecoder()
+    with path.open(encoding="utf-8") as stream:
+        buffer = ""
+        pos = 0
+
+        def take():
+            nonlocal buffer, pos
+            if pos >= len(buffer):
+                buffer = stream.read(65536)
+                pos = 0
+                if not buffer:
+                    return ""
+            char = buffer[pos]
+            pos += 1
+            return char
+
+        def peek():
+            nonlocal buffer, pos
+            while True:
+                while pos < len(buffer) and buffer[pos] in " \r\n\t":
+                    pos += 1
+                if pos < len(buffer):
+                    return buffer[pos]
+                buffer = stream.read(65536)
+                pos = 0
+                if not buffer:
+                    return ""
+
+        def expect(char):
+            nonlocal pos
+            if peek() != char:
+                raise ValueError("Invalid notification history")
+            pos += 1
+
+        def string():
+            nonlocal pos
+            if peek() != '"':
+                raise ValueError("Invalid notification history key")
+            pos += 1
+            raw = ['"']
+            escaped = False
+            unicode_digits = 0
+            while True:
+                char = take()
+                if not char:
+                    raise ValueError("Truncated notification history key")
+                raw.append(char)
+                if unicode_digits:
+                    if char not in "0123456789abcdefABCDEF":
+                        raise ValueError("Invalid notification history key")
+                    unicode_digits -= 1
+                elif escaped:
+                    if char == "u":
+                        unicode_digits = 4
+                    elif char not in '"\\/bfnrt':
+                        raise ValueError("Invalid notification history key")
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    try:
+                        value = json.loads("".join(raw))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError("Invalid notification history key") from exc
+                    return value
+                elif ord(char) < 0x20:
+                    raise ValueError("Invalid notification history key")
+
+        def object_entry():
+            nonlocal buffer, pos
+            if peek() != "{":
+                raise ValueError("Invalid notification history entry")
+            start = pos
+            i = pos
+            pieces = []
+            stack = []
+            in_string = False
+            escaped = False
+            unicode_digits = 0
+            while True:
+                if i >= len(buffer):
+                    pieces.append(buffer[start:])
+                    buffer = stream.read(65536)
+                    start = i = 0
+                    if not buffer:
+                        raise ValueError("Truncated notification history entry")
+                    continue
+                char = buffer[i]
+                if in_string:
+                    if unicode_digits:
+                        if char not in "0123456789abcdefABCDEF":
+                            raise ValueError("Invalid notification history entry")
+                        unicode_digits -= 1
+                    elif escaped:
+                        if char == "u":
+                            unicode_digits = 4
+                        elif char not in '"\\/bfnrt':
+                            raise ValueError("Invalid notification history entry")
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                    elif ord(char) < 0x20:
+                        raise ValueError("Invalid notification history entry")
+                elif char == '"':
+                    in_string = True
+                elif char in "{[":
+                    stack.append("}" if char == "{" else "]")
+                elif char in "}]":
+                    if not stack or stack.pop() != char:
+                        raise ValueError("Invalid notification history entry")
+                    if not stack:
+                        pieces.append(buffer[start : i + 1])
+                        pos = i + 1
+                        raw = "".join(pieces)
+                        try:
+                            value, end = decoder.raw_decode(raw)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError("Invalid notification history entry") from exc
+                        if end != len(raw) or not isinstance(value, dict):
+                            raise ValueError("Invalid notification history entry")
+                        return value
+                i += 1
+
+        expect("{")
+        seen = set()
+        if peek() != "}":
+            while True:
+                key = string()
+                if key in seen:
+                    raise ValueError("Duplicate notification history key")
+                seen.add(key)
+                expect(":")
+                yield object_entry()
+                if peek() == "}":
+                    break
+                expect(",")
+        expect("}")
+        if peek():
+            raise ValueError("Trailing content in notification history")
+
+
 def capture_snapshot(folder):
     sources = {row["id"]: row for row in read(folder / "sources.json") if row["enabled"]}
-    history = read(folder / "history.json")
     app_index = folder / "apps.json"
     app_metadata = (
         {app["package_name"]: app for app in read(app_index)} if app_index.exists() else {}
@@ -96,9 +240,14 @@ def capture_snapshot(folder):
         return item.get("notification_inventory") or notification_inventory(item["patches"])
 
     verified_history = {}
-    for item in history.values():
+    latest = []
+    for item in history_items(folder / "history.json"):
         bundle = item["bundle"]
-        if bundle["source_id"] not in sources or not verified(item):
+        if bundle["source_id"] not in sources:
+            continue
+        if bundle["is_latest"]:
+            latest.append(item)
+        if not verified(item):
             continue
         category = (bundle["source_id"], bool(bundle["is_prerelease"]))
         previous = verified_history.get(category)
@@ -107,11 +256,9 @@ def capture_snapshot(folder):
         ):
             verified_history[category] = item
     releases = {}
-    for item in history.values():
+    for item in latest:
         bundle = item["bundle"]
-        source = sources.get(bundle["source_id"])
-        if source is None or not bundle["is_latest"]:
-            continue
+        source = sources[bundle["source_id"]]
         available = verified(item)
         inventory = comparison(item) if available else notification_inventory([])
         apps = applications(inventory)
