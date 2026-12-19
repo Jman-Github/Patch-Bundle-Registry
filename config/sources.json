@@ -6070,11 +6070,6 @@
     "integrations": false,
     "disabled": false
   },
-  "gboard-voice-patches": {
-    "patches": "https://github.com/ElectroUndead/gboard-voice-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "miercolesv-patches-2": {
     "patches": "https://gitlab.com/miercolesv/miercolesv-patches",
     "integrations": false,
