@@ -6084,5 +6084,10 @@
     "patches": "https://github.com/kryptobolt07/tweakbox-patches",
     "integrations": false,
     "disabled": false
+  },
+  "quickedit-patches": {
+    "patches": "https://github.com/Ashishsri2018/quickedit-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
