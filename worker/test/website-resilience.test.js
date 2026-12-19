@@ -1,4 +1,5 @@
 import test from "node:test";
+import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import {ApiCatalog} from "../../shared/api-catalog.js";
 import {D1Catalog} from "../src/d1-catalog.js";
@@ -20,6 +21,62 @@ test("Website retries temporary manifest and snapshot failures without losing in
     assert.ok([...calls.values()].every(count=>count===2));
     assert.equal(api.manifest.generation,f.old.manifest.generation);
   } finally {globalThis.fetch=original;f.sqlite.close();}
+});
+
+test("Website retries pinned bundles and apps after the D1 cooldown", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = d1Fixture(), calls = new Map();
+  t.after(() => fixture.sqlite.close());
+  const document = JSON.parse(fixture.objects.get("generations/test.json"));
+  const apps = JSON.stringify([{package_name:"com.video", bundles:[]}]);
+  const sha256 = createHash("sha256").update(apps).digest("hex");
+  document.manifest.files["apps.json"] = {bytes:Buffer.byteLength(apps), sha256};
+  document.files["apps.json"] = sha256;
+  fixture.objects.set("objects/" + sha256, apps);
+  fixture.objects.set("generations/test.json", JSON.stringify(document));
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const key = String(url);
+    if (new URL(url).pathname !== "/catalog/data/manifest.json") {
+      const count = (calls.get(key) ?? 0) + 1;
+      calls.set(key, count);
+      if (count === 1) return new Response(null, {status:503, headers:{"Retry-After":"11"}});
+    }
+    return worker.fetch(new Request(url, options), fixture.env);
+  });
+  const api = await new ApiCatalog("https://api.test").initialize();
+  const loading = Promise.allSettled([api.bundles(), api.apps({deferCompatibility:true})]);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(10999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...calls.values()], [1, 1]);
+  assert.ok([...calls.keys()].every(url => url.includes(api.manifest.generation)));
+  t.mock.timers.tick(251);
+  const results = await loading;
+  assert.deepEqual([...calls.values()], [2, 2]);
+  for (const result of results) assert.ok(result.value?.length > 0, result.reason?.message);
+});
+
+test("Website allows a recovery probe after overload but stops on repeated long waits", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const hints = [11, 30, 0, 30, 30];
+  t.mock.method(globalThis, "fetch", async () => {
+    const seconds = hints.shift();
+    return seconds ? new Response(null, {status:503, headers:{"Retry-After":String(seconds)}}) :
+      Response.json({data:[{id:"recovered"}]});
+  });
+  const api = new ApiCatalog("https://api.test");
+  api.manifest = {generation:"a".repeat(24)};
+  const loading = api.bundles();
+  for (const delay of [11250, 30250]) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(delay);
+  }
+  assert.equal((await loading)[0].id, "recovered");
+  const failed = assert.rejects(api.bundlePages(), error => error.status === 503);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(30250);
+  await failed;
+  assert.deepEqual(hints, []);
 });
 
 test("Website startup can recover after the first three manifest requests fail", async t => {

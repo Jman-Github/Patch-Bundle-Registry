@@ -13,11 +13,14 @@ const pageRetryDelays = [200, 400];
 async function fetchCatalog(url, options) {
   const isManifest = new URL(url).pathname === "/catalog/data/manifest.json";
   const delays = isManifest ? manifestRetryDelays : pageRetryDelays;
-  const maxRetryAfter = isManifest ? 12000 : 5000;
+  // A D1 overload can ask for 11s, then a concurrent recovery probe
+  // can ask for another 30s. Bound the total wait for each read.
+  let remainingWait = 42000;
   for (let attempt=0; ; attempt++) {
-    let response;
+    let response, networkError;
     try { response=await fetch(url,options); }
     catch (error) {
+      networkError = error;
       if (attempt>=delays.length || !(error instanceof TypeError || error.name==="TimeoutError")) throw error;
     }
     if (response && (![408,429,500,502,503,504].includes(response.status) || attempt>=delays.length)) return response;
@@ -27,11 +30,18 @@ async function fetchCatalog(url, options) {
       const seconds=Number(retryAfter);
       const requested=Number.isFinite(seconds) ? seconds*1000 : Date.parse(retryAfter)-Date.now();
       // Do not retry earlier than a long server-requested cooldown.
+      const maxRetryAfter = response.status === 503 ? 30000 : isManifest ? 12000 : 5000;
       if (requested>maxRetryAfter) return response;
       if (Number.isFinite(requested)) delay=Math.max(delay,requested);
     }
+    if (isManifest || response?.status === 503) delay += Math.random()*250;
+    if (delay > remainingWait) {
+      if (response) return response;
+      throw networkError;
+    }
+    remainingWait -= delay;
     await response?.body?.cancel().catch(()=>{});
-    await new Promise(resolve=>setTimeout(resolve,delay+(isManifest ? Math.random()*250 : 0)));
+    await new Promise(resolve=>setTimeout(resolve,delay));
   }
 }
 
