@@ -1,5 +1,5 @@
 import {readArchive, failureCode, routeGroup} from "./availability.js";
-import {d1Failure} from "./d1-guard.js";
+import {currentD1Advice, d1Failure, PROBE_RETRY_AFTER_SECONDS} from "./d1-guard.js";
 import {archiveId, beginBrowse, browseState, endBrowse, followBrowse, remember, staleBrowse} from "./browse-cache.js";
 import { browseApps } from "./d1-apps.js";
 import site from "../../config/site.json" with { type: "json" };
@@ -91,10 +91,10 @@ async function jsonResponse(request, env, data, status, generation, cacheable = 
   if (status === 200 && cacheable && body !== undefined) save?.(body,headers);
   return new Response(body === undefined || request.method === "HEAD" ? null : bytes.subarray(prefixBytes), { status, headers });
 }
-async function browseUnavailable(request,env,generation,{code,retryAfter}) {
+async function browseUnavailable(request,env,generation,{code,retryAfter,probing}) {
   const response = await jsonResponse(request,env,
     {error:"Catalog request failed; retry shortly",code},503,generation,false);
-  response.headers.set("Retry-After",String(retryAfter));
+  response.headers.set("Retry-After",String(probing ? PROBE_RETRY_AFTER_SECONDS : retryAfter));
   return response;
 }
 function manifestResponse(request, env, manifest, cacheable = true) {
@@ -872,14 +872,31 @@ export default {
       if (browse) {
         if (post) bodyHash = await sha256Hex(encoder.encode(postBody));
         key = JSON.stringify([archive,url.href,bodyHash,allowedCorsOrigin(request,env),env.POSTGRES_LOCALE]);
-        const slot = beginBrowse(state,key);
+        let slot = beginBrowse(state,key);
         flight = slot.flight;
-        if (slot.pending) {
-          const shared = await followBrowse(state,key,slot.pending,isHead);
+        let rejoined = false;
+        while (slot.pending) {
+          const pending = slot.pending;
+          const shared = await followBrowse(state,key,pending,isHead);
           if (shared) return shared;
-          if (slot.pending.failure && slot.pending.epoch === state.epoch)
-            return browseUnavailable(request,env,slot.pending.generation,slot.pending.failure);
-          if (slot.pending.done && slot.pending.edgeHint?.epoch === state.epoch) edgeHint = slot.pending.edgeHint;
+          let probeFailure = false;
+          if (pending.failure && pending.epoch === state.epoch) {
+            probeFailure = Boolean(pending.failure.probing);
+            if (!pending.failure.probing)
+              return browseUnavailable(request,env,pending.generation,pending.failure);
+            const advice = currentD1Advice(env.DB);
+            if (advice !== null)
+              return browseUnavailable(request,env,pending.generation,
+                {...pending.failure, code:advice.code, retryAfter:advice.retryAfter, probing:false});
+          } else probeFailure = Boolean(pending.failure?.probing);
+          if (pending.done && pending.edgeHint?.epoch === state.epoch) edgeHint = pending.edgeHint;
+          if (!probeFailure || rejoined) break;
+          // The probe cleared while we waited (possibly across a generation
+          // change). Join or start a recovery flight instead of letting every
+          // parked follower read D1 independently.
+          rejoined = true;
+          slot = beginBrowse(state,key);
+          flight = slot.flight;
         }
         epoch = state.epoch;
       }

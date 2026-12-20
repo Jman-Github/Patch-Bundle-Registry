@@ -3,6 +3,7 @@ import test from "node:test";
 import worker, {CatalogSubscriptions, RefreshStatus} from "../src/index.js";
 import {failureCode} from "../src/availability.js";
 import {CatalogError} from "../../shared/catalog.js";
+import {archiveId, browseState} from "../src/browse-cache.js";
 import {d1Fixture} from "./d1-fixture.js";
 import {fixture} from "./fixture.js";
 
@@ -320,6 +321,435 @@ test("D1 pressure returns safe retry advice on strict routes, never a stale heal
   assert.doesNotMatch(JSON.stringify(data),/private/);
   assert.match(res.headers.get("Retry-After"),/^[1-9]\d*$/);
   assert.equal(res.headers.get("Cache-Control"),"no-store");
+});
+
+test("D1 probe lease blocks new D1 reads but advertises a short browser retry",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, release;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  const first=await worker.fetch(new Request("https://api.test/health"),f.env);
+  assert.equal(first.status,503);
+  assert.equal(first.headers.get("Retry-After"),"11");
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const follower=await worker.fetch(new Request("https://api.test/health"),f.env);
+  assert.equal(follower.status,503);
+  assert.equal(follower.headers.get("Retry-After"),"2");
+  assert.equal(calls,2);
+  release();
+  assert.equal((await probe).status,200);
+});
+
+test("Failed D1 probe clears the short polling advice for the next cooldown",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, failProbe;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise((resolve,reject)=>{
+        failProbe=()=>reject(Object.assign(new Error("busy"),{code:7429}));
+      });
+      return first(...args);
+    };
+    return statement;
+  };
+  const first=await worker.fetch(new Request("https://api.test/health"),f.env);
+  assert.equal(first.status,503);
+  assert.equal(first.headers.get("Retry-After"),"11");
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  const follower=await worker.fetch(new Request("https://api.test/health"),f.env);
+  assert.equal(follower.headers.get("Retry-After"),"2");
+  assert.equal(calls,2);
+  failProbe();
+  const failed=await probe;
+  assert.equal(failed.status,503);
+  assert.equal(failed.headers.get("Retry-After"),"11");
+  const after=await worker.fetch(new Request("https://api.test/health"),f.env);
+  assert.equal(after.status,503);
+  assert.equal(after.headers.get("Retry-After"),"11");
+  assert.equal(calls,2);
+});
+
+test("Subscription evaluation maps a probe-blocked D1 read to a two-second retry",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, release;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const subscription=new CatalogSubscriptions({},f.env);
+  const response=await subscription.fetch(new Request("https://sub.test/evaluate",{
+    method:"POST",body:JSON.stringify({payload:{query:"subscription { source { id } }"},cursor:"c"})
+  }));
+  assert.equal(response.status,503);
+  assert.deepEqual(await response.json(),{
+    error:"Catalog temporarily unavailable",code:"D1_OVERLOADED",retryAfter:2
+  });
+  assert.equal(calls,2);
+  release();
+  assert.equal((await probe).status,200);
+});
+
+test("Stale in-flight read uses current probe advice in HTTP response",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, rejectOld, releaseProbe;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      const count=++calls;
+      if (count===1) return new Promise((resolve,reject)=>{
+        rejectOld=()=>reject(Object.assign(new Error("busy"),{code:7429,retryAfter:60}));
+      });
+      if (count===2) throw Object.assign(new Error("busy"),{code:7429});
+      if (count===3) return new Promise(resolve=>{releaseProbe=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  const context={waitUntil(){}};
+  const oldRequest=worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1);
+  const newer=await worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  assert.equal(newer.status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,3);
+  rejectOld();
+  const old=await oldRequest;
+  assert.equal(old.status,503);
+  assert.equal(old.headers.get("Retry-After"),"2");
+  assert.equal((await old.json()).code,"D1_OVERLOADED");
+  releaseProbe();
+  assert.equal((await probe).status,200);
+});
+
+test("Coalesced browse followers keep the short probe advice",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const failures=()=>warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length;
+  const prepare=f.env.DB.prepare;
+  let calls=0, release;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const context={waitUntil(){}};
+  const request=()=>worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  const before=failures();
+  const firstRequest=request(), secondRequest=request();
+  const leader=await firstRequest;
+  assert.equal(leader.status,503);
+  assert.equal(leader.headers.get("Retry-After"),"2");
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  const follower=await secondRequest;
+  assert.equal(follower.status,503);
+  assert.equal(follower.headers.get("Retry-After"),"2");
+  assert.equal(calls,2);
+  assert.equal(failures()-before,1);
+  release();
+  assert.equal((await probe).status,200);
+});
+
+test("Coalesced browse follower retries after the probe recovers",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, release;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const context={waitUntil(){}};
+  const request=()=>worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  const before=warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length;
+  const first=request(), second=request();
+  const leader=await first;
+  assert.equal(leader.status,503);
+  assert.equal(leader.headers.get("Retry-After"),"2");
+  release();
+  assert.equal((await probe).status,200);
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  const follower=await second;
+  assert.equal(follower.status,200);
+  assert.equal(calls,3);
+  assert.equal(warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length-before,1);
+});
+
+test("Epoch-changed probing follower rejoins instead of reusing stale advice",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, release;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      return first(...args);
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const context={waitUntil(){}};
+  const request=()=>worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  const before=warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length;
+  const first=request(), second=request();
+  const leader=await first;
+  assert.equal(leader.status,503);
+  browseState(f.env.DB).epoch += 1;
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  const follower=await second;
+  assert.equal(follower.status,503);
+  assert.equal(follower.headers.get("Retry-After"),"2");
+  assert.equal(calls,2);
+  assert.equal(warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length-before,2);
+  release();
+  assert.equal((await probe).status,200);
+});
+
+test("Parked browse followers share one recovery flight after a probe clears",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, release, releaseRecovery;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      if (++calls===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (calls===2) return new Promise(resolve=>{release=()=>resolve(first(...args));});
+      if (calls===3) return new Promise(resolve=>{releaseRecovery=()=>resolve(first(...args));});
+      throw new Error("unexpected recovery read");
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const context={waitUntil(){}};
+  const request=()=>worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  const before=warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length;
+  const requests=Array.from({length:4},request);
+  const leader=await requests[0];
+  assert.equal(leader.status,503);
+  assert.equal(leader.headers.get("Retry-After"),"2");
+  release();
+  assert.equal((await probe).status,200);
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,3);
+  releaseRecovery();
+  assert.equal((await requests[1]).status,200);
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  const recovered=await Promise.all(requests.slice(2));
+  for(const response of recovered) assert.equal(response.status,200);
+  assert.equal(calls,3);
+  assert.equal(warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length-before,1);
+});
+
+test("Coalesced browse follower receives current cooldown after a failed probe",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const prepare=f.env.DB.prepare;
+  let calls=0, rejectProbe;
+  f.env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if (!sql.includes("catalog_state")) return statement;
+    const first=statement.first;
+    statement.first=async (...args)=>{
+      const count=++calls;
+      if (count===1) throw Object.assign(new Error("busy"),{code:7429});
+      if (count===2) return new Promise((resolve,reject)=>{
+        rejectProbe=()=>reject(Object.assign(new Error("timeout"),{status:504,retryAfter:20}));
+      });
+      return first(...args);
+    };
+    return statement;
+  };
+  assert.equal((await worker.fetch(new Request("https://api.test/health"),f.env)).status,503);
+  t.mock.timers.tick(11000);
+  const probe=worker.fetch(new Request("https://api.test/health"),f.env);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  const context={waitUntil(){}};
+  const request=()=>worker.fetch(new Request("https://api.test/bundles"),f.env,context);
+  const before=warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length;
+  const firstRequest=request(), secondRequest=request();
+  const leader=await firstRequest;
+  assert.equal(leader.status,503);
+  assert.equal(leader.headers.get("Retry-After"),"2");
+  assert.equal((await leader.json()).code,"D1_OVERLOADED");
+  rejectProbe();
+  const failedProbe=await probe;
+  assert.equal(failedProbe.status,503);
+  assert.equal(failedProbe.headers.get("Retry-After"),"20");
+  assert.equal((await failedProbe.json()).code,"D1_TIMEOUT");
+  t.mock.timers.tick(8);
+  await new Promise(resolve=>setImmediate(resolve));
+  const follower=await secondRequest;
+  assert.equal(follower.status,503);
+  assert.equal(follower.headers.get("Retry-After"),"20");
+  assert.equal((await follower.json()).code,"D1_TIMEOUT");
+  assert.equal(calls,2);
+  assert.equal(warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length-before,2);
+});
+
+test("Parked browse follower bounds repeated probe recovery",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const state=browseState(f.env.DB);
+  const url="https://api.test/bundles";
+  const key=JSON.stringify([archiveId(state,f.env.ARCHIVE),url,undefined,null,f.env.POSTGRES_LOCALE]);
+  let doneReads=0;
+  state.flights.set(key,{
+    start:Date.now(),epoch:state.epoch,
+    get done(){
+      if (++doneReads>6) throw new Error("unbounded recovery loop");
+      return true;
+    },
+    failure:{probing:true,code:"D1_OVERLOADED",retryAfter:2}
+  });
+  const response=await worker.fetch(new Request(url),f.env,{waitUntil(){}});
+  assert.equal(response.status,200);
+  assert.equal(doneReads,6);
+});
+
+test("Live subscription survives a slow failed probe and following cooldown",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(Math,"random",()=>0.5);
+  const state={id:"demo",initialized:true}, sent=[];
+  const ws={deserializeAttachment:()=>state,send:value=>sent.push(JSON.parse(value))};
+  const advice=[2,2,2,2,8];
+  let attempts=0, ops={one:{payload:{query:"subscription { source { id } }"},token:"a",live:true}};
+  const env={SUBSCRIPTIONS:{idFromName:x=>x,get:()=>({fetch:async()=>{
+    attempts++;
+    if (attempts<=advice.length) return Response.json({
+      error:"busy",code:"D1_OVERLOADED",retryAfter:advice[attempts-1]
+    },{status:503});
+    return Response.json({data:{},extensions:{registryStream:{empty:false,cursor:"next"}}});
+  }})}};
+  const socket=new CatalogSubscriptions({getWebSockets:()=>[ws],storage:{
+    get:async()=>structuredClone(ops),put:async(_,next)=>{ops=next;},setAlarm:async()=>{}
+  }},env);
+  await socket.alarm();
+  for (const expected of [2500,4500,8500,16500,16500]) {
+    assert.equal(ops.one.retryAt-Date.now(),expected);
+    t.mock.timers.tick(expected);
+    await socket.alarm();
+  }
+  assert.equal(attempts,6);
+  assert.equal(ops.one.cursor,"next");
+  assert.equal(sent.filter(message=>message.type==="error").length,0);
+});
+
+test("Positive subscription advice is still bounded at five deferrals",{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.method(Math,"random",()=>0.5);
+  const state={id:"demo",initialized:true}, sent=[];
+  const ws={deserializeAttachment:()=>state,send:value=>sent.push(JSON.parse(value))};
+  let attempts=0, ops={one:{payload:{query:"subscription { source { id } }"},token:"a",live:true}};
+  const env={SUBSCRIPTIONS:{idFromName:x=>x,get:()=>({fetch:async()=>{
+    attempts++;return Response.json({error:"busy",code:"D1_OVERLOADED",retryAfter:2},{status:503});
+  }})}};
+  const socket=new CatalogSubscriptions({getWebSockets:()=>[ws],storage:{
+    get:async()=>structuredClone(ops),put:async(_,next)=>{ops=next;},setAlarm:async()=>{}
+  }},env);
+  await socket.alarm();
+  for (const expected of [2500,4500,8500,16500,16500]) {
+    assert.equal(ops.one.retryAt-Date.now(),expected);
+    t.mock.timers.tick(expected);
+    await socket.alarm();
+  }
+  assert.equal(attempts,6);
+  assert.deepEqual(ops,{});
+  assert.equal(sent.filter(message=>message.type==="error").length,1);
 });
 
 test("D1 overload inside a GraphQL field keeps retry guidance",async t=>{

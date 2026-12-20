@@ -2492,6 +2492,77 @@ def test_cloud_refresh_checkpoints_periodically_without_building_or_pushing(tmp_
     assert uploads == [(1000, False), (1302, False)]
 
 
+def test_refresh_timing_reports_stage_without_command_or_error_details(capsys, monkeypatch):
+    from scripts import run_catalog_refresh as refresh
+
+    times = iter([10.0, 12.3456, 20.0, 20.0])
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: next(times))
+    with pytest.raises(ValueError, match="private detail"), refresh.refresh_timing("discovery"):
+        raise ValueError("private detail")
+    with refresh.refresh_timing("validation"):
+        pass
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "private detail" not in captured.out
+    records = [json.loads(line) for line in captured.out.splitlines()]
+    assert all(set(record) == {"refresh_timing"} for record in records)
+    events = [record["refresh_timing"] for record in records]
+    assert [event["stage"] for event in events] == ["discovery", "validation"]
+    assert [event["elapsed_seconds"] for event in events] == [2.346, 0.0]
+    assert all(set(event) == {"stage", "elapsed_seconds"} for event in events)
+
+
+def test_refresh_timing_ignores_closed_log_output(monkeypatch):
+    from scripts import run_catalog_refresh as refresh
+
+    def broken(*args, **kwargs):
+        raise BrokenPipeError("closed")
+
+    monkeypatch.setattr("builtins.print", broken)
+    with pytest.raises(ValueError, match="private detail"), refresh.refresh_timing("discovery"):
+        raise ValueError("private detail")
+    with refresh.refresh_timing("validation"):
+        pass
+
+
+def test_refresh_run_emits_timing_for_each_stage(tmp_path, monkeypatch, capsys):
+    from scripts import (
+        prepare_refresh,
+        refresh_issues,
+        source_cleanup,
+    )
+    from scripts import (
+        run_catalog_refresh as refresh,
+    )
+
+    monkeypatch.setattr(source_cleanup, "clean_inputs", lambda root: None)
+    monkeypatch.setattr(refresh, "restore_catalog_cache", lambda root: None)
+    monkeypatch.setattr(refresh, "write_extraction_policy", lambda root: None)
+    monkeypatch.setattr(prepare_refresh, "prepare_extraction", lambda root: None)
+    monkeypatch.setattr(refresh_issues, "extraction_issues", lambda *args: None)
+    monkeypatch.setattr(refresh_issues, "read_issues", lambda root: [])
+    monkeypatch.setattr(refresh.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(refresh, "build_database", lambda *args, **kwargs: None)
+    monkeypatch.setattr(refresh, "validate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(refresh, "build_site", lambda *args, **kwargs: None)
+    wrapper = tmp_path / "bundle-parser" / "gradlew"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_bytes(b"")
+    state = refresh.Refresh(tmp_path, cloudflare=True)
+    monkeypatch.setattr(state, "phase", lambda *args, **kwargs: None)
+    monkeypatch.setattr(state, "checkpoint", lambda *args, **kwargs: None)
+
+    state._run()
+
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert all(set(record) == {"refresh_timing"} for record in records)
+    assert [record["refresh_timing"]["stage"] for record in records] == [
+        "restore_inputs", "discovery", "source_metadata", "prepare_extraction",
+        "extraction", "app_metadata", "final_checkpoint", "build_database",
+        "validation", "build_site",
+    ]
+
+
 def test_cloudflare_retries_accept_second_or_date_retry_after(monkeypatch):
     from types import SimpleNamespace
 

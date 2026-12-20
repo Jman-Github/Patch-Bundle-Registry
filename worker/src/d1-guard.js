@@ -3,21 +3,34 @@ const breakers = new WeakMap();
 const failures = new WeakMap();
 const RETRY_WINDOW_MS = 250;
 const PROBE_LEASE_MS = 30000;
+// A probe usually finishes well before its 30s cancellation lease. Keep the
+// lease closed to new D1 reads, but let browsers poll briefly instead of sleeping 30s.
+export const PROBE_RETRY_AFTER_SECONDS = 2;
 const regions = new Set(["WNAM","ENAM","WEUR","EEUR","APAC","OC","SAM","AFR","ME"]);
 
 export function d1Failure(error) {
   return failures.get(error) ?? null;
 }
 
-function unavailable(code, seconds) {
+function unavailable(code, seconds, probing = false) {
   const error = new Error(code);
-  failures.set(error,Object.freeze({code,retryAfter:Math.max(1,Math.ceil(seconds))}));
+  const failure = {code,retryAfter:Math.max(1,Math.ceil(seconds))};
+  if (probing) failure.probing = true;
+  failures.set(error,Object.freeze(failure));
   return error;
 }
 
 export function isD1Open(db) {
   const state = breakers.get(db);
   return Boolean(state && state.until > Date.now());
+}
+
+export function currentD1Advice(db) {
+  const state = breakers.get(db);
+  const now = Date.now();
+  if (!state || state.until <= now) return null;
+  const retryAfter = state.probing ? PROBE_RETRY_AFTER_SECONDS : Math.max(1,Math.ceil((state.until-now)/1000));
+  return {code:state.code, retryAfter};
 }
 
 function storageTimeout(message) {
@@ -77,11 +90,11 @@ export async function guardD1Read(db, read, {retry, mode = "first"} = {}) {
     state = {until:0,failures:0};
     breakers.set(db,state);
   }
-  if (isD1Open(db)) throw unavailable(state.code,(state.until-start)/1000);
+  if (isD1Open(db)) throw unavailable(state.code,(state.until-start)/1000,state.probing);
   const probe = state.until > 0;
   if (probe) {
     // A cancelled request may never settle. Give each probe its own expiring lease.
-    state = {code:state.code,until:start+PROBE_LEASE_MS,failures:0};
+    state = {code:state.code,until:start+PROBE_LEASE_MS,failures:0,probing:true};
     breakers.set(db,state);
   }
   let retries = 0;
@@ -109,13 +122,28 @@ export async function guardD1Read(db, read, {retry, mode = "first"} = {}) {
       }
       const seconds = Math.max(retryAfter,overloaded ? 11 : 2);
       const current = breakers.get(db);
-      const until = Date.now()+seconds*1000;
+      const now = Date.now();
+      if (current && current !== state && current.origin !== state && current.until > now) {
+        // This read or probe was superseded by a newer breaker. Report the
+        // active probe/cooldown advice instead of its own stale delay.
+        report(start,retries,{total_attempts:attempts}, current.code);
+        throw unavailable(current.code, Math.max(1, Math.ceil((current.until - now) / 1000)),
+          Boolean(current.probing));
+      }
+      const until = now + seconds * 1000;
       if (current === state && (probe || ++state.failures >= 3 || overloaded || retryAfter)) {
         // Retire the state for retries, but let sibling reads extend this cooldown.
         breakers.set(db,{code,until,failures:0,origin:state});
-      } else if (current?.origin === state && until > current.until) {
-        current.code = code;
-        current.until = until;
+      } else if (current?.origin === state) {
+        if (until > current.until) {
+          current.code = code;
+          current.until = until;
+        }
+        if (current.until > now) {
+          report(start,retries,{total_attempts:attempts}, current.code);
+          throw unavailable(current.code, Math.max(1, Math.ceil((current.until - now) / 1000)),
+            Boolean(current.probing));
+        }
       }
       report(start,retries,{total_attempts:attempts}, code);
       throw unavailable(code,seconds);

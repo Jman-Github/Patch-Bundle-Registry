@@ -87,6 +87,87 @@ def test_transfer_concurrency_is_bounded_and_uploads_are_unique(tmp_path):
     assert sum(p.stat().st_size for p in cache.directory.glob("*/*.blob")) <= 5
 
 
+def test_snapshot_upload_checks_each_read_once(tmp_path, monkeypatch):
+    path = tmp_path / "page.json"
+    body = b'{"data":1}'
+    path.write_bytes(body)
+    sha256 = hashlib.sha256
+    digest = sha256(body).hexdigest()
+    uploads, checks = [], []
+    cache = BlobCache(tmp_path / "cache", None, lambda key, data: uploads.append((key, data)))
+
+    def counted(data=b""):
+        if data == body:
+            checks.append(data)
+        return sha256(data)
+
+    monkeypatch.setattr(hashlib, "sha256", counted)
+    paths = {"patches/00000.json": path}
+    assert cache.upload_files(paths, set()) == {"patches/00000.json": digest}
+    assert uploads == [("objects/" + digest, body)]
+    assert len(checks) == 2
+    assert cache.metrics["snapshot_missing_patches"] == 1
+
+    def replace_before_upload(action, items, operation):
+        path.write_bytes(b"changed")
+        for item in items:
+            action(item)
+
+    monkeypatch.setattr(cache, "parallel", replace_before_upload)
+    with pytest.raises(ValueError, match="changed during upload"):
+        cache.upload_files(paths, set())
+    assert len(uploads) == 1
+
+
+def test_snapshot_missing_metrics_collapse_duplicates_and_known_digests(tmp_path):
+    paths = {}
+    uploads = []
+    remote_body = b"remote"
+    remote_digest = hashlib.sha256(remote_body).hexdigest()
+    get_keys = []
+
+    def get(key):
+        get_keys.append(key)
+        assert key == "objects/" + remote_digest
+        return remote_body
+
+    cache = BlobCache(
+        tmp_path / "cache", get, lambda key, body: uploads.append((key, body))
+    )
+    cache.remember(remote_digest, remote_body)
+    known_body = b"known"
+    known = {hashlib.sha256(known_body).hexdigest()}
+    for name, body in [
+        ("patches/one.json", b"one"),
+        ("patches/two.json", b"one"),
+        ("patches/remote.json", remote_body),
+        ("search-v2/one.json", b"two"),
+        ("search-short/one.json", b"seven"),
+        ("search-unicode-v2/one.json", b"eight"),
+        ("bundles/one.json", b"three"),
+        ("bundles/shared.json", b"one"),
+        ("imports/unknown.json", b"five"),
+        ("bundle-apps/unknown.json", b"six"),
+        ("other/one.json", b"four"),
+        ("imports/known.json", known_body),
+    ]:
+        path = tmp_path / name.replace("/", "_")
+        path.write_bytes(body)
+        paths[name] = path
+    digests = cache.upload_files(paths, known)
+    assert len(digests) == len(paths)
+    assert cache.metrics["snapshot_missing_patches"] == 2
+    assert cache.metrics["snapshot_missing_search"] == 3
+    assert cache.metrics["snapshot_missing_bundles"] == 2
+    assert cache.metrics["snapshot_missing_imports"] == 1
+    assert cache.metrics["snapshot_missing_bundle_apps"] == 1
+    assert cache.metrics["snapshot_missing_other"] == 1
+    assert get_keys == ["objects/" + remote_digest]
+    assert len(uploads) == 8
+    assert cache.metrics["duplicate_files_avoided"] == 2
+    assert cache.metrics["uploads_avoided"] == 2
+
+
 def test_refresh_archive_is_deterministic_and_generation_bound():
     entries = {"database/ids.json": b'{"source":{}}', "database/manifest.json": b"{}"}
     body = pack_refresh(entries, "a" * 24)

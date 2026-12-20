@@ -487,6 +487,187 @@ def test_public_indexes_certify_visible_links_without_dropping_historical_record
     assert [files[page][0]["legacy_id"] for page in pages] == [1, 2, 3, 4]
 
 
+def test_search_matches_reference_for_repeated_and_unicode_text():
+    search = {f"{a}-{b}": {} for a in range(16) for b in range(16)}
+    short = {}
+    expected = {name: {} for name in search}
+    expected_short = {}
+    for page in ("p1", "p2"):
+        for text in ("", "x", "xx", "xxxxx", "i̇東京", "🙂a🙂", "abcabc" * 100):
+            db.add_search_text(search, short, text, page)
+            for size in (1, 2, 3):
+                for pos in range(len(text) - size + 1):
+                    gram = text[pos : pos + size]
+                    bucket = "-".join(str(ord(c) % 16) for c in gram[:2])
+                    target = expected if size == 3 else expected_short
+                    key = bucket if size == 3 else f"{size}-{bucket}"
+                    pages = target.setdefault(key, {}).setdefault(gram, [])
+                    if page not in pages:
+                        pages.append(page)
+    assert search == expected
+    assert short == expected_short
+
+
+def test_package_key_preserves_fallback_for_large_or_non_string_inputs(request):
+    db._short_package_key.cache_clear()
+    request.addfinalizer(db._short_package_key.cache_clear)
+    cache = db._short_package_key.cache_info()
+    assert db._short_package_key.cache_parameters() == {"maxsize": 256, "typed": False}
+    for package, version in [
+        ({"name": "a" * 257}, "1"),
+        ({"name": "a"}, "1" * 129),
+        ({"name": 123}, 1),
+        ({"name": "a"}, 123),
+        ({"name": ["a"]}, {"version": 1}),
+    ]:
+        assert db.package_key(package, version) == json.dumps(
+            [package["name"], version], separators=(",", ":")
+        )
+    assert db._short_package_key.cache_info() == cache
+    boundaries = [("a" * 256, "1"), ("a", "v" * 128), ("a", None)]
+    for name, version in boundaries:
+        assert db.package_key({"name": name}, version) == json.dumps(
+            [name, version], separators=(",", ":")
+        )
+    assert db._short_package_key.cache_info().misses == cache.misses + 3
+    for name, version in boundaries:
+        db.package_key({"name": name}, version)
+    info = db._short_package_key.cache_info()
+    assert (info.misses, info.hits) == (cache.misses + 3, cache.hits + 3)
+    assert info.currsize == 3
+    assert db.package_key({"name": "com.video.cache-check"}, "9.9") == json.dumps(
+        ["com.video.cache-check", "9.9"], separators=(",", ":")
+    )
+    assert db._short_package_key.cache_info().misses == cache.misses + 4
+
+
+def test_ascii_only_rows_stay_out_of_unicode_search_indexes(tmp_path):
+    fixture(tmp_path)
+    path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path))
+    sources = {row["id"]: row for row in db.read_json(path / "sources.json")}
+    template = db.read_json(path / "patches/00000.json")[0]
+    rows = [
+        {
+            **template, "name": "qqq", "description": "ascii only",
+            "packages": [], "legacy_id": 1, "id": "1",
+        },
+        {
+            **template, "name": "東京", "description": "unicode",
+            "packages": [], "legacy_id": 2, "id": "2",
+        },
+    ]
+    files = db.public_indexes({"page_size": 1}, sources, {bundle["id"]: bundle}, rows, {}, {})
+    unicode_postings = {}
+    for name, value in files.items():
+        if name.startswith("search-unicode-"):
+            unicode_postings.update(value)
+    assert files["search-v2/1-1.json"]["qqq"] == ["patches/00000.json"]
+    assert "qqq" not in unicode_postings
+    assert any("東京" in term for term in unicode_postings)
+
+
+def test_search_text_dedup_has_bounded_length_and_page_entry_limits(tmp_path, monkeypatch):
+    fixture(tmp_path)
+    path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path))
+    sources = {row["id"]: row for row in db.read_json(path / "sources.json")}
+    template = db.read_json(path / "patches/00000.json")[0]
+    calls = []
+    original = db.add_search_text
+
+    def record(search, short_search, text, page):
+        calls.append((text, page))
+        original(search, short_search, text, page)
+
+    monkeypatch.setattr(db, "add_search_text", record)
+    short = "a" * 511
+    long = "b" * 512
+    rows = [
+        {**template, "name": short, "description": "", "packages": [], "legacy_id": i, "id": str(i)}
+        for i in (1, 2)
+    ] + [
+        {**template, "name": long, "description": "", "packages": [], "legacy_id": i, "id": str(i)}
+        for i in (3, 4)
+    ]
+    db.public_indexes({"page_size": 10}, sources, {bundle["id"]: bundle}, rows, {}, {})
+    assert [text for text, _ in calls].count(short + " ") == 1
+    assert [text for text, _ in calls].count(long + " ") == 2
+
+    calls.clear()
+    rows = [
+        {**template, "name": f"t{i:03}", "description": "", "packages": [],
+         "legacy_id": i + 1, "id": str(i + 1)}
+        for i in range(128)
+    ] + [
+        {**template, "name": "late", "description": "", "packages": [],
+         "legacy_id": 129, "id": "129"},
+        {**template, "name": "late", "description": "", "packages": [],
+         "legacy_id": 130, "id": "130"},
+        {**template, "name": "t000", "description": "", "packages": [],
+         "legacy_id": 131, "id": "131"},
+        {**template, "name": "t127", "description": "", "packages": [],
+         "legacy_id": 132, "id": "132"},
+    ]
+    db.public_indexes({"page_size": 200}, sources, {bundle["id"]: bundle}, rows, {}, {})
+    texts = [text for text, _ in calls]
+    assert texts.count("late ") == 2
+    assert texts.count("t000 ") == 1
+    assert texts.count("t127 ") == 1
+
+
+def test_repeated_search_text_is_indexed_once_per_page(tmp_path, monkeypatch):
+    fixture(tmp_path)
+    path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path))
+    sources = {row["id"]: row for row in db.read_json(path / "sources.json")}
+    template = db.read_json(path / "patches/00000.json")[0]
+    package = {"name": "com.video", "versions": ["1.0"]}
+    rows = [
+        {**template, "name": "東京 ABC", "packages": [package], "legacy_id": i, "id": str(i)}
+        for i in range(1, 5)
+    ]
+    ids = {"package": {db.package_key(package, "1.0"): 1}}
+    calls = []
+    original = db.add_search_text
+
+    def record(search, short_search, text, page):
+        calls.append(page)
+        original(search, short_search, text, page)
+
+    monkeypatch.setattr(db, "add_search_text", record)
+    files = db.public_indexes({"page_size": 2}, sources, {bundle["id"]: bundle}, rows, ids, {})
+    pages = files["patch-index.json"]["pages"]
+    assert len(pages) == 2
+    assert calls == pages + pages  # Python and JavaScript case mappings remain independent.
+    assert files["search-v2/1-2.json"]["abc"] == pages
+    assert files["search-unicode-v2/1-2.json"]["abc"] == pages
+    assert files["search-short/2-1-2.json"]["ab"] == pages
+    assert files["patch-name-ids.json"]["東京 ABC"] == [1, 2, 3, 4]
+    assert list(files["patch-package-counts.json"]["com.video"].values()) == [2, 2]
+    assert files["package-records.json"][0]["id"] == 1
+    assert files["patch-statistics.json"]["count"] == 4
+
+
+def test_page_text_dedupe_preserves_full_public_index_output(tmp_path, monkeypatch):
+    fixture(tmp_path)
+    path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path))
+    sources = {row["id"]: row for row in db.read_json(path / "sources.json")}
+    template = db.read_json(path / "patches/00000.json")[0]
+    rows = [
+        {
+            **template, "name": "東京 ABC", "description": "repeat", "packages": [],
+            "legacy_id": i, "id": str(i),
+        }
+        for i in range(1, 5)
+    ]
+    baseline = db.public_indexes(
+        {"page_size": 2}, sources, {bundle["id"]: bundle}, [dict(row) for row in rows], {}, {}
+    )
+    monkeypatch.setattr(db, "_DEDUP_TEXT_LIMIT", -1)
+    unoptimized = db.public_indexes(
+        {"page_size": 2}, sources, {bundle["id"]: bundle}, [dict(row) for row in rows], {}, {}
+    )
+    assert baseline == unoptimized
+
+
 def test_search_postings_exclude_disabled_source_history(tmp_path):
     fixture(tmp_path)
     db.build_database(tmp_path)

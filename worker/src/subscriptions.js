@@ -1,7 +1,7 @@
 import {getDirectiveValues, getOperationAST, getVariableValues, GraphQLIncludeDirective,
   GraphQLSkipDirective, parse} from "graphql";
 import {schema, subscriptionPayload} from "./graphql.js";
-import {d1Failure, guardD1Read} from "./d1-guard.js";
+import {d1Failure, guardD1Read, PROBE_RETRY_AFTER_SECONDS} from "./d1-guard.js";
 import {CatalogError} from "../../shared/catalog.js";
 import { executeCatalogQuery } from "./index.js";
 import {admission,handleAdmission,SESSION_MS} from "./subscription-admission.js";
@@ -82,7 +82,11 @@ export class CatalogSubscriptions {
           {subscription:true,cursor}));
       } catch(error) {
         const failure = d1Failure(error);
-        if (failure) return Response.json({error:"Catalog temporarily unavailable",...failure},{status:503});
+        if (failure) {
+          const {code, retryAfter, probing} = failure;
+          return Response.json({error:"Catalog temporarily unavailable", code,
+            retryAfter:probing ? PROBE_RETRY_AFTER_SECONDS : retryAfter},{status:503});
+        }
         if (error instanceof CatalogError) return Response.json({error:error.message},{status:error.status});
         return Response.json({error:"Subscription evaluation failed"},{status:503});
       }
@@ -197,13 +201,13 @@ export class CatalogSubscriptions {
         // operation when the evaluator reports transient database pressure.
         if (stream && response.status === 503 &&
             ["D1_OVERLOADED","D1_TIMEOUT","D1_UNAVAILABLE"].includes(result.code) &&
-            (operation.deferrals ?? 0) < 4) {
+            (operation.deferrals ?? 0) < (Number.isFinite(result.retryAfter) && result.retryAfter > 0 ? 5 : 4)) {
           const operations = await this.ctx.storage.get(key);
           if (operations?.[id]?.token !== operation.token) return;
           const count = (operation.deferrals ?? 0) + 1;
           operations[id].deferrals = count;
           const advice = Number.isFinite(result.retryAfter) ? Math.min(60,result.retryAfter)*1000 : 0;
-          const backoff = INTERVAL * 2 ** count + Math.floor(Math.random()*INTERVAL);
+          const backoff = Math.min(16000, INTERVAL * 2 ** count) + Math.floor(Math.random()*INTERVAL);
           operations[id].retryAt = Date.now() + Math.max(advice,backoff);
           await this.ctx.storage.put(key,operations);
           return;

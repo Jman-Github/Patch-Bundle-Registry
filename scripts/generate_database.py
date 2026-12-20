@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, lru_cache
 from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1600,13 +1600,13 @@ def build_database(root=ROOT, *, restore=True):
     internal_details, public_positions = {}, {}
     for identity, bundle in bundles.items():
         inventory = details.get(identity, [])
-        internal_details[identity] = [
-            patch for patch in inventory if is_internal_patch(patch, bundle["bundle_type"])
-        ]
-        public_positions[identity] = [
-            position for position, patch in enumerate(inventory)
-            if not is_internal_patch(patch, bundle["bundle_type"])
-        ]
+        internal_details[identity] = []
+        public_positions[identity] = []
+        for position, patch in enumerate(inventory):
+            if is_internal_patch(patch, bundle["bundle_type"]):
+                internal_details[identity].append(patch)
+            else:
+                public_positions[identity].append(position)
         public = [inventory[position] for position in public_positions[identity]]
         bundle["packages"] = sorted(
             {package["name"] for patch in public for package in packages_for(patch)}
@@ -1745,14 +1745,26 @@ def build_database(root=ROOT, *, restore=True):
 
 
 def package_key(package, version):
-    return json.dumps([package["name"], version], separators=(",", ":"))
+    name = package["name"]
+    if isinstance(name, str) and len(name) <= 256 and (
+        version is None or isinstance(version, str) and len(version) <= 128
+    ):
+        return _short_package_key(name, version)
+    return json.dumps([name, version], separators=(",", ":"))
+
+
+@lru_cache(maxsize=256)
+def _short_package_key(name, version):
+    return json.dumps([name, version], separators=(",", ":"))
 
 
 def add_page(postings, term, page_id):
     # Each scan finishes a page before moving on. Only the last posting can
     # duplicate this page, so we never need a second, set-based index.
-    pages = postings.setdefault(term, [])
-    if not pages or pages[-1] != page_id:
+    pages = postings.get(term)
+    if pages is None:
+        postings[term] = [page_id]
+    elif not pages or pages[-1] != page_id:
         pages.append(page_id)
 
 
@@ -1763,17 +1775,23 @@ def sorted_postings(postings):
     return dict(sorted(postings.items()))
 
 
+_TRIGRAM_BUCKETS = tuple(f"{a}-{b}" for a in range(16) for b in range(16))
+_BIGRAM_BUCKETS = tuple(f"2-{key}" for key in _TRIGRAM_BUCKETS)
+_CHAR_BUCKETS = tuple(f"1-{a}" for a in range(16))
+_DEDUP_TEXT_LIMIT = 512
+_DEDUP_PAGE_TEXTS = 128
+
+
 def add_search_text(search, short_search, text, page_id):
-    # The caller chooses Python or JavaScript lowercase rules for this index.
-    for position in range(len(text) - 2):
-        gram = text[position : position + 3]
-        add_page(search[f"{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"], gram, page_id)
+    # A bigram and the trigram starting at the same position share a bucket number.
     for char in set(text):
-        add_page(short_search.setdefault(f"1-{ord(char) % 16}", {}), char, page_id)
+        add_page(short_search.setdefault(_CHAR_BUCKETS[ord(char) % 16], {}), char, page_id)
     for position in range(len(text) - 1):
-        gram = text[position : position + 2]
-        bucket = f"2-{ord(gram[0]) % 16}-{ord(gram[1]) % 16}"
-        add_page(short_search.setdefault(bucket, {}), gram, page_id)
+        pair = text[position : position + 2]
+        bucket = (ord(pair[0]) % 16) * 16 + ord(pair[1]) % 16
+        add_page(short_search.setdefault(_BIGRAM_BUCKETS[bucket], {}), pair, page_id)
+        if position + 2 < len(text):
+            add_page(search[_TRIGRAM_BUCKETS[bucket]], text[position : position + 3], page_id)
 
 
 def public_indexes(
@@ -1938,11 +1956,12 @@ def public_indexes(
                 key = package_key(package, version)
                 if public:
                     public_packages.add(key)
-                package_records[key] = {
-                    "id": identifiers["package"][key],
-                    "name": package["name"],
-                    "version": version,
-                }
+                if key not in package_records:
+                    package_records[key] = {
+                        "id": identifiers["package"][key],
+                        "name": package["name"],
+                        "version": version,
+                    }
     files["package-records.json"] = sorted(package_records.values(), key=lambda item: item["id"])
     # Public indexes contain only published entities. The private root registry
     # retains numeric reservations so deleted IDs cannot be reassigned.
@@ -1958,6 +1977,7 @@ def public_indexes(
         for table, mapping in identifiers.items()
         if table in public_id_keys
     }
+    del public_id_keys
     applications = build_apps(public_rows, public_bundles, app_metadata)
     files["apps.json"] = applications
     application_lookup = {app["package_name"]: app for app in applications}
@@ -1994,12 +2014,17 @@ def public_indexes(
             record["id"] for key, record in package_records.items() if key not in public_packages
         ),
     }
+    del public_rows, public_packages, package_records
     page_size = config.get("page_size", 100)
     for start in range(0, len(rows), page_size):
         page_id = f"patches/{start // page_size:05d}.json"
         page = rows[start : start + page_size]
         files[page_id] = page
         index["pages"].append(page_id)
+        # Search postings identify pages, not rows. Deduplicate short identical
+        # text within a page, bounded to 128 entries to cap memory; longer or
+        # later duplicates are still correct because add_page is idempotent.
+        seen_text = set()
         for row in page:
             public = is_public(row)
             if public:
@@ -2020,7 +2045,12 @@ def public_indexes(
                 original_text = (row.get("name") or "") + " " + (row.get("description") or "")
                 # Preserve original text so the Worker can use its own Unicode
                 # lowercase tables to find matching pages before loading them.
-                if any(ord(char) > 127 for char in original_text):
+                if len(original_text) <= _DEDUP_TEXT_LIMIT:
+                    if original_text in seen_text:
+                        continue
+                    if len(seen_text) < _DEDUP_PAGE_TEXTS:
+                        seen_text.add(original_text)
+                if not original_text.isascii():
                     unicode_text.setdefault(page_id, []).append(original_text)
                 add_search_text(search, short_search, original_text.lower(), page_id)
     for bucket, values in search.items():

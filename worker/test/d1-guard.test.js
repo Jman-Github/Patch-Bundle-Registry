@@ -153,7 +153,10 @@ test("overload sheds per binding, with one half-open probe and no stale reset", 
   assert.equal(isD1Open(DB),false);
   const probe = read();
   assert.equal(isD1Open(DB),true);
-  await assert.rejects(read(), e=>d1Failure(e)?.code==="D1_OVERLOADED");
+  await assert.rejects(read(),e=>{
+    const failure=d1Failure(e);
+    return failure?.code==="D1_OVERLOADED" && failure.retryAfter===30 && failure.probing===true;
+  });
   assert.equal(calls,3);
   release(active); await probe;
   assert.equal(isD1Open(DB),false);
@@ -178,12 +181,56 @@ for (const outcome of ["success","unknown error","overload"]) test(`expired prob
     old.resolve(active); assert.equal(await pending,active);
   } else {
     old.reject(outcome === "overload" ? {code:7429,retryAfter:60} : Error("unknown"));
-    await assert.rejects(pending,outcome === "overload" ? overloaded : /unknown/);
+    if (outcome === "overload") {
+      const late = await pending.then(() => assert.fail("expected rejection"), error => error);
+      assert.deepEqual(d1Failure(late), {code:"D1_OVERLOADED",retryAfter:30,probing:true});
+    } else {
+      await assert.rejects(pending, /unknown/);
+    }
   }
   await assert.rejects(guardD1Read(db,()=>assert.fail("second probe")),
     e=>overloaded(e) && d1Failure(e).retryAfter===30);
   next.resolve(active); assert.equal(await successor,active);
   assert.equal(isD1Open(db),false);
+});
+
+test("late failure uses newer cooldown advice instead of stale seconds", async t => {
+  const {guardD1Read,d1Failure} = await guard();
+  t.mock.timers.enable({apis:["Date"],now:1000});
+  const warns = [];
+  t.mock.method(console,"warn",row => warns.push(row));
+  const db = {}, old = Promise.withResolvers();
+  await assert.rejects(guardD1Read(db,()=>{throw {code:7429};}),e=>d1Failure(e)?.code==="D1_OVERLOADED");
+  t.mock.timers.tick(11000);
+  const pending = guardD1Read(db,()=>old.promise);
+  t.mock.timers.tick(30000);
+  await assert.rejects(guardD1Read(db,()=>Promise.reject({status:504,retryAfter:20})),
+    e=>d1Failure(e)?.code==="D1_TIMEOUT" && d1Failure(e).retryAfter===20);
+  const warningCount = warns.length;
+  old.reject({code:7429,retryAfter:60});
+  const late = await pending.then(() => assert.fail("expected rejection"), error => error);
+  assert.deepEqual(d1Failure(late), {code:"D1_TIMEOUT",retryAfter:20});
+  assert.equal(warns.length, warningCount + 1);
+  assert.equal(warns.at(-1)?.d1_read, "D1_TIMEOUT");
+});
+
+test("same-origin shorter sibling failure reports the active cooldown", async t => {
+  const {guardD1Read,d1Failure} = await guard();
+  t.mock.timers.enable({apis:["Date"],now:1000});
+  const warns = [];
+  t.mock.method(console,"warn",row => warns.push(row));
+  const db = {}, first = Promise.withResolvers(), second = Promise.withResolvers();
+  const pending = guardD1Read(db,()=>first.promise);
+  const longer = guardD1Read(db,()=>second.promise);
+  second.reject({status:504,retryAfter:60});
+  const longerError = await longer.then(() => assert.fail("expected rejection"), error => error);
+  assert.deepEqual(d1Failure(longerError), {code:"D1_TIMEOUT",retryAfter:60});
+  const warningCount = warns.length;
+  first.reject({status:503});
+  const late = await pending.then(() => assert.fail("expected rejection"), error => error);
+  assert.deepEqual(d1Failure(late), {code:"D1_TIMEOUT",retryAfter:60});
+  assert.equal(warns.length, warningCount + 1);
+  assert.equal(warns.at(-1)?.d1_read, "D1_TIMEOUT");
 });
 
 test("slow reads, batches and non-selects do not replay", async t => {

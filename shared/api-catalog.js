@@ -6,16 +6,82 @@ function normalizeBundle(row) {
 }
 
 // Allow the manifest read to span a short publication outage. Other reads
-// retain the tighter retry budget so parallel bundle pages do not pile up.
+// keep fewer base delays; valid 503 hints share one 43s wait budget per read.
 const manifestRetryDelays = [1000, 3000, 7000];
 const pageRetryDelays = [200, 400];
+const maxServerWaitRetries = 4;
+const maxShortRetries = 4;
+const imfDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/i;
+const rfc850Date = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/i;
+const asctimeDate = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i;
+const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const monthIndex = value => monthNames.indexOf(value.slice(0,1).toUpperCase()+value.slice(1).toLowerCase());
+
+function utcTimestamp(year, month, day, hour, minute, second) {
+  if (hour > 23 || minute > 59 || second > 59 || day < 1) return NaN;
+  const time = Date.UTC(year, month, day, hour, minute, second);
+  const date = new Date(time);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day ||
+      date.getUTCHours() !== hour || date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second)
+    return NaN;
+  return time;
+}
+
+function retryAfterMilliseconds(value) {
+  const text = value.trim();
+  if (/^\d+$/.test(text)) return Number(text)*1000;
+  let match = text.match(imfDate);
+  if (match) {
+    const time = utcTimestamp(+match[3],monthIndex(match[2]),+match[1],+match[4],+match[5],+match[6]);
+    return Number.isFinite(time) ? dateDelay(time) : NaN;
+  }
+  match = text.match(rfc850Date);
+  if (match) {
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
+    const build = year => utcTimestamp(year,monthIndex(match[2]),+match[1],+match[4],+match[5],+match[6]);
+    const offset = years => Date.UTC(now.getUTCFullYear()+years,now.getUTCMonth(),now.getUTCDate(),
+      now.getUTCHours(),now.getUTCMinutes(),now.getUTCSeconds());
+    let year = Math.floor(now.getUTCFullYear()/100)*100 + Number(match[3]);
+    let time = build(year);
+    if (!Number.isFinite(time)) {
+      const future = build(year + 100);
+      if (Number.isFinite(future)) { year += 100; time = future; }
+      else { const past = build(year - 100); if (Number.isFinite(past)) { year -= 100; time = past; } }
+    }
+    if (Number.isFinite(time)) {
+      if (time > offset(50)) {
+        const past = build(year - 100);
+        if (Number.isFinite(past)) time = past;
+      } else if (time < offset(-50)) {
+        const future = build(year + 100);
+        if (Number.isFinite(future)) time = future;
+      }
+    }
+    return Number.isFinite(time) ? dateDelay(time, nowMs) : NaN;
+  }
+  match = text.match(asctimeDate);
+  if (match) {
+    const time = utcTimestamp(+match[6],monthIndex(match[1]),+match[2],+match[3],+match[4],+match[5]);
+    return Number.isFinite(time) ? dateDelay(time) : NaN;
+  }
+  return NaN;
+}
+
+// HTTP-dates have one-second resolution. Round a positive remainder up to a
+// whole second so a 3s date at .500 does not become a 2.5s short poll.
+function dateDelay(time, now = Date.now()) {
+  const remaining = time - now;
+  return remaining > 0 ? Math.ceil(remaining / 1000) * 1000 : remaining;
+}
 
 async function fetchCatalog(url, options) {
   const isManifest = new URL(url).pathname === "/catalog/data/manifest.json";
   const delays = isManifest ? manifestRetryDelays : pageRetryDelays;
-  // A D1 overload can ask for 11s, then a concurrent recovery probe
-  // can ask for another 30s. Bound the total wait for each read.
-  let remainingWait = 42000;
+  // A D1 overload can ask for 11s, then a concurrent recovery probe for
+  // another 30s (older Workers) or 2s polls. Short-hint retries and other
+  // server hints have separate four-retry caps within the 43s budget.
+  let remainingWait = 43000, serverRetries = 0, shortRetries = 0;
   for (let attempt=0; ; attempt++) {
     let response, networkError;
     try { response=await fetch(url,options); }
@@ -23,22 +89,35 @@ async function fetchCatalog(url, options) {
       networkError = error;
       if (attempt>=delays.length || !(error instanceof TypeError || error.name==="TimeoutError")) throw error;
     }
-    if (response && (![408,429,500,502,503,504].includes(response.status) || attempt>=delays.length)) return response;
-    let delay=delays[attempt];
-    const retryAfter=response?.headers.get("Retry-After");
-    if (retryAfter) {
-      const seconds=Number(retryAfter);
-      const requested=Number.isFinite(seconds) ? seconds*1000 : Date.parse(retryAfter)-Date.now();
-      // Do not retry earlier than a long server-requested cooldown.
-      const maxRetryAfter = response.status === 503 ? 30000 : isManifest ? 12000 : 5000;
-      if (requested>maxRetryAfter) return response;
-      if (Number.isFinite(requested)) delay=Math.max(delay,requested);
+    let retryAfter, requested = NaN, serverWait = false, shortWait = false;
+    if (response) {
+      if (![408,429,500,502,503,504].includes(response.status)) return response;
+      retryAfter=response.headers.get("Retry-After");
+      if (retryAfter) {
+        requested=retryAfterMilliseconds(retryAfter);
+        // Do not retry earlier than a long server-requested cooldown. Caps are
+        // 30s for 503, 12s for manifest non-503, 5s for other non-503; jitter adds up to 250ms.
+        const maxRetryAfter = response.status === 503 ? 30000 : isManifest ? 12000 : 5000;
+        if (requested>maxRetryAfter) return response;
+        serverWait=response.status===503 && requested>0;
+        shortWait=serverWait && requested<3000;
+      }
+      if (attempt>=delays.length && (!serverWait ||
+          (shortWait ? shortRetries>=maxShortRetries : serverRetries>=maxServerWaitRetries)))
+        return response;
+    }
+    let delay=shortWait ? 0 : attempt<delays.length ? delays[attempt] : 0;
+    if (!shortWait && Number.isFinite(requested)) delay=Math.max(delay,requested);
+    if (shortWait) {
+      delay=Math.max(requested,Math.min(30000,requested*2**shortRetries));
+      shortRetries++;
     }
     if (isManifest || response?.status === 503) delay += Math.random()*250;
     if (delay > remainingWait) {
       if (response) return response;
       throw networkError;
     }
+    if (serverWait && !shortWait) serverRetries++;
     remainingWait -= delay;
     await response?.body?.cancel().catch(()=>{});
     await new Promise(resolve=>setTimeout(resolve,delay));

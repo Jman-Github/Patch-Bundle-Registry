@@ -5,6 +5,7 @@ Only --publish inside GitHub Actions commits or pushes. Local runs never change 
 
 import argparse
 import base64
+import json
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -38,6 +39,18 @@ except ModuleNotFoundError:
     )
     from source_policy import write_extraction_policy
     from validate_database import validate
+
+
+@contextmanager
+def refresh_timing(stage):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = round(time.monotonic() - started, 3)
+        timing = {"stage": stage, "elapsed_seconds": elapsed}
+        with suppress(Exception):
+            print(json.dumps({"refresh_timing": timing}), flush=True)
 
 
 def instant():
@@ -246,19 +259,22 @@ class Refresh:
             from refresh_issues import extraction_issues, read_issues
             from source_cleanup import clean_inputs
 
-        issues = self.root / "internal/cache/refresh-issues.json"
-        issues.parent.mkdir(parents=True, exist_ok=True)
-        issues.write_bytes(encoded([]))
-        clean_inputs(self.root)
-        restore_catalog_cache(self.root)
+        with refresh_timing("restore_inputs"):
+            issues = self.root / "internal/cache/refresh-issues.json"
+            issues.parent.mkdir(parents=True, exist_ok=True)
+            issues.write_bytes(encoded([]))
+            clean_inputs(self.root)
+            restore_catalog_cache(self.root)
         python = sys.executable
-        self.phase(
-            "BUNDLES", [python, "scripts/discover_releases.py"], optional=not self.cloudflare
-        )
-        subprocess.run(  # noqa: S603 -- fixed interpreter and local script
-            [python, "scripts/refresh_source_metadata.py"], cwd=self.root, check=False
-        )
-        write_extraction_policy(self.root)
+        with refresh_timing("discovery"):
+            self.phase(
+                "BUNDLES", [python, "scripts/discover_releases.py"], optional=not self.cloudflare
+            )
+        with refresh_timing("source_metadata"):
+            subprocess.run(  # noqa: S603 -- fixed interpreter and local script
+                [python, "scripts/refresh_source_metadata.py"], cwd=self.root, check=False
+            )
+            write_extraction_policy(self.root)
         if (
             self.cloudflare
             or os.environ.get("CATALOG_SOURCE", "").strip()
@@ -269,7 +285,8 @@ class Refresh:
             else:
                 from prepare_refresh import prepare_extraction
 
-            prepare_extraction(self.root)
+            with refresh_timing("prepare_extraction"):
+                prepare_extraction(self.root)
         wrapper = self.root / "bundle-parser" / ("gradlew.bat" if os.name == "nt" else "gradlew")
         if os.name != "nt":
             wrapper.chmod(wrapper.stat().st_mode | 0o111)
@@ -277,20 +294,27 @@ class Refresh:
         if self.cloudflare:
             # Release the extraction JVM before the memory-intensive catalog build and publish.
             command.append("--no-daemon")
-        try:
-            self.phase("PATCHES", command)
-        finally:
-            extraction_issues(self.root, self.jobs[1]["started_at"])
-        subprocess.run(  # noqa: S603 -- fixed interpreter and local script
-            [python, "scripts/refresh_app_metadata.py"], cwd=self.root, check=False
-        )
-        self.checkpoint(force=True)
-        if read_issues(self.root):
-            print(f"Refresh completed with {len(read_issues(self.root))} diagnostics")
+        with refresh_timing("extraction"):
+            try:
+                self.phase("PATCHES", command)
+            finally:
+                extraction_issues(self.root, self.jobs[1]["started_at"])
+        with refresh_timing("app_metadata"):
+            subprocess.run(  # noqa: S603 -- fixed interpreter and local script
+                [python, "scripts/refresh_app_metadata.py"], cwd=self.root, check=False
+            )
+        with refresh_timing("final_checkpoint"):
+            self.checkpoint(force=True)
+            pending_issues = read_issues(self.root)
+        if pending_issues:
+            print(f"Refresh completed with {len(pending_issues)} diagnostics")
         if self.cloudflare:
-            build_database(self.root, restore=False)
-            validate(self.root)
-        build_site(self.root)
+            with refresh_timing("build_database"):
+                build_database(self.root, restore=False)
+            with refresh_timing("validation"):
+                validate(self.root)
+        with refresh_timing("build_site"):
+            build_site(self.root)
 
 
 if __name__ == "__main__":

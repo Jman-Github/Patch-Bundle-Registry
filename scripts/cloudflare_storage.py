@@ -111,6 +111,15 @@ class R2Reader:
                         self.retries += 1
 
 
+def snapshot_group(name):
+    group = name.partition("/")[0]
+    if group.startswith("search-"):
+        return "search"
+    if group == "bundle-apps":
+        return "bundle_apps"
+    return group if group in {"patches", "bundles", "imports"} else "other"
+
+
 class BlobCache:
     def __init__(self, directory, get, put, workers=8):
         self.directory = Path(directory)
@@ -175,7 +184,10 @@ class BlobCache:
             return body
 
     def upload(self, body, known):
-        digest = hashlib.sha256(body).hexdigest()
+        return self._upload_hashed(body, known, hashlib.sha256(body).hexdigest())
+
+    def _upload_hashed(self, body, known, digest):
+        # Only pass the exact bytes hashed by the caller, never a manifest digest.
         with self.locks[int(digest[:2], 16) % len(self.locks)]:
             if digest not in known:
                 # A cached object may be an upload from an interrupted publication,
@@ -239,13 +251,19 @@ class BlobCache:
         self.parallel(fetch, sorted(set(digests)), operation="r2_verify" if fresh else "r2_read")
 
     def upload_files(self, paths, known, expected=None):
-        digests, unique = {}, {}
+        digests, unique, missing_groups = {}, {}, {}
         for name, path in paths.items():
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             if expected is not None and name in expected and digest != expected[name]["sha256"]:
                 raise ValueError("Local catalog integrity mismatch")
             digests[name] = digest
-            unique.setdefault(digest, path)
+            if digest not in unique:
+                unique[digest] = path
+            if digest not in known:
+                missing_groups.setdefault(snapshot_group(name), set()).add(digest)
+        for group, group_digests in missing_groups.items():
+            # Count distinct missing candidates per group before remote probes.
+            self.add(f"snapshot_missing_{group}", len(group_digests))
         self.add("duplicate_files_avoided", len(paths) - len(unique))
 
         def upload(item):
@@ -253,7 +271,7 @@ class BlobCache:
             body = path.read_bytes()
             if hashlib.sha256(body).hexdigest() != digest:
                 raise ValueError("Local catalog changed during upload")
-            self.upload(body, known)
+            self._upload_hashed(body, known, digest)
 
         # Every file was hashed above. Ready generations already verified known objects;
         # only new objects need a second read to guard changes during upload.
