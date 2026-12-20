@@ -6069,5 +6069,10 @@
     "patches": "https://github.com/Ashishsri2018/quickedit-patches",
     "integrations": false,
     "disabled": false
+  },
+  "cinemana-morphe-patches": {
+    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
