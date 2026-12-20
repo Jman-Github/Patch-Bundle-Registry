@@ -6054,5 +6054,10 @@
     "patches": "https://github.com/henry10100/Fujifilm-app",
     "integrations": false,
     "disabled": false
+  },
+  "quickedit-patches": {
+    "patches": "https://github.com/Ashishsri2018/quickedit-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
