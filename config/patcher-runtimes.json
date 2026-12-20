@@ -512,12 +512,24 @@
       "fallback": true
     },
     {
-      "id": "morphe-latest",
+      "id": "morphe-2-9-0",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "io.github.morpheapp:morphe-patcher:2.9.0",
       "dependencies": [
         "io.github.morpheapp:morphe-patcher:2.9.0",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-latest",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "io.github.morpheapp:morphe-patcher:2.9.1",
+      "dependencies": [
+        "io.github.morpheapp:morphe-patcher:2.9.1",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": ">1.2.0",
@@ -564,6 +576,25 @@
       "dependencies": [],
       "range": "*",
       "fallback": true
+    },
+    {
+      "id": "reseam-v1-6-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.6.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.6.1/reseam-windows-x64.exe",
+          "sha256": "a90b6364b63903ebd2e2332df42fb8d7ec6d086d1d5fe33eab220a62847b12fa"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.6.1/reseam-linux-x64",
+          "sha256": "7fba661ac9599ced9f19478b6b95429cfb5f3c7ccda60c094d76cedf96839802"
+        }
+      }
     },
     {
       "id": "reseam-v1-6-0",
