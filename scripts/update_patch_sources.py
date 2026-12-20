@@ -76,6 +76,47 @@ def definitive_404(response):
     )
 
 
+def github_404(client, url, headers=None):
+    """Return (moved, last named destination) for a confirmed 404, otherwise None."""
+    url = httpx.URL(url)
+    api = url.host == "api.github.com"
+    prefix = b"/repos/" if api else b"/"
+    owner = url.raw_path.removeprefix(prefix).partition(b"/")[0].lower()
+    named = repository_id = None
+    seen = set()
+    for hop in range(6):
+        key = url.raw_path.lower()
+        if key in seen:
+            return None
+        seen.add(key)
+        with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+            if retry_pending(response.headers.get("Retry-After", "")):
+                return None
+            if response.status_code == 404:
+                return hop > 0, named
+            if response.status_code not in {301, 308} or response.next_request is None:
+                return None
+            target = response.next_request.url
+            if (
+                target.scheme != "https" or target.host != url.host or target.port != url.port
+                or target.userinfo or target.query or target.fragment
+            ):
+                return None
+            # Compare raw paths so encoded separators cannot change the route.
+            route = target.raw_path
+            if api and re.fullmatch(rb"/repositories/[1-9][0-9]*", route):
+                if repository_id is not None and repository_id != route:
+                    return None
+                repository_id = route
+            else:
+                match = re.fullmatch(prefix + rb"([\w-]+)/([\w.-]+)", route)
+                if not match or match[1].lower() != owner:
+                    return None
+                named = match[2].lower()
+            url = target
+    return None
+
+
 def repository_is_missing(client, url, root, token):
     api = endpoint(url, releases=False, root=root)
     headers = (
@@ -84,12 +125,38 @@ def repository_is_missing(client, url, root, token):
         else {}
     )
     try:
+        if url.startswith("https://github.com/"):
+            project = github_404(client, api, headers)
+            if project is None:
+                return False
+            public = github_404(client, url)
+            if public is None:
+                return False
+            # Numeric API moves have no name to compare. Otherwise both checks
+            # must agree on the destination as well as whether the source moved.
+            moved, name = project
+            web_moved, web_name = public
+            return moved == web_moved and (name is None or name == web_name)
         with client.stream("GET", api, headers=headers, follow_redirects=False) as response:
             if not definitive_404(response):
                 return False
         with public_repository_request(client, url) as response:
-            return definitive_404(response)
-    except httpx.RequestError:
+            if definitive_404(response):
+                return True
+            # GitLab redirects both private and missing projects to sign-in. Confirm
+            # releases are also unavailable before dropping a public catalog source.
+            if not (
+                url.startswith("https://gitlab.com/") and response.status_code == 302
+                and not retry_pending(response.headers.get("Retry-After", ""))
+                and response.next_request is not None
+                and str(response.next_request.url) == "https://gitlab.com/users/sign_in"
+            ):
+                return False
+        with client.stream(
+            "GET", api + "/releases", params={"per_page": 1}, follow_redirects=False
+        ) as releases:
+            return definitive_404(releases)
+    except (httpx.RequestError, httpx.InvalidURL):
         return False
 
 
