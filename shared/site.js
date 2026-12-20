@@ -7,11 +7,12 @@ export function countLabel(count, singular, plural = singular + "s") {
 // Website-only presentation rules; API is_latest keeps its category semantics.
 export function latestReleaseIds(bundles) {
     const newest = new Map();
-    for (const bundle of bundles.filter(bundle => bundle.is_latest)) {
+    for (const bundle of bundles) {
+        if (!bundle.is_latest) continue;
         const key = bundle.source_id || bundle.source?.url;
         const previous = newest.get(key);
-        if (!previous || compareReleaseDates(bundle, previous) < 0 ||
-            (compareReleaseDates(bundle, previous) === 0 &&
+        const order = previous ? compareReleaseDates(bundle, previous) : -1;
+        if (order < 0 || (order === 0 &&
              bundle.channels?.includes("latest") && !previous.channels?.includes("latest"))) {
             newest.set(key, bundle);
         }
@@ -19,11 +20,11 @@ export function latestReleaseIds(bundles) {
     return new Set([...newest.values()].map(bundle => bundle.id));
 }
 
-export function catalogStats(bundles) {
+export function catalogStats(bundles, latest = latestReleaseIds(bundles)) {
     const stats = Object.fromEntries(["All bundles", "ReVanced", "Morphe", "Reseam"]
         .map(name => [name, { bundles: 0, patches: 0 }]));
-    const latest = latestReleaseIds(bundles);
-    for (const bundle of bundles.filter(bundle => latest.has(bundle.id))) {
+    for (const bundle of bundles) {
+        if (!latest.has(bundle.id)) continue;
         const type = canonicalBundleType(bundle.bundle_type) || "";
         const family = type.startsWith("ReVanced:") ? "ReVanced" :
             type.startsWith("Morphe:") ? "Morphe" :
@@ -78,8 +79,8 @@ export function reseamInternalSearchAlias(query) {
     return value.replace(/ +/g, "").toLowerCase();
 }
 
-export function patchMatchesSearch(patch, query) {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+export function patchMatchesSearch(patch, query, terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)) {
+    if (!terms.length) return true;
     const text = [patch.name, patch.display_name, patchDisplayName(patch), patch.description,
         ...(patch.compatiblePackages || []).flatMap(pkg => [pkg.name, pkg.appName || pkg.app_name, ...(pkg.versions || [])])]
         .filter(value => value != null).join(" ").toLowerCase();

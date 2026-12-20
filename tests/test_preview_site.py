@@ -12,6 +12,20 @@ from test_generate_database import db, fixture, write
 from scripts.preview_site import _SameOriginRedirectHandler, prepare_preview, preview_handler
 
 
+@pytest.mark.parametrize("flags", [["--prepare-only"], ["--live", "--prepare-only"]])
+def test_prepare_only_rejects_unavailable_local_preview(tmp_path, monkeypatch, flags):
+    from scripts import preview_site
+
+    monkeypatch.setattr("sys.argv", ["preview", *flags])
+    monkeypatch.setattr(preview_site, "ROOT", tmp_path)
+    monkeypatch.setattr(preview_site, "prepare_preview", lambda **kw: prepare_preview(tmp_path))
+    monkeypatch.setattr(preview_site, "ThreadingHTTPServer", lambda *_: pytest.fail("started"))
+    write(tmp_path / "config/site.json", {})
+    with pytest.raises(SystemExit) as exit_info:
+        preview_site.main()
+    assert exit_info.value.code == 2
+
+
 def test_preview_generates_app_indexes_without_changing_tracked_catalog(tmp_path, monkeypatch):
     fixture(tmp_path)
     db.build_database(tmp_path)

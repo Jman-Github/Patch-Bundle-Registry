@@ -9,9 +9,8 @@ import {admission,handleAdmission,SESSION_MS} from "./subscription-admission.js"
 const INTERVAL = 1000;
 const jobRoots = new Set(["refresh_jobs","refresh_jobs_by_pk","refresh_jobs_stream"]);
 // Only visit the selected operation's root, never aliases or nested result fields.
-function selectsJobs({query,operationName,variables}) {
-  const document = parse(query,{maxTokens:4000});
-  const operation = getOperationAST(document,operationName);
+function selectsJobs({query,operationName,variables},document = parse(query,{maxTokens:4000}),
+  operation = getOperationAST(document,operationName)) {
   const values = getVariableValues(schema,operation.variableDefinitions ?? [],variables ?? {});
   if (values.errors) return true; // Let the evaluator report invalid variables.
   const fragments = Object.create(null);
@@ -173,8 +172,8 @@ export class CatalogSubscriptions {
       }
       let operation;
       try {
-        const {payload,stream} = subscriptionPayload(msg.payload);
-        operation = {payload,token:crypto.randomUUID(),live:stream,volatile:stream && selectsJobs(payload)};
+        const {payload,stream,document,operation:selection} = subscriptionPayload(msg.payload);
+        operation = {payload,token:crypto.randomUUID(),live:stream,volatile:stream && selectsJobs(payload,document,selection)};
       } catch(error) { this.sendError(ws,msg.id,error.message); return; }
       operations[msg.id] = operation;
       await this.ctx.storage.put(key,operations);
@@ -223,18 +222,16 @@ export class CatalogSubscriptions {
         delete result.extensions.registryStream;delete result.extensions.registryGeneration;
         if (!Object.keys(result.extensions).length) delete result.extensions;
       }
-      const text = JSON.stringify(result);
-      const digest = await fingerprint(text);
-      const current = await this.ctx.storage.get(key) ?? {};
-      if (current[id]?.token !== operation.token) return;
-      if (result.errors || (cursorStream ? !cursorStream.empty : digest !== operation.digest)) {
+      const digest = stream && !result.errors && !cursorStream ? await fingerprint(JSON.stringify(result)) : undefined;
+      // Check ownership after the last await. Nothing yields between this read,
+      // sending the result and submitting the update.
+      const operations = await this.ctx.storage.get(key);
+      if (operations?.[id]?.token !== operation.token) return;
+      if (result.errors || (cursorStream ? !cursorStream.empty : !stream || digest !== operation.digest)) {
         this.send(ws,state.protocol === "graphql-transport-ws" ? "next" : "data",id,result);
-        operation.digest = digest;
+        if (digest !== undefined) operation.digest = digest;
       }
       if (cursorStream && !result.errors) operation.cursor = cursorStream.cursor;
-      const operations = await this.ctx.storage.get(key) ?? Object.create(null);
-      // A client can unsubscribe while a catalog fetch is in progress.
-      if (operations[id]?.token !== operation.token) return;
       if (!stream || result.errors) {
         this.send(ws,"complete",id); delete operations[id];
       } else operations[id] = operation;

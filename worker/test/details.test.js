@@ -506,6 +506,8 @@ test("App windows provide copy controls and bundle actions outside the disclosur
         downloadUrl:"https://example.test/bundle.mpp",metadataStatus:"verified"
     }]});
     api.openApp({app_name:"Video App",package_name:"com.video",bundles:[{bundle_id:"a",patch_count:1}]});
+    assert.match(dialog.innerHTML,/<span id="details-title">Video App<\/span>/);
+    assert.equal(dialog.attrs["aria-labelledby"],"details-title");
     assert.match(dialog.innerHTML,/aria-label="Copy app name"/);
     assert.match(dialog.innerHTML,/data-copy-text="com.video"/);
     const body = dialog.querySelector(".details-body").innerHTML;
@@ -553,4 +555,54 @@ test("Detail navigation records bundle sections and apps, with silent history re
     assert.equal(closed,2);
     api.openApp({app_name:"Video App",package_name:"com.video",bundles:[]},{notify:false});
     assert.equal(routes.length,3);
+});
+
+test("App search ignores composition and matches loaded patches once per query", async t => {
+    let reads=0, calls=0;
+    const {api,dialog}=browser(t,async()=>{calls++;return [{name:"Hide",get description(){reads++;return "ads";}}];});
+    api.openApp({app_name:"Video",package_name:"com.video",bundles:[{bundle_id:"a",patch_count:1}]});
+    const search=dialog.querySelector(".details-search");
+    search.value="ads";
+    search.handlers.input({isComposing:true});
+    dialog.handlers.keydown({key:"Escape",isComposing:true,preventDefault(){assert.fail("IME");}});
+    assert.equal(calls,0);
+    search.handlers.compositionend();
+    assert.equal(calls,1);
+    search.handlers.input();
+    await new Promise(done=>setImmediate(done));
+    assert.equal(reads,1);
+    search.value="hide";
+    search.handlers.input();
+    assert.equal(reads,2);
+    search.value="v1";
+    search.handlers.input();
+    assert.equal(reads,2);
+    assert.match(dialog.querySelector(".details-body").innerHTML,/Hide/);
+});
+
+test("Retry after the last search worker finishes uses the current query and settles counts", async t => {
+    let calls = 0;
+    const {api,dialog} = browser(t, async () => {
+        if (++calls === 1) throw new Error("offline");
+        return [video];
+    });
+    api.openApp({app_name:"Video",package_name:"com.video",bundles:[{bundle_id:"a",patch_count:1}]});
+    const body = dialog.querySelector(".details-body"), search = dialog.querySelector(".details-search");
+    const count = dialog.querySelector(".details-count");
+    search.value = "unmatched";
+    search.handlers.input();
+    await new Promise(done=>setImmediate(done));
+    const group = body.querySelector('[data-bundle="a"]');
+    assert.match(group.querySelector(".details-patches").innerHTML,/offline/);
+    assert.equal(count.textContent,"1 bundle");
+    body.handlers.click({target:{closest:()=>({closest:()=>group})}});
+    assert.equal(count.textContent,"Searching patches...");
+    await new Promise(done=>setImmediate(done));
+    assert.equal(calls,2);
+    assert.equal(count.textContent,"0 bundles");
+    search.value = "ads";
+    search.handlers.input();
+    assert.match(body.innerHTML,/Hide ads/);
+    assert.equal(count.textContent,"1 bundle");
+    assert.equal(calls,2);
 });

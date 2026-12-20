@@ -9,7 +9,8 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, SchemaError
+from jsonschema.protocols import Validator
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_DIR = ROOT / "internal/cache/bundles"
@@ -29,7 +30,7 @@ def _discover_targets(paths: Iterable[Path] | None) -> list[Path]:
     return sorted([*BUNDLE_DIR.rglob("*.json"), *(ROOT / "internal/cache/history").rglob("*.json")])
 
 
-def _pick_validator(path: Path) -> Draft202012Validator | None:
+def _pick_validator(path: Path) -> Validator | None:
     name = path.name
     if name.endswith("-patches-bundle.json"):
         return BUNDLE_VALIDATOR
@@ -38,20 +39,55 @@ def _pick_validator(path: Path) -> Draft202012Validator | None:
     return None
 
 
-def _validate(path: Path) -> list[str]:
-    validator = _pick_validator(path)
-    if validator is None:
-        return []
+def _check_schemas() -> list[str]:
+    # Fresh checkouts have no cached artifacts. Exercise both bundle layouts and
+    # both package encodings, plus one invalid control for each schema.
+    url = "https://example.test/patches.rvp"
+    cases = [
+        (
+            "patch_bundle",
+            BUNDLE_SCHEMA,
+            [
+                {"version": "v1", "download_url": url, "bundle_type": "ReVanced:v22"},
+                {"patches": {"version": "v1", "url": url}, "integrations": None},
+            ],
+            {"version": "v1"},
+        ),
+        (
+            "patch_list",
+            PATCH_LIST_SCHEMA,
+            [
+                {"version": "v1", "patches": [{"compatiblePackages": {"org.demo": ["1"]}}]},
+                {"version": None, "patches": [{"compatiblePackages": [{"name": "org.demo"}]}]},
+            ],
+            {"version": None, "patches": []},
+        ),
+    ]
+    failures = []
+    for name, schema, examples, invalid in cases:
+        try:
+            Draft202012Validator.check_schema(schema)
+        except SchemaError as exc:
+            failures.append(f"{name}.schema.json: {exc.message}")
+            continue
+        validator = Draft202012Validator(schema)
+        for index, example in enumerate(examples, 1):
+            for error in validator.iter_errors(example):
+                failures.append(f"{name} fixture {index}: {error.message}")
+        if validator.is_valid(invalid):
+            failures.append(f"{name} accepted an invalid fixture")
+    return failures
 
+
+def _validate(path: Path, validator: Validator) -> list[str]:
+    rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        rel = path.relative_to(ROOT)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return [f"{rel}: invalid JSON: {exc}"]
 
     errors: list[str] = []
     for error in validator.iter_errors(payload):
-        rel = path.relative_to(ROOT)
         location = " -> ".join(map(str, error.absolute_path)) or "<root>"
         errors.append(f"{rel}: {location}: {error.message}")
     return errors
@@ -62,11 +98,18 @@ def main() -> int:
     parser.add_argument("paths", nargs="*", type=Path, help="Optional JSON files to validate.")
     args = parser.parse_args()
 
-    targets = _discover_targets(args.paths)
-    failures: list[str] = []
-
-    for target in targets:
-        failures.extend(_validate(target))
+    failures = _check_schemas()
+    if not failures:
+        print("Validated 2 schemas and their fixtures.")
+        targets = _discover_targets(args.paths)
+        checked = 0
+        for target in targets:
+            validator = _pick_validator(target)
+            if validator is not None:
+                checked += 1
+                failures.extend(_validate(target, validator))
+        skipped = len(targets) - checked
+        print(f"Checked {checked} artifact(s); skipped {skipped} unrelated JSON file(s).")
 
     if failures:
         print("Validation failed:")
@@ -74,7 +117,6 @@ def main() -> int:
             print(f"  - {failure}")
         return 1
 
-    print(f"Validated {len(targets)} JSON file(s).")
     return 0
 
 

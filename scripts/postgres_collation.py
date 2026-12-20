@@ -64,12 +64,18 @@ def _tokens(value, data):
     return result
 
 
-def text_key(value, locale="en_US.utf8"):
+def collation_profile(locale):
     name = locale.lower().replace("-", "").replace("_", "").replace(".", "")
     if name in {"c", "posix", "cutf8"}:
-        return value.encode("utf-8")
+        return "C"
     if name != "enusutf8":
         raise ValueError("Unsupported PostgreSQL collation: " + locale)
+    return "en_US.utf8"
+
+
+def text_key(value, locale="en_US.utf8"):
+    if collation_profile(locale) == "C":
+        return value.encode("utf-8")
     data = _tables()
     tokens = _tokens(value, data)
     levels = []

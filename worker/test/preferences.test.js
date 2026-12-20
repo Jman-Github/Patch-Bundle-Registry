@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
+import { bindSearchInput } from "../../shared/source-picker.js";
 import { createBrowsePreferences } from "../../shared/preferences.js";
 import { countLabel, latestReleaseIds, matchesReleaseFilter } from "../../shared/site.js";
 import { appBundleIds, filterApps } from "../../shared/apps.js";
@@ -182,6 +183,104 @@ test("Changing the changelog source clears old rows before the new history resol
     assert.equal(c.sourceVersions[0].id, "other");
     assert.equal(c.bundleVersionFilter.disabled, false);
 });
+
+for (const [field,key] of [["input","search"],["packageFilter","package"]]) {
+    test(`Browser history supersedes an older ${key} composition`, async () => {
+        const prefs = createBrowsePreferences(() => storage());
+        const {context:c} = await frontend(prefs);
+        const source = await readFile(new URL("../../web/app.js",import.meta.url),"utf8");
+        c.bindSearchInput = bindSearchInput;
+        c.renderAfterInput = () => {};
+        runInNewContext(source.slice(source.indexOf("bindSearchInput(input,"),
+            source.indexOf('sourceFilter.addEventListener("change"')),c);
+        let pop, opens = 0;
+        c.window = {};
+        c.createSiteNavigation = (_,handler) => { pop = handler; return c.navigation; };
+        const line = source.split("\n").find(line => line.startsWith("const navigation = createSiteNavigation"));
+        runInNewContext(line,c);
+        const control = c[field];
+        const route = {tab:"bundles",browse:prefs.read("bundles"),detail:{kind:"bundle",id:"old"}};
+        c.navigation.read = () => route;
+        c.navigation.write = next => { route.detail = next.detail; return true; };
+        c.virtualizer = {};
+        c.detailsBrowser.openBundle = async () => { opens++; };
+        control.handlers.compositionstart();
+        control.value = "日本";
+        control.handlers.input({isComposing:true});
+        await pop(route);
+        assert.equal(opens,1);
+        control.handlers.compositionend();
+        control.handlers.input();
+        assert.equal(control.value,"");
+        assert.equal(route.detail.id,"old");
+        assert.equal(prefs.read("bundles")[key],"");
+        control.value = "new";
+        control.handlers.input();
+        assert.equal(route.detail,null);
+        assert.equal(prefs.read("bundles")[key],"new");
+    });
+
+    test(`Active ${key} composition prevents a late shared dialog from taking focus`, async () => {
+        const source = await readFile(new URL("../../web/app.js",import.meta.url),"utf8");
+        for (const startup of [false,true]) {
+            const prefs = createBrowsePreferences(() => storage());
+            const {context:c} = await frontend(prefs);
+            c.bindSearchInput = bindSearchInput;
+            c.renderAfterInput = () => {};
+            runInNewContext(source.slice(source.indexOf("bindSearchInput(input,"),
+                source.indexOf('sourceFilter.addEventListener("change"')),c);
+            const control = c[field];
+            let finish, opens = 0;
+            c.catalog.historyBundles = () => new Promise(resolve => { finish = resolve; });
+            c.detailsBrowser.openBundle = async () => { opens++; };
+            const route = {tab:"bundles",browse:{},detail:{kind:"bundle",id:"old",
+                source:"https://github.com/a/b",version:"v1",section:"patches"}};
+            if (startup) control.handlers.compositionstart();
+            const pending = c.restoreNavigation(route);
+            if (!startup) control.handlers.compositionstart();
+            control.value = "日本";
+            control.handlers.input({isComposing:true});
+            finish([]);
+            await pending;
+            assert.equal(opens,0,`startup=${startup}`);
+            assert.equal(control.value,"日本");
+            assert.equal(prefs.read("bundles")[key],"");
+            control.handlers.compositionend();
+            assert.equal(prefs.read("bundles")[key],"日本");
+        }
+    });
+
+    test(`Source history preserves active ${key} composition until commit`, async () => {
+        const prefs = createBrowsePreferences(() => storage());
+        const {context:c,tabs} = await frontend(prefs);
+        const source = await readFile(new URL("../../web/app.js",import.meta.url),"utf8");
+        c.bindSearchInput = bindSearchInput;
+        c.renderAfterInput = () => {};
+        runInNewContext(source.slice(source.indexOf("bindSearchInput(input,"),
+            source.indexOf('sourceFilter.addEventListener("change"')),c);
+        const control = c[field];
+        control.value = "Old".repeat(180);
+        control.handlers.input();
+        const committed = prefs.read("bundles")[key];
+        assert.equal(committed,control.value.slice(0,512));
+        let finish;
+        c.catalog.historyBundles = () => new Promise(resolve => { finish = resolve; });
+        const pending = c.selectSource("https://github.com/a/b");
+        control.value = "日本";
+        control.handlers.input({isComposing:true});
+        finish([]);
+        await pending;
+        assert.equal(control.value,"日本");
+        assert.equal(prefs.read("bundles")[key],committed);
+        control.handlers.compositionend();
+        assert.equal(prefs.read("bundles")[key],"日本");
+        control.value = "日本語";
+        control.handlers.input({isComposing:true});
+        tabs[1].click();
+        assert.equal(control.value,"");
+        assert.equal(prefs.read("bundles")[key],"日本");
+    });
+}
 
 test("A queued search cannot render old cards during a source change", async () => {
     const {context: c} = await frontend(createBrowsePreferences(() => storage()));
@@ -628,12 +727,23 @@ test("Typing during catalog startup cancels the pending detail and shares the ne
     let route={tab:"bundles",browse:{},detail:{kind:"bundle",id:"old"}};
     c.navigation={read:()=>route,write:next=>{route=next;return true;}};
     const source=await readFile(new URL("../../web/app.js",import.meta.url),"utf8");
-    runInNewContext(source.slice(source.indexOf('input.addEventListener("input"'),
-        source.indexOf('\npackageFilter.addEventListener("input"')),c);
+    c.bindSearchInput=bindSearchInput;
+    runInNewContext(source.slice(source.indexOf("bindSearchInput(input,"),
+        source.indexOf("\nbindSearchInput(packageFilter,")),c);
     c.input.value="New search";
     c.input.handlers.input();
     assert.equal(route.detail,null);
     assert.equal(route.browse.search,"New search");
+    route.detail={kind:"bundle",id:"old"};
+    c.input.value="日本語";
+    c.input.handlers.input({isComposing:true});
+    c.navigationReady=true;
+    c.saveBrowsePreferences();
+    assert.equal(route.browse.search,"New search");
+    assert.equal(route.detail.id,"old");
+    c.input.handlers.compositionend();
+    assert.equal(route.detail,null);
+    assert.equal(route.browse.search,"日本語");
 });
 
 test("Catalog recovery may canonicalize a shared URL without dropping its detail", async () => {

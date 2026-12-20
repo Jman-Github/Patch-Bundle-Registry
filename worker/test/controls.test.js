@@ -59,6 +59,19 @@ test("Touch holds show labels without performing an action, and normal taps copy
     assert.equal(tip.textContent,"Copied!");
     assert.equal(attributes.get("aria-label"),"Copy package name");
     t.mock.timers.tick(1800);
+    assert.equal(tip.textContent,"Copy package name");
+    assert(!classes.has("tooltip-visible"));
+    action.dispatchEvent(new Event("click",{cancelable:true}));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tip.textContent,"Copied!");
+    action.dispatchEvent(Object.assign(new Event("pointerdown"),{pointerType:"touch"}));
+    t.mock.timers.tick(500);
+    assert.equal(tip.textContent,"Copy package name");
+    action.dispatchEvent(new Event("pointerleave"));
+    t.mock.timers.tick(1800);
+    assert(!classes.has("tooltip-visible"));
+    assert.equal(attributes.get("aria-label"),"Copy package name");
+    t.mock.timers.tick(1800);
     assert.equal(attributes.get("aria-label"),"Copy package name");
     assert(!classes.has("tooltip-visible"));
 });
@@ -192,10 +205,20 @@ test("Filter picker opens, searches, selects with a change event, and returns fo
     assert.equal(document.activeElement, search);
     assert.equal(document.handlers.scroll?.length, 1);
 
+    for (const modifier of ["altKey","ctrlKey","metaKey","shiftKey","isComposing"]) {
+        panel.dispatchEvent({type:"keydown",key:"ArrowDown",target:search,[modifier]:true,
+            preventDefault(){assert.fail(modifier);}});
+    }
+    const music = list.children[2];
     search.value = "music";
+    search.dispatchEvent({type:"input",isComposing:true});
+    assert.equal(list.children.length,3);
+    search.dispatchEvent({type:"compositionend"});
+    assert.equal(list.children.length,1);
     search.dispatchEvent({type: "input"});
     assert.deepEqual(list.children.map(choice => choice.dataset.value), ["https://git.example/o/music"]);
 
+    assert.equal(list.children[0],music);
     list.dispatchEvent({type: "click", target: list.children[0]});
     assert.deepEqual(changes, ["https://git.example/o/music"]);
     assert.equal(value.textContent, "Music");
@@ -250,4 +273,22 @@ test("Copying an import choice returns keyboard focus to the menu trigger",async
     assert.equal(options.hidden,true);
     assert.equal(attributes.get("aria-expanded"),"false");
     assert.equal(trigger.focused,true);
+    let finish;
+    navigator.clipboard.writeText=()=>new Promise(resolve=>{finish=resolve;});
+    trigger.dispatchEvent(new Event("click"));
+    option.dispatchEvent(new Event("click"));
+    trigger.dispatchEvent(new Event("click"));
+    trigger.dispatchEvent(new Event("click"));
+    trigger.focused=false;
+    finish();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(options.hidden,false);
+    assert.equal(trigger.focused,false);
+    option.ownerDocument={activeElement:option};
+    option.dispatchEvent(new Event("click"));
+    option.ownerDocument.activeElement={};
+    finish();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(options.hidden,false);
+    assert.equal(trigger.focused,false);
 });

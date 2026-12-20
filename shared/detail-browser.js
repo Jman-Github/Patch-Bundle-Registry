@@ -2,6 +2,7 @@ import { bundleImportPath, reseamNativeImportPath, bundleTypeLabel, canonicalBun
 import { patchMatchesSearch, repositoryNames, countLabel } from "./site.js";
 import { iconAction, importFormatAction, bindActions, safeExternalUrl } from "./actions.js";
 import { groupBundlePatches, filterPatchGroups, formatPatchDescription, renderablePatchOptions } from "./details.js";
+import { bindSearchInput } from "./source-picker.js";
 import { createReleaseComparison } from "./release-comparison.js";
 
 const disclosureArrow = '<span class="disclosure-arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
@@ -69,6 +70,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
             const dismiss = event => { event.preventDefault(); close(); };
             dialog.addEventListener("cancel", dismiss);
             dialog.addEventListener("keydown", event => {
+                if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
                 if (event.key === "Escape") dismiss(event);
             });
             dialog.addEventListener("close", () => {
@@ -88,7 +90,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         const searchLabel = copyApp ? "Search bundles or patches" : "Search apps or patches";
         dialog.innerHTML = `<div class="details-heading">
             <span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(safeIcon)}" alt=""></span>
-            <div><h2 id="details-title">${escape(title)}${copyApp ? iconAction("copy", "Copy app name", escape, {copy:title}) : ""}</h2>
+            <div><h2><span id="details-title">${escape(title)}</span>${copyApp ? iconAction("copy", "Copy app name", escape, {copy:title}) : ""}</h2>
             <p class="app-package">${escape(subtitle)}${copyApp ? iconAction("copy", "Copy package name", escape, {copy:subtitle}) : ""}</p>
             ${description ? `<p class="details-description">${escape(description)}</p>` : ""}</div>
             <button class="dialog-close" type="button" aria-label="Close details">×</button></div>
@@ -137,11 +139,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
     function image(icon) {
         return `<span class="owner-avatar-link app-icon"><img class="owner-avatar" src="${escape(safeExternalUrl(icon))}" alt="" loading="lazy"></span>`;
     }
-    function patchesHtml(patches, query) {
-        const matching = query ? patches.filter(patch => patchMatchesSearch(patch, query)) : patches;
-        return matching.length ? matching.map(renderPatch).join("") :
-            '<p class="patch-empty">No patches match this search.</p>';
-    }
+
     function bindImages(element) {
         element.querySelectorAll(".details-group").forEach(group =>
             installAvatarFallback(group, group.dataset.label || "?"));
@@ -172,7 +170,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
                     bindImages(view.body);
                     if (view.search.value.trim()) view.body.querySelectorAll("details.details-group").forEach(group => { group.open = true; });
                 };
-                view.search.addEventListener("input", render);
+                bindSearchInput(view.search, render);
                 render();
         })().catch(error => {
             patchesPending = null;
@@ -237,53 +235,63 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         const summaries = new Map(getSummaries().map(bundle => [bundle.id, bundle]));
         const groups = app.bundles.flatMap(reference => {
             const summary = summaries.get(reference.bundle_id);
-            return summary ? [{ reference, bundle: transformBundle(summary), patches: null, pending: null, error: null }] : [];
+            if (!summary) return [];
+            const bundle = transformBundle(summary);
+            const label = repositoryNames(bundle).tracked;
+            return [{ reference, bundle, label, searchLabel: (label + " " + bundle.version).toLowerCase(),
+                patches: null, pending: null, error: null }];
         });
         const groupsById = new Map(groups.map(group => [group.bundle.id, group]));
+        let remaining = groups.length, visible = 0;
+        let query = "", terms = [];
         const load = group => {
             if (!group.pending) group.pending = bundlePatches({ ...group.bundle, appPackage: app.package_name })
                 .then(patches => { group.patches = patches; })
-                .catch(error => { group.error = error.message; });
+                .catch(error => { group.error = error.message; })
+                .finally(() => { remaining--; });
             return group.pending;
         };
         const opened = new Set();
-        const label = group => repositoryNames(group.bundle).tracked;
+        const empty = '<p role="status">No bundles or patches match this search.</p>';
 
-        function groupPatches(group, query) {
+        function groupPatches(group) {
             if (group.error) return detailError("Unable to load patches", group.error);
             if (!group.patches) return '<p role="status">Loading patches...</p>';
-            return patchesHtml(group.patches, query);
+            const byLabel = !query || terms.every(term => group.searchLabel.includes(term));
+            const patches = byLabel ? group.patches :
+                group.patches.filter(patch => patchMatchesSearch(patch, query, terms));
+            if (!byLabel && !patches.length) return null;
+            return patches.length ? patches.map(renderPatch).join("") :
+                '<p class="patch-empty">No patches match this search.</p>';
         }
-        function updateCount(visible) {
-            const waiting = view.search.value.trim() && groups.some(group => !group.patches && !group.error);
-            view.count.textContent = waiting ? "Searching patches..." : countLabel(visible, "bundle");
+        function updateCount() {
+            const text = query && remaining ? "Searching patches..." : countLabel(visible, "bundle");
+            if (view.count.textContent !== text) view.count.textContent = text;
         }
 
         function render() {
             if (!alive(view)) return;
-            const query = view.search.value.trim();
-            const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-            const visible = groups.filter(group => {
-                const text = (label(group) + " " + group.bundle.version).toLowerCase();
-                return !query || terms.every(term => text.includes(term)) || !group.patches ||
-                    group.patches.some(patch => patchMatchesSearch(patch, query));
-            });
-            updateCount(visible.length);
-            view.body.innerHTML = visible.map(group => {
+            query = view.search.value.trim();
+            terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+            visible = 0;
+            view.body.innerHTML = groups.map(group => {
+                group.element = null;
+                const content = groupPatches(group);
+                if (content === null) return "";
+                visible++;
                 const bundle = group.bundle, expanded = opened.has(bundle.id) || Boolean(query);
                 const url = new URL(bundleImportPath(bundle, true), getApi()).href;
                 const safeGroupOwner = safeExternalUrl(bundle.ownerAvatarUrl);
                 const normalizedType = canonicalBundleType(bundle.bundleType);
                 return `<div class="app-detail-group">
-                    <details class="details-group" data-bundle="${escape(bundle.id)}" data-label="${escape(label(group))}" data-owner-avatar="${escape(safeGroupOwner)}" ${expanded ? "open" : ""}>
+                    <details class="details-group" data-bundle="${escape(bundle.id)}" data-label="${escape(group.label)}" data-owner-avatar="${escape(safeGroupOwner)}" ${expanded ? "open" : ""}>
                     <summary>${image(bundle.iconUrl)}<span class="details-group-name">
-                        <strong>${escape(label(group))}</strong>
+                        <strong>${escape(group.label)}</strong>
                         <span class="app-package">${escape(bundle.version)} · ${escape(bundleTypeLabel(bundle.bundleType))} · ${escape(formatDate(bundle.createdAt))}</span></span>
                         <span class="bundle-badge">${group.reference.compatibility_unknown ? "Count unavailable" : countLabel(group.reference.patch_count, "patch", "patches")}</span>
                         ${disclosureArrow}</summary>
                     ${bundle.metadataStatus !== "verified" ? '<p class="metadata-note">Compatibility metadata for this release is unverified.</p>' : ""}
-                    <div class="details-patches">${groupPatches(group,
-                        terms.every(term => (label(group) + " " + bundle.version).toLowerCase().includes(term)) ? "" : query)}</div></details>
+                    <div class="details-patches">${content}</div></details>
                     <div class="details-group-actions" role="group" aria-label="Bundle actions">
                         ${iconAction("repository", "Open repository", escape, {href:bundle.sourceUrl})}
                         ${bundle.downloadUrl ? iconAction("download", "Download bundle", escape, {href:bundle.downloadUrl}) : ""}
@@ -293,13 +301,15 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
                                 bundle.metadataStatus !== "verified")
                             : iconAction("link", "Copy this version URL", escape, {copy:url})}
                     </div></div>`;
-            }).join("") || '<p role="status">No bundles or patches match this search.</p>';
+            }).join("") || empty;
+            updateCount();
             bindImages(view.body);
             bindActions(view.body);
             view.body.querySelectorAll("[data-bundle]").forEach(element => {
                 const group = groupsById.get(element.dataset.bundle);
+                group.element = element;
                 element.addEventListener("toggle", () => {
-                    if (!element.isConnected || view.search.value.trim()) return;
+                    if (!element.isConnected || query) return;
                     if (element.open) {
                         opened.add(group.bundle.id);
                         if (!group.pending)
@@ -310,26 +320,21 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         }
         function updateLoadedGroup(group) {
             if (!alive(view)) return;
-            const query = view.search.value.trim();
-            const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-            const text = (label(group) + " " + group.bundle.version).toLowerCase();
-            const labelMatches = terms.every(term => text.includes(term));
-            // Keep summary focus and other groups' option/scroll state intact,
-            // including while background search results are arriving.
-            const element = view.body.querySelector(`[data-bundle="${group.bundle.id}"]`);
-            if (!labelMatches && group.patches &&
-                !group.patches.some(patch => patchMatchesSearch(patch, query))) {
+            // Replace only this group's content so other controls retain focus and scroll state.
+            const element = group.element;
+            const content = groupPatches(group);
+            if (content === null) {
                 const card = element?.closest(".app-detail-group");
                 if (card?.contains?.(document.activeElement)) view.search.focus({ preventScroll: true });
                 card?.remove();
-                const remaining = view.body.querySelectorAll("[data-bundle]").length;
-                updateCount(remaining);
-                if (!remaining) view.body.innerHTML = '<p role="status">No bundles or patches match this search.</p>';
-                return;
+                group.element = null;
+                visible--;
+                if (!visible) view.body.innerHTML = empty;
+            } else {
+                const target = element?.querySelector(".details-patches");
+                if (target) target.innerHTML = content;
             }
-            const target = element?.querySelector(".details-patches");
-            if (target) target.innerHTML = groupPatches(group, labelMatches ? "" : query);
-            updateCount(view.body.querySelectorAll("[data-bundle]").length);
+            updateCount();
         }
         view.body.addEventListener("click", event => {
             const retry = event.target.closest("[data-retry-detail]");
@@ -339,17 +344,18 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
             element.querySelector("summary").focus({ preventScroll: true });
             group.error = null;
             group.pending = null;
+            remaining++;
             updateLoadedGroup(group);
             void load(group).then(() => updateLoadedGroup(group));
         });
 
-        let searchWorkers = 0;
+        let searchWorkers = 0, nextGroup = 0;
         async function searchPatches() {
             searchWorkers++;
             try {
-                while (alive(view) && view.search.value.trim()) {
-                    const group = groups.find(group => !group.pending);
-                    if (!group) return;
+                while (alive(view) && query && nextGroup < groups.length) {
+                    const group = groups[nextGroup++];
+                    if (group.pending) continue;
                     await load(group);
                     updateLoadedGroup(group);
                 }
@@ -357,11 +363,11 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
                 searchWorkers--;
             }
         }
-        view.search.addEventListener("input", () => {
+        bindSearchInput(view.search, () => {
             render();
-            if (!view.search.value.trim()) return;
+            if (!query) return;
             // Typing another character shares the same workers and pending requests.
-            const available = Math.min(3 - searchWorkers, groups.filter(group => !group.pending).length);
+            const available = Math.min(3 - searchWorkers, groups.length - nextGroup);
             for (let worker = 0; worker < available; worker++) void searchPatches();
         });
         render();

@@ -89,6 +89,8 @@ internal fun hasCurrentPatchCompleteness(
 ): Boolean {
     if (version < 5 && hasLegacyOptionMetadata(family, patches, runtime)) return false
     if (family == "Morphe:V1" && patches.any(::unclassifiedMorpheExport)) return false
+    // All remaining Morphe thresholds are at most 4, including empty inventories.
+    if (family == "Morphe:V1" && version >= 4) return true
     return version >= when {
         family == "Reseam" -> 1
         family == "Morphe:V1" && patches.any {
@@ -108,8 +110,13 @@ internal data class InventoryBinding(
     val obsoleteEmpty: Boolean get() = emptyJvmVersion != null && emptyJvmVersion < EMPTY_JVM_COMPLETENESS
 }
 
+internal class CheckpointBytes(private val bytes: ByteArray) {
+    val digest by lazy(LazyThreadSafetyMode.NONE) { sha256(bytes) }
+    fun decode() = decodePatchList(bytes)
+}
+
 internal fun ExtractionRecord.inventoryBinding(
-    bundle: ParsedBundle, list: LocalPatchesFile, bytes: ByteArray
+    bundle: ParsedBundle, list: LocalPatchesFile, checkpoint: CheckpointBytes
 ): InventoryBinding? {
     if (version != bundle.version || download_url != bundle.downloadUrl || list.version != version) return null
     // Early proofs omitted the family. Only an explicit mismatch disowns an otherwise exact list.
@@ -120,7 +127,7 @@ internal fun ExtractionRecord.inventoryBinding(
     // Snapshot restoration preserves a successful extraction's status, but a list awaiting
     // migration has only an ownership checksum. It cannot seed the verified result cache.
     val direct = verified && patch_list_hash != null
-    val checksum = sha256(bytes)
+    val checksum = checkpoint.digest
     // The pending list only belongs to file_hash after the new bytes reach disk.
     val installed = pending_inventory?.takeIf {
         !verified && !terminal && file_hash != null && it.list_hash == checksum
@@ -233,7 +240,11 @@ internal object ExtractionCache {
     fun put(family: String, result: RuntimeResult) {
         if (result.status != "verified" || result.hash == null || result.runtime.isNullOrBlank() ||
             result.patches == null || !isUsablePatchArray(result.patches)) return
-        val cacheKey = key(family, result.hash)
+        putValidated(family, result)
+    }
+
+    private fun putValidated(family: String, result: RuntimeResult) {
+        val cacheKey = key(family, requireNotNull(result.hash))
         // A different source can seed an older checkpoint while this artifact is being audited.
         synchronized(results) {
             if (family in exportFamilies && result.completenessVersion < AUDITED_EXPORT_COMPLETENESS &&
@@ -242,8 +253,11 @@ internal object ExtractionCache {
         }
     }
 
-    fun readAndSeed(family: String, record: ExtractionRecord?, bytes: ByteArray): LocalPatchesFile? {
-        val content = decodePatchList(bytes) ?: run {
+    fun readAndSeed(family: String, record: ExtractionRecord?, bytes: ByteArray) =
+        readAndSeed(family, record, CheckpointBytes(bytes))
+
+    fun readAndSeed(family: String, record: ExtractionRecord?, checkpoint: CheckpointBytes): LocalPatchesFile? {
+        val content = checkpoint.decode() ?: run {
             Logger.warning("Existing patch list is invalid JSON.")
             return null
         }
@@ -255,8 +269,9 @@ internal object ExtractionCache {
             content.metadata_schema_version != PATCH_METADATA_SCHEMA_VERSION ||
             !hasCurrentPatchCompleteness(family, content.patches, record.completeness_version, record.runtime) ||
             needsExportAudit(family, content.patches, record.completeness_version) ||
-            record.patch_list_hash == null || record.patch_list_hash != sha256(bytes)) return content
-        put(family, RuntimeResult(content.patches, "verified", record.file_hash.lowercase(), record.runtime,
+            record.patch_list_hash == null || record.patch_list_hash != checkpoint.digest) return content
+        // decodePatchList already checked publishability and the stricter stored shape.
+        putValidated(family, RuntimeResult(content.patches, "verified", record.file_hash.lowercase(), record.runtime,
             reseamBundle = record.reseam_bundle, attempts = record.runtime_attempts,
             completenessVersion = record.completeness_version, fallbackPatchCount = record.fallback_patch_count))
         return content

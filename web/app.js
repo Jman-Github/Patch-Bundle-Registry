@@ -6,14 +6,14 @@ import { ApiCatalog } from "./shared/api-catalog.js";
  * catalog API import URLs, source management, catalog totals, Latest filtering,
  * cached app labels, application browsing, and searchable app/bundle detail dialogs. See COPYING.
  */
-import { bundleTypeLabel, bundleImages, Catalog, catalogOrigins, bundleImportPath, mayHaveInternalPatches, reseamNativeImportPath, compareReleaseDates, packageFilterMatches, releaseTimestamp } from "./shared/catalog.js";
+import { bundleTypeLabel, bundleImages, Catalog, catalogOrigins, bundleImportPath, mayHaveInternalPatches, reseamNativeImportPath, compareReleaseDates, packageQueryMatcher, releaseTimestamp } from "./shared/catalog.js";
 import { appBundleIds, filterApps } from "./shared/apps.js";
 import { createBrowsePreferences } from "./shared/preferences.js";
 import { createSiteNavigation } from "./shared/site-navigation.js";
 import { createDetailsBrowser, renderPatchOptions } from "./shared/detail-browser.js";
 import { formatPatchDescription } from "./shared/details.js";
 import { iconAction, importFormatAction, bindActions, safeExternalUrl } from "./shared/actions.js";
-import { createFilterPicker } from "./shared/source-picker.js";
+import { bindSearchInput, createFilterPicker } from "./shared/source-picker.js";
 import { renderChangelogCalendar } from "./shared/changelog-calendar.js";
 import { gitHosts } from "./shared/hosts.js";
 import { latestReleaseIds, catalogStats, historicalCatalogStats, repositoryNames, matchesReleaseFilter, countLabel, patchDisplayName, reseamInternalSearchAlias } from "./shared/site.js";
@@ -86,8 +86,7 @@ function layoutColumns() {
     return Math.max(1, Math.floor((width + ROW_GAP) / (MIN_COLUMN_WIDTH + ROW_GAP)));
 }
 
-function buildRows() {
-    const columns = layoutColumns();
+function buildRows(columns) {
     const rows = [];
     for (let i = 0; i < filteredBundles.length; i += columns) {
         rows.push(filteredBundles.slice(i, i + columns));
@@ -161,9 +160,9 @@ function currentAnchorBundleIndex() {
     return (visibleRow?.index ?? 0) * lastColumns;
 }
 
-function setupVirtualizer(anchorBundleIndex = null) {
-    rowData = buildRows();
-    lastColumns = layoutColumns();
+function setupVirtualizer(anchorBundleIndex = null, columns = layoutColumns()) {
+    lastColumns = columns;
+    rowData = buildRows(columns);
     if (virtualizer) virtualizer.cleanup();
     renderedRows.clear();
     track.replaceChildren();
@@ -194,7 +193,7 @@ function setupVirtualizer(anchorBundleIndex = null) {
 }
 
 const browsePreferences = createBrowsePreferences(() => localStorage, !matchMedia("(max-width: 700px)").matches);
-const navigation = createSiteNavigation(window, route => restoreNavigation(route));
+const navigation = createSiteNavigation(window, route => restoreNavigation(route, { fromHistory: true }));
 const initialRoute = navigation.read();
 if (initialRoute) {
     browsePreferences.save(initialRoute.tab, initialRoute.browse);
@@ -246,12 +245,24 @@ adminAccess.addEventListener("click", () => {
         "_blank", "noopener,noreferrer");
 });
 function saveBrowsePreferences({ updateUrl = true, userAction = false } = {}) {
+    // A background render must not persist provisional IME text.
+    const committed = composing.size ? browsePreferences.read(currentTab) : null;
     browsePreferences.save(currentTab, {
-        search: input.value, package: packageFilter.value, source: currentSourceUrl,
+        search: composing.has(input) ? committed.search : input.value,
+        package: composing.has(packageFilter) ? committed.package : packageFilter.value,
+        source: currentSourceUrl,
         version: currentBundleVersion, type: currentBundleType, release: currentFilter,
         grid: results.classList.contains("grid-view")
     });
     if (updateUrl) writeNavigation(userAction ? { detail: null } : {}, { replace: true, userAction });
+}
+const composing = new Set();
+function beginComposition(control) {
+    if (composing.has(control)) return;
+    composing.add(control);
+    // Cancel an in-flight detail before its dialog can take focus. Keep the
+    // committed query and URL unchanged until the IME finishes.
+    navigationRevision++;
 }
 function writeNavigation(changes = {}, { replace = false, userAction = false } = {}) {
     if (!navigationReady && !userAction) return;
@@ -311,8 +322,11 @@ function showHistoryWarning() {
 }
 
 let sharedLinkError = null;
-async function restoreNavigation(route) {
+async function restoreNavigation(route, { fromHistory = false } = {}) {
     const sequence = ++navigationRevision;
+    // Back/Forward is a newer user action, unlike a pending startup link.
+    const interrupted = fromHistory && composing.size > 0;
+    if (interrupted) composing.clear();
     if (sharedLinkError && status.textContent === sharedLinkError.message)
         status.textContent = sharedLinkError.previous;
     sharedLinkError = null;
@@ -326,6 +340,7 @@ async function restoreNavigation(route) {
         ? Boolean(repaintChangelogs) && !releaseFeed.querySelector(".release-feed-retry")
         : Boolean(virtualizer);
     const sameBrowse = Boolean(catalog) && navigationReady && route.tab === currentTab && browseRendered &&
+        !interrupted &&
         currentSearchQuery === nextBrowse.search.trim().toLowerCase() &&
         currentPackageFilter === nextBrowse.package.trim().toLowerCase() &&
         currentSourceUrl === nextBrowse.source &&
@@ -368,7 +383,8 @@ async function restoreNavigation(route) {
         await renderFilteredBundles({ updateUrl: filtersChanged });
     };
     const openDetail = async () => {
-        if (sequence !== navigationRevision) return;
+        // Startup may not begin resolving the shared link until after typing starts.
+        if (sequence !== navigationRevision || composing.size) return;
         if (detail?.kind === "app") {
             const app = applications.find(app => app.package_name === detail.package);
             if (!app) throw new Error("This app is no longer in the catalog");
@@ -465,8 +481,10 @@ function syncSourceFilter(value) {
 function restoreBrowsePreferences({ historyPending = false, historyUnavailable = false, preserveType = false } = {}) {
     beginSourceSelection();
     const saved = browsePreferences.read(currentTab);
-    input.value = saved.search;
-    packageFilter.value = saved.package;
+    // History and catalog loads can finish between compositionstart and commit.
+    // Do not write to an IME-owned control unless navigation changed its query.
+    if (!composing.has(input)) input.value = saved.search;
+    if (!composing.has(packageFilter)) packageFilter.value = saved.package;
     currentSearchQuery = saved.search.trim().toLowerCase();
     currentPackageFilter = saved.package.trim().toLowerCase();
     currentSourceUrl = saved.source;
@@ -502,6 +520,7 @@ function selectTab(tab, { render = true, initial = false, updateUrl = true, hist
         detailsBrowser.close({ notify: false });
     }
     const previousSource = currentSourceUrl;
+    if (tab !== currentTab) composing.clear();
     currentTab = tab;
     browsePreferences.activate(tab);
     restoreBrowsePreferences({ historyPending });
@@ -544,6 +563,7 @@ catalogTabs.forEach((button, index) => {
         if (tab !== currentTab) selectTab(tab);
     });
     button.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const last = catalogTabs.length - 1;
@@ -556,17 +576,19 @@ catalogTabs.forEach((button, index) => {
 selectTab(currentTab, { render: false, initial: true });
 void loadBundles();
 
-input.addEventListener("input", () => {
+bindSearchInput(input, fromComposition => {
+    if (!composing.delete(input) && fromComposition) return;
     currentSearchQuery = input.value.trim().toLowerCase();
     saveBrowsePreferences({ userAction: true });
     renderAfterInput();
-});
+}, () => beginComposition(input));
 
-packageFilter.addEventListener("input", () => {
+bindSearchInput(packageFilter, fromComposition => {
+    if (!composing.delete(packageFilter) && fromComposition) return;
     currentPackageFilter = packageFilter.value.trim().toLowerCase();
     saveBrowsePreferences({ userAction: true });
     renderAfterInput();
-});
+}, () => beginComposition(packageFilter));
 
 sourceFilter.addEventListener("change", () => selectSource(sourceFilter.value));
 
@@ -608,8 +630,9 @@ calendarToggle.addEventListener("click", () => {
 });
 
 addEventListener("resize", () => {
+    if (!virtualizer) return;
     const columns = layoutColumns();
-    if (virtualizer && columns !== lastColumns) setupVirtualizer(currentAnchorBundleIndex());
+    if (columns !== lastColumns) setupVirtualizer(currentAnchorBundleIndex(), columns);
 });
 
 new ResizeObserver(() => {
@@ -650,6 +673,7 @@ searchRetry.addEventListener("click", () => {
 });
 
 resetFilters.addEventListener("click", () => {
+    composing.clear();
     browsePreferences.save(currentTab, { grid: results.classList.contains("grid-view") });
     restoreBrowsePreferences();
     input.focus();
@@ -921,12 +945,13 @@ function sourceOptionLabel(bundle) {
 function populateSourceOptions() {
     const sources = new Map();
     for (const summary of summaries) {
-        const bundle = transformBundle(summary);
-        if (!sources.has(bundle.sourceUrl)) {
-            let host = '';
-            try { host = new URL(bundle.sourceUrl).hostname; } catch { /* keep empty */ }
-            sources.set(bundle.sourceUrl, { base: sourceOptionLabel(bundle), host });
-        }
+        const sourceUrl = summary.source?.url || "";
+        if (sources.has(sourceUrl)) continue;
+        const metadata = summary.source?.source_metadatum;
+        const base = sourceOptionLabel({ sourceUrl, ownerName: metadata?.owner_name, repoName: metadata?.repo_name });
+        let host = "";
+        try { host = new URL(sourceUrl).hostname; } catch { /* keep empty */ }
+        sources.set(sourceUrl, { base, host });
     }
 
     // A namespace/repo shared across hosts is ambiguous, so tag every option with that
@@ -981,12 +1006,11 @@ function populateBundleTypeOptions(preserveSelection = false) {
 function populateVersionOptions(preserveSelection = false) {
     const options = [new Option("All versions", "")];
     const versions = new Map();
-    sourceVersions
-        .filter(bundle => matchesReleaseFilter(transformBundle(bundle), currentFilter))
-        .filter(bundle => !currentBundleType || bundle.bundle_type === currentBundleType)
-        .forEach(bundle => {
-            if (!versions.has(bundle.version)) versions.set(bundle.version, bundle.is_prerelease);
-        });
+    for (const bundle of sourceVersions) {
+        if (versions.has(bundle.version) || (currentBundleType && bundle.bundle_type !== currentBundleType)) continue;
+        if (matchesReleaseFilter({ isLatest: currentLatestIds.has(bundle.id), isPrerelease: bundle.is_prerelease }, currentFilter))
+            versions.set(bundle.version, bundle.is_prerelease);
+    }
     versions.forEach((isPrerelease, version) => {
         options.push(new Option(`${version} · ${isPrerelease ? "Prerelease" : "Release"}`, version));
     });
@@ -1034,6 +1058,7 @@ function installAvatarFallback(card, label) {
 
 function transformBundle(bundle) {
     const metadata = bundle.source?.source_metadatum || {};
+    const images = bundleImages(bundle);
     return {
         id: bundle.id, bundleType: bundle.bundle_type, createdAt: bundle.created_at,
         description: bundle.description, downloadUrl: bundle.download_url,
@@ -1041,8 +1066,8 @@ function transformBundle(bundle) {
         isPrerelease: bundle.is_prerelease, isLatest: currentLatestIds.has(bundle.id),
         pinVersion: !bundle.is_latest, version: bundle.version,
         sourceUrl: bundle.source?.url || "",
-        ownerName: metadata.owner_name || "", ownerAvatarUrl: bundleImages(bundle).owner_avatar_url || "",
-        iconUrl: bundleImages(bundle).icon_url || "", unavailableReason: bundle.source?.unavailable_reason,
+        ownerName: metadata.owner_name || "", ownerAvatarUrl: images.owner_avatar_url || "",
+        iconUrl: images.icon_url || "", unavailableReason: bundle.source?.unavailable_reason,
         repoName: metadata.repo_name || "", repoDescription: metadata.repo_description || "",
         repoStars: metadata.repo_stars,
         isRepoArchived: metadata.is_repo_archived, patches: [],
@@ -1299,7 +1324,8 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         return;
     }
     const search = currentSearchQuery, packageQuery = currentPackageFilter;
-    let patchMatches = new Map();
+    const normalizedSearch = search.replace(/\s+/g, " ");
+    const patchMatches = new Map();
     const checkHistory = currentSourceUrl && !catalog.historyBundles && catalog.checkedBundles;
     if (search || packageQuery || checkHistory) {
         status.textContent = "Searching bundles and patches...";
@@ -1309,7 +1335,7 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                 (!currentBundleVersion || bundle.version === currentBundleVersion) &&
                 (!currentBundleType || bundle.bundleType === currentBundleType) &&
                 matchesReleaseFilter(bundle, currentFilter));
-            const reseamBundles = candidates.filter(bundle => /^reseam(?::|$)/i.test(bundle.bundleType ?? ""));
+            const matchesPackage = packageQuery ? packageQueryMatcher(packageQuery) : null;
             if (checkHistory && candidates.length) {
                 const ids = new Set(candidates.filter(bundle => mayHaveInternalPatches(bundle.bundleType))
                     .map(bundle => bundle.id));
@@ -1318,7 +1344,9 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                 const cards = new Map(rows.map(row => [row.id, transformBundle(row)]));
                 allBundles = allBundles.map(bundle => cards.get(bundle.id) ?? bundle);
             }
-            const alias = !packageQuery && reseamBundles.length ? reseamInternalSearchAlias(search) : null;
+            const reseamBundles = !packageQuery && search.includes(" ") ?
+                candidates.filter(bundle => /^reseam(?::|$)/i.test(bundle.bundleType ?? "")) : [];
+            const alias = reseamBundles.length ? reseamInternalSearchAlias(search) : null;
             const queries = search || packageQuery ?
                 [{ q: packageQuery ? "" : search, ids: candidates.map(b => b.id), alias: false }] : [];
             if (alias && alias !== search.toLowerCase())
@@ -1334,12 +1362,14 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                         page_cursor: cursor, include_unverified: true });
                     if (sequence !== searchSequence) return;
                     for (const patch of page.rows) {
-                        if (packageQuery && !packageFilterMatches(patch.packages, packageQuery)) continue;
-                        const transformed = transformPatch(patch);
-                        if (request.alias && !patchDisplayName(transformed).toLowerCase()
-                            .replace(/\s+/g, " ").includes(search.replace(/\s+/g, " "))) continue;
-                        const key = `${patch.bundle_id}:${patch.id ?? patch.legacy_id ?? patch.name}`;
+                        const id = patch.id ?? patch.legacy_id;
+                        const key = JSON.stringify([patch.bundle_id, id ?? patch]);
                         if (seen.has(key)) continue;
+                        if (matchesPackage && !patch.packages.some(pkg =>
+                            matchesPackage(pkg.name, pkg.app_name, pkg.versions, !pkg.versions.length))) continue;
+                        if (request.alias && !patchDisplayName(patch).toLowerCase()
+                            .replace(/\s+/g, " ").includes(normalizedSearch)) continue;
+                        const transformed = transformPatch(patch);
                         seen.add(key);
                         if (!patchMatches.has(patch.bundle_id)) patchMatches.set(patch.bundle_id, []);
                         patchMatches.get(patch.bundle_id).push(transformed);
@@ -1371,13 +1401,13 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         if (currentSourceUrl && bundle.sourceUrl !== currentSourceUrl) return false;
         if (currentBundleVersion && bundle.version !== currentBundleVersion) return false;
         if (currentBundleType && bundle.bundleType !== currentBundleType) return false;
+        if (packageQuery && !patchMatches.has(bundle.id)) return false;
+        if (!search) return true;
         const text = [bundle.sourceUrl, bundle.ownerName, bundle.repoName, bundle.repoDescription,
             bundle.version, bundle.description].filter(Boolean).join(" ").toLowerCase();
-        const patchTextMatches = (patchMatches.get(bundle.id) || []).some(patch =>
+        return text.includes(search) || patchMatches.get(bundle.id)?.some(patch =>
             ((patch.name || "") + " " + (patch.description || "") + " " + patchDisplayName(patch))
-                .toLowerCase().replace(/\s+/g, " ").includes(search.replace(/\s+/g, " ")));
-        return (!search || text.includes(search) || patchTextMatches) &&
-            (!packageQuery || patchMatches.has(bundle.id));
+                .toLowerCase().replace(/\s+/g, " ").includes(normalizedSearch));
     }).map(bundle => patchMatches.has(bundle.id) ?
         { ...bundle, patches: patchMatches.get(bundle.id), filteredPatches: true } : bundle);
     if (!filteredBundles.length) {
@@ -1392,7 +1422,7 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         previousBundles.every((bundle, index) => bundle.id === filteredBundles[index].id)) {
         // Progress-only snapshots keep the same rows. Retain their measurements
         // so refreshing card contents does not move the reader to another row.
-        rowData = buildRows();
+        rowData = buildRows(lastColumns);
         for (const [index, row] of renderedRows) {
             if (row.contains(document.activeElement) || row.querySelector(".card-selected")) continue;
             row.remove();
@@ -1454,7 +1484,7 @@ function renderApp(app, target) {
 function renderStats() {
     const target = statsPanel;
     const historical = historicalCatalogStats(summaries, catalog?.manifest);
-    const stats = catalogStats(summaries);
+    const stats = catalogStats(summaries, currentLatestIds);
 
     if (!target.querySelector(".stat-banner")) {
         const banner = `<div class="stat-card stat-banner">
@@ -1508,6 +1538,8 @@ function renderStats() {
 function animateStatNumber(element, targetValue, duration = 1200) {
     if (!element) return;
     const target = Math.max(0, Number(targetValue) || 0);
+    if (element._statTarget === target) return;
+    element._statTarget = target;
     const start = element._currentValue !== undefined ? element._currentValue : 0;
 
     if (element._animationFrame) {
@@ -1541,14 +1573,16 @@ function animateStatNumber(element, targetValue, duration = 1200) {
         const progress = Math.min(elapsed / duration, 1);
         const ease = 1 - Math.pow(1 - progress, 3);
         const current = Math.round(start + (target - start) * ease);
-        element._currentValue = current;
-        element.textContent = current.toLocaleString();
+        if (element._currentValue !== current) {
+            element._currentValue = current;
+            element.textContent = current.toLocaleString();
+        }
 
         if (progress < 1) {
             element._animationFrame = requestAnimationFrame(step);
         } else {
+            if (current !== target) element.textContent = target.toLocaleString();
             element._currentValue = target;
-            element.textContent = target.toLocaleString();
             element._animationFrame = null;
             element.classList.remove("turning");
             element.classList.add("turn-complete");
@@ -1789,13 +1823,13 @@ function renderMarkdown(text) {
     return DOMPurify.sanitize(marked.parse(text, { breaks: true, gfm: true }));
 }
 
+let cardDateFormat;
 function formatDate(dateString) {
     try {
         if (!dateString) return "";
         const date = new Date(releaseTimestamp(dateString));
         if (Number.isNaN(date.getTime())) return "";
-        const now = new Date();
-        const diffMs = Math.max(0, now - date);
+        const diffMs = Math.max(0, Date.now() - date.getTime());
         const diffMins = Math.floor(diffMs / 60000);
         const diffHours = Math.floor(diffMs / 3600000);
         const diffDays = Math.floor(diffMs / 86400000);
@@ -1809,11 +1843,16 @@ function formatDate(dateString) {
         } else if (diffDays < 7) {
             return `${diffDays} day${diffDays !== 1 ? 's' : ''} ago`;
         } else {
-            return date.toLocaleDateString('en-US', {
+            cardDateFormat ??= new Intl.DateTimeFormat('en-US', {
+                timeZone: 'UTC',
                 year: 'numeric',
                 month: 'short',
                 day: 'numeric'
             });
+            // Read the local calendar day at render time. The cached formatter
+            // only formats those fields, even if the device changed timezones.
+            date.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+            return cardDateFormat.format(date);
         }
     } catch (e) {
         return dateString;

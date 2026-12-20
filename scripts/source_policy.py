@@ -66,18 +66,16 @@ def source_channels(inventory, root):
                 and (legacy_inventory or "disabled" not in settings)
             )
         )
+        if not legacy:
+            settings["patches"] = normalize_source(settings["patches"], root)
+            if integrations:
+                settings["integration"] = normalize_source(settings["integration"], root)
         entries = (
             {name: settings}
             if legacy
             else {
                 f"{name}-{channel}": {
                     **settings,
-                    "patches": normalize_source(settings["patches"], root),
-                    **(
-                        {"integration": normalize_source(settings["integration"], root)}
-                        if settings.get("integration")
-                        else {}
-                    ),
                     "latest": channel == "latest",
                     "prerelease": channel == "dev",
                 }

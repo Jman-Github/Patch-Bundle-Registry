@@ -296,7 +296,8 @@ def preview_handler(root, preview=None, *, live=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--live",
         action="store_true",
         help="Preview UI using live remote catalog data without generating a local database",
@@ -307,7 +308,7 @@ def main():
         help="Fetch cached F-Droid/Google Play names and icons",
     )
     parser.add_argument("--port", type=int, default=8790)
-    parser.add_argument("--prepare-only", action="store_true")
+    mode.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     if args.live:
         preview = None
@@ -315,6 +316,8 @@ def main():
         try:
             preview = prepare_preview(refresh_apps=args.refresh_apps)
         except ValueError as err:
+            if args.prepare_only:
+                parser.error(str(err))
             if not (ROOT / "database/manifest.json").exists():
                 print("Local database snapshot not found; defaulting to live catalog data.")
                 preview = None

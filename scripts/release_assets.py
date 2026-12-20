@@ -180,11 +180,14 @@ def cached_bundle_issue(raw):
 
 def choose_patch_bundle(assets):
     """Prefer the first runnable explicit bundle in provider order, then a JAR."""
-    for extensions in ({".rvp", ".mpp", ".reseam"}, {".jar"}):
-        for asset in assets:
-            if asset_extension(asset) in extensions and not auxiliary_bundle(asset):
-                return asset
-    return None
+    jar = None
+    for asset in assets:
+        extension = asset_extension(asset)
+        if extension in {".rvp", ".mpp", ".reseam"} and not auxiliary_bundle(asset):
+            return asset
+        if extension == ".jar" and jar is None and not auxiliary_bundle(asset):
+            jar = asset
+    return jar
 
 
 def _normalize_path_escape(match):
@@ -228,22 +231,28 @@ def _signed_filename(signature):
 
 def artifact_signature(download, assets, *, paired_by_provider=False):
     """Match a detached signature to the selected patch bundle or integrations APK."""
-    assets = [{"url": item, "name": ""} if isinstance(item, str) else item for item in assets]
-    candidates = [
-        item
-        for item in assets
-        if (extension := asset_extension(item)) == ".apk"
-        or (extension in BUNDLE_TYPES and not auxiliary_bundle(item))
-    ]
-    signatures = [item for item in assets if asset_extension(item) == ".asc"]
-    selected = next((item for item in candidates if item["url"] == download), None)
+    normalized = []
+    signatures = []
+    selected = selected_extension = None
+    candidates = 0
+    for item in assets:
+        if isinstance(item, str):
+            item = {"url": item, "name": ""}
+        extension = asset_extension(item)
+        normalized.append(item)
+        if extension == ".asc":
+            signatures.append(item)
+        elif extension == ".apk" or (extension in BUNDLE_TYPES and not auxiliary_bundle(item)):
+            candidates += 1
+            if selected is None and item["url"] == download:
+                selected, selected_extension = item, extension
     if selected is None:
         return None
-    if paired_by_provider and len(assets) == 2 and len(signatures) == 1:
+    if paired_by_provider and len(normalized) == 2 and len(signatures) == 1:
         # The provider supplied this pair in separate download and signature fields.
         return signatures[0]["url"]
     parsed = urlsplit(download)
-    if PurePosixPath(unquote(parsed.path)).suffix.lower() == asset_extension(selected):
+    if PurePosixPath(unquote(parsed.path)).suffix.lower() == selected_extension:
         exact = parsed._replace(path=parsed.path + ".asc").geturl()
         matches = [item for item in signatures if item["url"] == exact]
         if matches:
@@ -256,12 +265,12 @@ def artifact_signature(download, assets, *, paired_by_provider=False):
             return same_query[0]["url"] if len(same_query) == 1 else None
         if matches:
             # A query can select a sibling attachment, including a non-runnable sources JAR.
-            unique_path = sum(_resource(item["url"]) == path for item in assets) == 1
+            unique_path = sum(_resource(item["url"]) == path for item in normalized) == 1
             return matches[0]["url"] if len(matches) == 1 and unique_path else None
     filename = _filename(selected).lower()
     names = {filename}
     declared = _declared_filename(selected).lower()
-    if declared != filename and PurePosixPath(declared).suffix == asset_extension(selected):
+    if declared != filename and PurePosixPath(declared).suffix == selected_extension:
         path_version = _VERSIONED_STEM.search(PurePosixPath(filename).stem)
         label_version = _VERSIONED_STEM.search(PurePosixPath(declared).stem)
         if not (path_version and label_version) or path_version[1] == label_version[1]:
@@ -277,7 +286,7 @@ def artifact_signature(download, assets, *, paired_by_provider=False):
         matches = [item for item in signatures if _signed_filename(item) in stems]
     if len(matches) == 1:
         signature = matches[0]
-    elif not matches and len(candidates) == 1 and len(signatures) == 1:
+    elif not matches and candidates == 1 and len(signatures) == 1:
         signature = signatures[0]
         signed_name = _signed_filename(signature)
         if PurePosixPath(signed_name).suffix or _VERSIONED_STEM.search(signed_name):
@@ -288,11 +297,12 @@ def artifact_signature(download, assets, *, paired_by_provider=False):
     storage_name = _url_filename(signature).lower()
     if storage_name.endswith(".asc"):
         signed_names.add(storage_name.removesuffix(".asc"))
-    for item in assets:
+    signature_ids = {id(item) for item in signatures} if not full_name_match else set()
+    for item in normalized:
         if item is selected or item is signature:
             continue
         other_names = {_url_filename(item).lower(), _declared_filename(item).lower()}
-        if not full_name_match and asset_extension(item) != ".asc":
+        if not full_name_match and id(item) not in signature_ids:
             other_names |= {PurePosixPath(name).stem for name in other_names}
         if signed_names.intersection(other_names):
             return None

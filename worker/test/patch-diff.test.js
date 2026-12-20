@@ -150,3 +150,11 @@ test("Word differences retain original text and highlight only the words that ch
     ]);
     assert.deepEqual(wordDiff(long, "z ".repeat(500)).map(item => item.kind), ["removed", "added"]);
 });
+
+test("Unpaired patch names skip metadata and keep sorted results", () => {
+    const lone = { name:"Z", get options(){assert.fail("unpaired options");} };
+    const list = [lone,patch("A")];
+    assert.deepEqual(comparePatchLists([],list).added.map(p=>p.name), ["A","Z"]);
+    assert.deepEqual(comparePatchLists(list,[patch("Other")]).removed.map(p=>p.name), ["A","Z"]);
+    assert.equal(list[0],lone);
+});

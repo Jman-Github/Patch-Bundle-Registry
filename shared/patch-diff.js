@@ -60,10 +60,14 @@ function group(patches) {
     for (const patch of patches) {
         const key = keyOf(patch);
         if (!groups.has(key)) groups.set(key, []);
-        const displayedFields = fields(patch);
-        groups.get(key).push({ patch, fields: displayedFields, signature: JSON.stringify(displayedFields) });
+        groups.get(key).push(patch);
     }
     return groups;
+}
+
+function entry(patch) {
+    const displayedFields = fields(patch);
+    return { patch, fields: displayedFields, signature: JSON.stringify(displayedFields) };
 }
 
 function packageTarget(patch) {
@@ -85,8 +89,13 @@ export function comparePatchLists(baseline, current) {
     const before = group(baseline), after = group(current);
     const result = { added: [], removed: [], changed: [] };
     for (const key of new Set([...before.keys(), ...after.keys()])) {
-        const previous = before.get(key) || [];
-        const next = [...(after.get(key) || [])];
+        if (!before.has(key) || !after.has(key)) {
+            for (const patch of before.get(key) || []) result.removed.push(patch);
+            for (const patch of after.get(key) || []) result.added.push(patch);
+            continue;
+        }
+        const previous = before.get(key).map(entry);
+        const next = after.get(key).map(entry);
         const unmatched = previous.filter(item => {
             const index = next.findIndex(candidate => item.signature === candidate.signature);
             if (index < 0) return true;
@@ -99,9 +108,14 @@ export function comparePatchLists(baseline, current) {
                 fields: Object.keys(oldPatch.fields).filter(field => oldPatch.fields[field] !== newPatch.fields[field])
             });
         }
-        if (key && unmatched.length === 1 && next.length === 1 &&
-            (previous.length === 1 || packageTarget(unmatched[0].patch) === packageTarget(next[0].patch))) {
-            changed(unmatched[0], next[0]);
+        if (!unmatched.length && !next.length) continue;
+        if (key && unmatched.length === 1 && next.length === 1) {
+            if (previous.length === 1 || packageTarget(unmatched[0].patch) === packageTarget(next[0].patch)) {
+                changed(unmatched[0], next[0]);
+            } else {
+                result.removed.push(unmatched[0].patch);
+                result.added.push(next[0].patch);
+            }
             continue;
         }
         const removed = new Set(unmatched), added = new Set(next);

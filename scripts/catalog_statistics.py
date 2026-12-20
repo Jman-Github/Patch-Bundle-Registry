@@ -3,16 +3,14 @@
 import math
 
 try:
-    from scripts.postgres_collation import text_key
+    from scripts.postgres_collation import collation_profile, text_key
 except ModuleNotFoundError:
-    from postgres_collation import text_key
+    from postgres_collation import collation_profile, text_key
 
 
 def patch_statistics(rows, bundles, locale="en_US.utf8"):
     # Validate the configured profile even when the catalog is empty.
-    text_key("", locale)
-    profile = locale.lower().replace("-", "").replace("_", "").replace(".", "")
-    binary_locale = profile in {"c", "posix", "cutf8"}
+    binary_locale = collation_profile(locale) == "C"
     columns = [
         "id",
         "catalog_id",
@@ -64,7 +62,7 @@ def patch_statistics(rows, bundles, locale="en_US.utf8"):
         extrema = {}
         if values:
             if all(isinstance(value, str) for value in unique):
-                keyed = ((text_key(value), value) for value in unique)
+                keyed = ((text_key(value, "en_US.utf8"), value) for value in unique)
                 low = high = next(keyed)
                 for entry in keyed:
                     low = min(low, entry)

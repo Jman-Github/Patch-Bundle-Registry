@@ -81,6 +81,66 @@ test("D1 REST and GraphQL page all 237 releases with identical metadata",async()
     id,availability:rest.availability,changelog:rest.changelog,assets:rest.assets});
 });
 
+test("Reused history rows respect the request budget and four read slots",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const {D1Catalog}=await import("../src/d1-catalog.js");
+  for(let i=0;i<6;i++) {
+    const id=String(i).padStart(24,"b");
+    f.add("history_release",id,{id,document_key:id});
+  }
+  const catalog=await new D1Catalog(f.env).initialize();
+  const {data}=await catalog.history();
+  assert.equal(data.length,6);
+  let active=0, peak=0, heads=0;
+  f.env.ARCHIVE.head=async()=>{
+    heads++;peak=Math.max(peak,++active);
+    await new Promise(resolve=>setImmediate(resolve));
+    active--;return {size:0};
+  };
+  const read=row=>catalog.historyDocument(row.id,{},row);
+  const before=catalog.remainingQueries();
+  await Promise.all([...data.slice(0,5),data[0]].map(read));
+  assert.equal(peak,4);
+  assert.equal(catalog.remainingQueries(),before-5);
+  while(catalog.remainingQueries()>0) await catalog.db.prepare(`SELECT ${catalog.remainingQueries()}`).all();
+  await read(data[0]);
+  await assert.rejects(read(data[5]),/database budget/);
+  assert.equal(heads,7);
+});
+
+for (const external of [false,true]) {
+  test(`GraphQL reuses the ${external ? "R2" : "inline"} history row without exposing document keys`,async t=>{
+    const f=d1Fixture();t.after(()=>f.sqlite.close());
+    const id="b".repeat(24), row={id,name:"demo",...(external ? {document_key:"private-key"} : {})};
+    f.add("history_release",id,row);
+    const body=Buffer.from(external ? "stored release" : JSON.stringify(row));
+    const archive=f.env.ARCHIVE, get=archive.get, ranges=[];
+    archive.head=async key=>{assert.equal(key,"objects/private-key");return {size:body.length};};
+    archive.get=async (key,options)=>{
+      if (!options) return get(key);
+      assert.equal(key,"objects/private-key");
+      const {offset,length}=options.range;
+      ranges.push([offset,length]);
+      return {arrayBuffer:async()=>body.subarray(offset,offset+length)};
+    };
+    const fields=`id document(offset:1,limit:5){data next_offset total_bytes} full:document{data}`;
+    for (const root of [`historical_release(id:"${id}"){${fields}}`,
+      // A live root forces the inventory executor instead of the direct D1 plan.
+      `historical_releases(limit:2){data{${fields}}} refresh_jobs(limit:1){id}`]) {
+      f.queryLog.length=0;
+      const result=await f.graph(`{${root}}`);
+      assert.equal(result.errors,undefined);
+      const item=result.data.historical_release ?? result.data.historical_releases.data[0];
+      assert.deepEqual(item.document,{data:body.subarray(1,6).toString("base64"),next_offset:6,total_bytes:body.length});
+      assert.equal(item.full.data,body.toString("base64"));
+      assert.equal(f.queryLog.filter(sql=>sql.includes("catalog_records")).length,1);
+    }
+    assert.deepEqual(ranges,external ? [[1,5],[0,65536],[1,5],[0,65536]] : []);
+    assert.deepEqual(await f.request("/history/releases/"+id),{id,name:"demo"});
+    assert.equal((await f.request(`/history/releases/${id}/document`)).data,body.toString("base64"));
+  });
+}
+
 test("D1 Android discovery and package relations avoid catalog shard reads",async()=>{
   const f=d1Fixture();
   const query=`{bundle(where:{is_latest:{_eq:true},source:{enabled:{_eq:true}}},

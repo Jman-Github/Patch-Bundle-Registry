@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { streamArguments, streamBatch } from "../src/streaming.js";
 import { Catalog } from "../../shared/catalog.js";
 import { createPostgresComparator } from "../../shared/postgres-collation.js";
 import { runGraphQL, schema, subscriptionPayload } from "../src/graphql.js";
@@ -11,6 +12,18 @@ async function evaluate(state, query, cursor, variables) {
   const catalog=await new Catalog(state.env.DATA_BASE_URL,state.env.FETCH).initialize();
   return JSON.parse(JSON.stringify(await runGraphQL(catalog,{query,variables},{subscription:true,cursor})));
 }
+test("stream batches filter and sort all rows before checking the 101st tie",()=>{
+  const selection=streamArguments({batch_size:1,cursor:[{initial_value:{rank:0}}],where:{visible:{_eq:true}}});
+  const rows=Array.from({length:300},(_,id)=>({id,rank:id<199?2:1,visible:id!==199}));
+  const batch=streamBatch(rows,selection);
+  assert.deepEqual(batch.data,rows.slice(200));
+  assert.deepEqual(batch.cursor,[1]);
+  rows[199].visible=true;
+  assert.throws(()=>streamBatch(rows,selection),error=>error.status===422 && /ties exceed 100/.test(error.message));
+  rows.push({id:301,rank:3});
+  assert.throws(()=>streamBatch(rows,selection),/Unsupported filter field: visible/);
+});
+
 test("streaming schema exposes cursor inputs only on subscriptions",()=>{
   const roots=schema.getSubscriptionType().getFields();
   for(const name of ["bundle","patch","source","source_metadata","package","patch_package","refresh_jobs"])

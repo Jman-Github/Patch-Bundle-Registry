@@ -6,7 +6,7 @@
     "test": "node --test worker/test/*.test.js",
     "build:worker": "node scripts/build_worker.mjs",
     "dev:worker": "wrangler dev --config worker/wrangler.jsonc",
-    "deploy:worker": "wrangler deploy --config worker/wrangler.jsonc --env production",
+    "deploy:worker": "node -e \"console.error('Use the reviewed Deploy patch catalog API workflow (.github/workflows/catalog-worker.yml).'); process.exit(1)\"",
     "test:runtime": "node scripts/test_live_worker.mjs",
     "test:runtime:d1": "node scripts/test_d1_worker.mjs",
     "preview": "python scripts/preview_site.py --live"

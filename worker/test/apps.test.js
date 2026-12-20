@@ -204,17 +204,22 @@ test("Apps tab hides irrelevant controls and supports keyboard navigation", asyn
     getElementById:id=>fields[id]??=node(id)}, results:node("results"),
     input:node("search"), viewToggle:node("view-toggle"), calendarToggle:node("calendar-toggle"), packageFilter:node("package-filter"),
     track:node("v-track"), releaseFeed:{...node("release-feed"),replaceChildren(){}},
-    currentTab:"bundles", currentSourceUrl:"", catalog:null,
+    currentTab:"bundles", currentSourceUrl:"", catalog:null, composing:new Set(),
     browsePreferences:{activate(){},read(){return {source:""};}}, saveBrowsePreferences(){}, restoreBrowsePreferences(){},
     detailsBrowser:{close(){}},writeNavigation(){},
     resetBundleSelection(){},clearVirtualizer(){},renderFilteredBundles(){}};
   runInNewContext(code,context);
+  context.composing.add(context.input);
   tabs[1].click();
+  assert.equal(context.composing.size,0);
   assert.equal(context.currentTab,"apps");
   assert.equal(context.calendarToggle.hidden,true);
   assert.equal(fields["bundle-version-field"].hidden,true);
   assert.equal(context.input.attrs["aria-label"],"Search apps");
   assert.equal(tabs[1].attrs["aria-selected"],"true");
+  for (const modifier of ["altKey","ctrlKey","metaKey","shiftKey","isComposing"]) {
+    tabs[1].handlers.keydown({key:"ArrowLeft",[modifier]:true,preventDefault(){assert.fail(modifier);}});
+  }
   tabs[1].handlers.keydown({key:"ArrowLeft",preventDefault(){}});
   assert.equal(context.currentTab,"bundles");
   assert.equal(fields["bundle-version-field"].hidden,false);
@@ -410,4 +415,12 @@ test("Patch display preserves options and distinguishes universal from empty res
   assert.deepEqual(patch.dependencies,["Core"]);
   assert.equal(patch.universal,false);
   assert.equal(patch.options,options);
+});
+
+test("App version search folds the query once across all references", () => {
+  let folds = 0;
+  const appVersion = {toLowerCase(){folds++;return "3";}};
+  const result = filterApps([{...info,bundles:refs}], [{id:stable},{id:dev}], {appVersion});
+  assert.deepEqual(result[0].versions,["3.0"]);
+  assert.equal(folds,1);
 });

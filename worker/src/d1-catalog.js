@@ -227,6 +227,8 @@ export async function readCatalogDocument(object, generation) {
 }
 
 export class D1Catalog extends Catalog {
+  #releaseRows;
+  #readSavedDocument;
   constructor(env, {cacheDocuments = false, bookmark = "first-primary"} = {}) {
     super("https://catalog.invalid/", fetch);
     this.env = env;
@@ -266,17 +268,29 @@ export class D1Catalog extends Catalog {
     // only when a binding call can start. A batch takes one slot.
     const waiting = [];
     let activeReads = 0;
-    async function dispatch(read, options) {
+    async function withReadSlot(read) {
       if (activeReads < 4) activeReads++;
       else await new Promise(resolve => waiting.push(resolve));
       try {
-        return await guardD1Read(db, read, options);
+        return await read();
       } finally {
         const next = waiting.shift();
         if (next) next(); // Transfer the slot directly to the oldest waiter.
         else activeReads--;
       }
     }
+    const dispatch = (read,options) => withReadSlot(() => guardD1Read(db,read,options));
+    // Preserve the budget of the displaced, request-cached lookup. Archive
+    // failures must never count against the D1 circuit breaker.
+    let documents;
+    this.#readSavedDocument = (row,offset,limit) => {
+      if (!(documents ??= new Set()).has(row.id)) {
+        if (remainingQueries < 1) throw new CatalogError("Query exceeds database budget",422);
+        remainingQueries--;
+        documents.add(row.id);
+      }
+      return withReadSlot(() => this.#documentRange(row,offset,limit));
+    };
     // Only group independent reads. Charge both statements before dispatch and
     // share their results with ordinary all() calls in this request.
     this.readPair = (queries, binding) => {
@@ -1509,12 +1523,17 @@ export class D1Catalog extends Catalog {
     }
     return result;
   }
-  async historyDocument(id, args = {}) {
+  async historyDocument(id, args = {}, source) {
     const offset = Number(args.offset ?? 0), limit = Number(args.limit ?? 65536);
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) ||
         limit < 1 || limit > 65536) throw new CatalogError("Invalid document byte range");
+    const saved = this.#releaseRows?.get(source);
+    if (saved && saved.id === id) return this.#readSavedDocument(saved,offset,limit);
     const row = (await this.rows("history_release",{where:{id:{_eq:id}},limit:1}))[0];
     if (!row) throw new CatalogError("Release not found",404);
+    return this.#documentRange(row,offset,limit);
+  }
+  async #documentRange(row,offset,limit) {
     let bytes, total;
     if (row.document_key) {
       const key = "objects/"+row.document_key;
@@ -1528,9 +1547,8 @@ export class D1Catalog extends Catalog {
         bytes = new Uint8Array(await readArchive(object,"arrayBuffer"));
       }
     } else {
-      delete row.__kind;
-      delete row.__archived;
-      const body = new TextEncoder().encode(JSON.stringify(row));
+      const {__kind,__archived,...inline} = row;
+      const body = new TextEncoder().encode(JSON.stringify(inline));
       bytes = body.slice(offset,offset+limit);
       total = body.length;
     }
@@ -1588,7 +1606,12 @@ export class D1Catalog extends Catalog {
     const result = (await this.db.prepare(query).bind(...bindings, limit + 1).all()).results;
     const rows = result.map(item => JSON.parse(item.data));
     const more = rows.length > limit;
-    const data = rows.slice(0,limit).map(row=>{ const {document_key,...publicRow}=row; return publicRow; });
+    const data = rows.slice(0,limit).map(row=>{
+      const {document_key,...publicRow} = row;
+      // Only the original result object can recover its private archive key.
+      (this.#releaseRows ??= new WeakMap()).set(publicRow,row);
+      return publicRow;
+    });
     const last = data.at(-1);
     return {data, generation:this.manifest.generation, next_cursor:more ?
       btoa(JSON.stringify([this.manifest.generation,result[limit-1].sort_date,last.id])) : null};
@@ -1927,7 +1950,7 @@ export class D1Catalog extends Catalog {
             !String(info.returnType).includes("[") ? rows[0] ?? null : rows;
         }
         if (info.parentType.name === "historical_release" && info.fieldName === "document")
-          return this.historyDocument(source.id,args);
+          return this.historyDocument(source.id,args,source);
         if (source?.__kind === "patch" && !source.__archived && info.fieldName === "compatiblePackages")
           return this.patchCompatibility(source, chargeShards);
         if (source?.__kind === "bundle" && imageColumn(info.fieldName)) {

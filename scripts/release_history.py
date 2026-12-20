@@ -328,57 +328,56 @@ def save_history(root, inventory, release_sets):
             ):
                 continue
             assets = release_assets(release)
-            selected = choose_patch_bundle(assets)
-            if selected:
-                observations[url][str(release["tag_name"])] = release_is_prerelease(
-                    release
-                )
-            for asset in [selected] if selected else []:
-                extension = asset_extension(asset)
-                download = asset["url"]
-                version = str(release["tag_name"])
-                published[version] = {
-                    "url": download, "prerelease": release_is_prerelease(release),
-                    "provider_digest": asset.get("provider_digest"),
-                    "bundle_type": BUNDLE_TYPES[extension],
-                }
-                identity = history_identity(source, version, download)
-                key = f"history-{identity}-stable"
-                folder = directory / f"history-{identity}-patch-bundles"
-                path = folder / f"{key}-patches-bundle.json"
-                if key not in previous and (version, download) in legacy_paths:
-                    path = legacy_paths[version, download]
-                    key = path.name.removesuffix("-patches-bundle.json")
-                signature = artifact_signature(
-                    download, assets, paired_by_provider=url == REVANCED_SOURCE.lower()
-                )
-                raw = {
-                    "created_at": release_date(release),
-                    "provider_digest": asset.get("provider_digest"),
-                    "description": (
-                        reseam_notes_for_tag(release).get("description")
-                        or publisher_release_notes(release) or ""
-                    ),
-                    "download_url": download,
-                    "bundle_type": BUNDLE_TYPES[extension],
-                    "signature_download_url": signature,
-                    "version": version,
-                    "is_prerelease": release_is_prerelease(release),
-                }
-                if page_url := release_page_url(release):
-                    raw["release_url"] = page_url
-                if extension == ".jar":
-                    raw = {**raw, "patches": {"version": version, "url": download}}
-                    del raw["download_url"]  # Legacy extraction needs only the patches JAR.
-                atomic_write(path, (json.dumps(raw, indent=2) + "\n").encode())
-                registry[key] = {
-                    "patches": source,
-                    "historical": True,
-                    "alias": base,
-                    "cache_path": path.relative_to(root).as_posix(),
-                    "prerelease": raw["is_prerelease"],
-                    "is_latest": previous.get(key, {}).get("is_latest", False),
-                }
+            asset = choose_patch_bundle(assets)
+            if not asset:
+                continue
+            prerelease = release_is_prerelease(release)
+            version = str(release["tag_name"])
+            observations[url][version] = prerelease
+            extension = asset_extension(asset)
+            download = asset["url"]
+            published[version] = {
+                "url": download, "prerelease": prerelease,
+                "provider_digest": asset.get("provider_digest"),
+                "bundle_type": BUNDLE_TYPES[extension],
+            }
+            identity = history_identity(source, version, download)
+            key = f"history-{identity}-stable"
+            folder = directory / f"history-{identity}-patch-bundles"
+            path = folder / f"{key}-patches-bundle.json"
+            if key not in previous and (version, download) in legacy_paths:
+                path = legacy_paths[version, download]
+                key = path.name.removesuffix("-patches-bundle.json")
+            signature = artifact_signature(
+                download, assets, paired_by_provider=url == REVANCED_SOURCE.lower()
+            )
+            raw = {
+                "created_at": release_date(release),
+                "provider_digest": asset.get("provider_digest"),
+                "description": (
+                    reseam_notes_for_tag(release).get("description")
+                    or publisher_release_notes(release) or ""
+                ),
+                "download_url": download,
+                "bundle_type": BUNDLE_TYPES[extension],
+                "signature_download_url": signature,
+                "version": version,
+                "is_prerelease": prerelease,
+            }
+            if page_url := release_page_url(release):
+                raw["release_url"] = page_url
+            if extension == ".jar":
+                raw = {**raw, "patches": {"version": version, "url": download}}
+                del raw["download_url"]  # Legacy extraction needs only the patches JAR.
+            atomic_write(path, (json.dumps(raw, indent=2) + "\n").encode())
+            registry[key] = {
+                "patches": source,
+                "historical": True,
+                "alias": base,
+                "cache_path": path.relative_to(root).as_posix(),
+                "prerelease": raw["is_prerelease"],
+                "is_latest": previous.get(key, {}).get("is_latest", False),
+            }
         retire_channel_inputs(root, entries, published)
     observations = {
         source: versions for source, versions in observations.items() if source in channels

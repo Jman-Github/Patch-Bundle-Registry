@@ -1,6 +1,6 @@
 import test from "node:test";
 import { importFormatAction } from "../../shared/actions.js";
-import { bundleImages, bundleImportPath, reseamNativeImportPath } from "../../shared/catalog.js";
+import { bundleImages, bundleImportPath, releaseTimestamp, reseamNativeImportPath } from "../../shared/catalog.js";
 import assert from "node:assert/strict";
 import {
   latestReleaseIds, catalogStats, historicalCatalogStats, patchMatchesSearch, repositoryNames, matchesReleaseFilter, countLabel
@@ -269,4 +269,107 @@ test("GraphiQL preview sends HTTP to the preview proxy but subscriptions to the 
   const fetcher = runInNewContext(code + "fetcher", {config, URL, GraphiQL:{createFetcher:options => options}});
   assert.equal(fetcher.url, "http://localhost:8790/v1/graphql");
   assert.equal(fetcher.subscriptionUrl, "wss://api.test/v1/graphql");
+});
+
+test("Latest stats reuse selected ids and compare each contender once", () => {
+  let reads = 0;
+  const rows = ["2026-02-01", "2026-01-01"].map(date => ({
+    source_id:"a", id:date, is_latest:true, get created_at(){ reads++; return date; }, patch_count:2
+  }));
+  const latest = latestReleaseIds(rows);
+  assert.deepEqual(catalogStats(rows, latest)["All bundles"], {bundles:1,patches:2});
+  assert.equal(reads,2);
+});
+
+test("Pickers build no cards and a displayed card resolves images once", () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  let images = 0;
+  const summaries = ["old", "new"].map(id => ({id,version:id,source:{url:"https://example.test/team/video"}}));
+  const context = {URL,summaries,sourceVersions:summaries,currentSourceUrl:"",currentBundleVersion:"",
+    currentBundleType:"",currentFilter:"latest",currentLatestIds:new Set(["new"]),matchesReleaseFilter,
+    sourceFilter:{replaceChildren(...options){this.options=options;}},bundleVersionFilter:{replaceChildren(...options){this.options=options;}},
+    versionPicker:{sync(){}},syncSourceFilter(){},Option:function(label,value){Object.assign(this,{label,value});},
+    sourceName:()=>"team/video",bundleImages(row){images++;return bundleImages(row);}};
+  runInNewContext(source.slice(source.indexOf("function sourceOptionLabel("),source.indexOf("async function renderReleaseFeed(")),context);
+  context.populateSourceOptions();
+  context.populateVersionOptions();
+  assert.deepEqual(context.sourceFilter.options.map(o=>o.label),["All sources","team / video"]);
+  assert.deepEqual(context.bundleVersionFilter.options.map(o=>o.value),["","new"]);
+  assert.equal(images,0);
+  context.transformBundle(summaries[1]);
+  assert.equal(images,1);
+});
+
+test("Empty patch searches skip patch text", () => {
+  assert(patchMatchesSearch({get name(){assert.fail("idle text read");}},"  "));
+});
+
+test("Browse skips idle text, prepares one package matcher and deduplicates only accepted rows", async () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const {packageQueryMatcher} = await import("../../shared/catalog.js");
+  let transformed=0, prepared=0, text=0;
+  const row = {bundle_id:"bundle",id:"a",packages:[{name:"com.video",versions:["1"]}]};
+  const context = {currentTab:"bundles",currentSearchQuery:"",currentPackageFilter:"",currentSourceUrl:"",
+    currentBundleVersion:"",currentBundleType:"",currentFilter:"all",searchSequence:0,filteredBundles:[],
+    allBundles:[{id:"bundle",description:{toString(){text++;return "text";}}}],status:{},resetFilters:{},searchRetry:{},
+    saveBrowsePreferences(){},setupVirtualizer(){},resetResultsScroll(){},updateStatus(){},matchesReleaseFilter,
+    packageQueryMatcher(q){prepared++;return packageQueryMatcher(q);},
+    transformPatch(p){transformed++;return p;},
+    catalog:{patchRows:async()=>({rows:[{...row,packages:[]},row,row,{...row,id:"b"}],next_cursor:null})}};
+  runInNewContext(source.slice(source.indexOf("async function renderFilteredBundles("),source.indexOf("function renderFilteredApps(")),context);
+  await context.renderFilteredBundles();
+  assert.equal(text,0);
+  context.currentPackageFilter="com.video@1";
+  await context.renderFilteredBundles();
+  assert.deepEqual(Array.from(context.filteredBundles[0].patches,p=>p.id),["a","b"]);
+  assert.equal(prepared,1);
+  assert.equal(transformed,2);
+  assert.equal(text,0);
+});
+
+test("Grid setup reads width once and uses the same column count for row grouping", () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  let widths = 0;
+  const context = {ROW_GAP:16,MIN_COLUMN_WIDTH:380,window:{scrollY:0},
+    results:{classList:{contains:()=>true},get clientWidth(){widths++;return 800;}},
+    track:{replaceChildren(){},getBoundingClientRect:()=>({top:0})},
+    Virtualizer:class { _willUpdate(){} getVirtualItems(){return [];} getTotalSize(){return 0;} measureElement(){} },
+    measureElement(){},observeWindowRect(){},observeWindowOffset(){},windowScroll(){}};
+  context.track.style={};
+  runInNewContext(source.slice(source.indexOf("let filteredBundles ="),source.indexOf("const browsePreferences =")) +
+    "filteredBundles=[1,2,3];setupVirtualizer();this.rows=rowData;",context);
+  assert.equal(widths,1);
+  assert.deepEqual(Array.from(context.rows,row=>Array.from(row)),[[1,2],[3]]);
+});
+
+test("Release dates follow timezone changes without reloading the page", () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const context = {releaseTimestamp};
+  runInNewContext(source.slice(source.indexOf("let cardDateFormat;")),context);
+  const original = process.env.TZ;
+  try {
+    const midnight = "2020-01-01T00:15:00Z";
+    process.env.TZ = "UTC";
+    assert.equal(context.formatDate(midnight),"Jan 1, 2020");
+    process.env.TZ = "America/New_York";
+    assert.equal(context.formatDate(midnight),"Dec 31, 2019");
+    process.env.TZ = "Asia/Tokyo";
+    assert.equal(context.formatDate("2020-02-28T18:30:00Z"),"Feb 29, 2020");
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
+
+test("Repeated statistic updates keep one animation and skip unchanged rounded values", () => {
+  const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
+  const frames = [], writes = [];
+  const element = {classList:{add(){},remove(){}},set textContent(text){writes.push(text);}};
+  const context = {requestAnimationFrame(fn){return frames.push(fn);},performance:{now:()=>0},setTimeout(){}};
+  runInNewContext(source.slice(source.indexOf("function animateStatNumber("),source.indexOf("function updateStatus(")),context);
+  context.animateStatNumber(element,1);
+  context.animateStatNumber(element,1);
+  assert.equal(frames.length,1);
+  for (const time of [0,1,1200]) frames.shift()(time);
+  assert.deepEqual(writes,["0","1"]);
 });

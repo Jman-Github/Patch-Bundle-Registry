@@ -133,8 +133,7 @@ export class ApiCatalog extends Catalog {
     this.histories = new Map();
   }
   async bundlePages(source = null, ids = null) {
-    const rows = [];
-    let offset = 0, limit = 100;
+    let limit = 100;
     const read = async (start, size, partial = false) => {
       const params = new URLSearchParams({limit:String(size),offset:String(start),
         generation:this.manifest.generation});
@@ -147,7 +146,8 @@ export class ApiCatalog extends Catalog {
         const first = await read(start,left);
         if (first.data.length < left) return first;
         const second = await read(start+left,size-left);
-        return {...first,data:[...first.data,...second.data]};
+        first.data.push(...second.data);
+        return first;
       }
       if (!response.ok) {
         const error = new CatalogError("Catalog changed or unavailable; reload the page",response.status);
@@ -167,9 +167,9 @@ export class ApiCatalog extends Catalog {
     }
     const first = await read(0,limit,true);
     limit = first.pageLimit;
-    if (Number.isSafeInteger(first.total) && first.total >= first.data.length) {
-      const pages = new Map([[0,first.data]]);
-      let next = first.data.length;
+    const rows = first.data;
+    if (Number.isSafeInteger(first.total) && first.total >= rows.length) {
+      let next = rows.length;
       if (!next && first.total) throw new CatalogError("Invalid bundle pagination response",502);
       let failed = false;
       const worker = async () => {
@@ -180,16 +180,16 @@ export class ApiCatalog extends Catalog {
             const page = await read(start,size);
             if (page.total !== first.total || page.data.length !== size)
               throw new CatalogError("Invalid bundle pagination response",502);
-            pages.set(start,page.data);
+            // Each worker owns a disjoint range, regardless of completion order.
+            for (let i=0; i<size; i++) rows[start+i] = page.data[i];
           } catch (error) { failed = true;throw error; }
         }
       };
       await Promise.all(Array.from({length:Math.min(3,Math.ceil((first.total-next)/limit))},worker));
-      return [...pages].sort((a,b)=>a[0]-b[0]).flatMap(([,data])=>data);
+      return rows;
     }
-    rows.push(...first.data);
-    if (first.data.length < limit) return rows;
-    offset = first.data.length;
+    if (rows.length < limit) return rows;
+    let offset = rows.length;
     // Older API deployments do not expose a total; retain sequential pagination.
     while (true) {
       const params = new URLSearchParams({limit:String(limit),offset:String(offset),
@@ -290,7 +290,10 @@ export class ApiCatalog extends Catalog {
   }
   async bundles({sources = []} = {}) {
     if (!this.bootstrap) this.bootstrap = this.bundlePages().then(rows=>{
-      this.bundleRows = [...new Map([...rows,...this.bundleRows].map(row=>[row.id,row])).values()];
+      const merged = new Map();
+      for (const row of rows) merged.set(row.id,row);
+      for (const row of this.bundleRows) merged.set(row.id,row);
+      this.bundleRows = [...merged.values()];
     }).catch(error=>{this.bootstrap = null;throw error;});
     await this.bootstrap;
     for (const source of new Set(sources)) await this.historyBundles(source);
@@ -308,8 +311,11 @@ export class ApiCatalog extends Catalog {
   }
   async comparisonCounts(ids) {
     // D1 history can include releases absent from the static snapshot.
-    return new Map(this.bundleRows.filter(row => ids.has(row.id))
-      .map(row => [row.id, row.comparison_patch_count ?? row.patch_count]));
+    const counts = new Map();
+    for (const row of this.bundleRows) {
+      if (ids.has(row.id)) counts.set(row.id, row.comparison_patch_count ?? row.patch_count);
+    }
+    return counts;
   }
   async historyBundles(source) {
     if (!this.histories.has(source)) this.histories.set(source,(async()=>{

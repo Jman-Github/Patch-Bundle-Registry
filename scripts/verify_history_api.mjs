@@ -87,14 +87,19 @@ export async function verifyHistoryApi(base,source=null,fetcher=fetch,expectedGe
       ids.add(row.id);if(row.is_prerelease)prereleases++;
       if(row.metadata_document_url && (mode==="full" || documents<2)) {
         documents++;
-        let offset=0,chunks=0;
+        let offset=0,chunks=0,totalBytes;
         do {
           const chunk=await json("/history/releases/"+row.id+"/document?offset="+offset);
           const data=await graph('query($id:String!,$offset:Int!){historical_release(id:$id){document(offset:$offset){encoding data total_bytes next_offset}}}',{id:row.id,offset},"release document id="+row.id+" offset="+offset);
           assert.deepEqual(data.historical_release.document,chunk);
           assert.equal(chunk.encoding,"base64");
           const length=Buffer.from(chunk.data,"base64").length;
-          assert.ok(chunk.next_offset===null || chunk.next_offset>offset,"Document pagination made no progress");
+          assert.ok(Number.isSafeInteger(chunk.total_bytes) && chunk.total_bytes>=0,"Document size invalid");
+          totalBytes??=chunk.total_bytes;
+          assert.equal(chunk.total_bytes,totalBytes,"Document size changed during pagination");
+          const end=offset+length;
+          assert.ok(end<=totalBytes,"Document length exceeds advertised size");
+          assert.equal(chunk.next_offset,end===totalBytes?null:end,"Document offset mismatch");
           assert.ok(length>0 || chunk.total_bytes===0,"Empty document page");
           documentChunks++;chunks++;offset=chunk.next_offset;
         } while(offset!==null && (mode==="full" || chunks<2));

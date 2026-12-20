@@ -2,9 +2,75 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {runInNewContext} from "node:vm";
+import {Catalog, filterResult, selectRows} from "../../shared/catalog.js";
 import {ApiCatalog} from "../../shared/api-catalog.js";
 import {patchMatchesSearch,patchDisplayName,reseamInternalSearchAlias} from "../../shared/site.js";
 import {d1Fixture} from "./d1-fixture.js";
+
+test("Catalog selection keeps nested date, null, distinct and filter semantics",()=>{
+  const rows=Object.freeze([
+    {id:4, job:{started_at:"2026-01-01T02:00:00+03:00"}, name:"a"},
+    {id:3, job:null, name:"b"},
+    {id:2, job:{started_at:"2026-01-01T00:00:00Z"}, name:"a"},
+    {id:1, job:{started_at:null}, name:"c"}
+  ]);
+  const order_by=[{job:{started_at:"desc_nulls_last"}},{id:"desc"}];
+  const page=selectRows(rows,{order_by, distinct_on:["name"],offset:1,limit:2});
+  assert.deepEqual(page,{data:[rows[1],rows[3]],offset:1,limit:2,total:3});
+  assert.deepEqual(selectRows(rows,{order_by}).data.map(row=>row.id),[2,4,3,1]);
+  const text=rows.map(row=>({...row,job:{...row.job,__kind:"bundle"}}));
+  assert.deepEqual(selectRows(text,{order_by}).data.map(row=>row.id),[4,2,3,1]);
+  assert.equal(filterResult(rows[0],{job:{started_at:{_in:["2025-12-31T23:00:00Z"]}}}),true);
+  assert.equal(filterResult({started_at:"bad"},{started_at:{_eq:"bad"}}),true);
+  assert.throws(()=>selectRows([],{order_by:{id:"bad"}}),/Invalid order direction/);
+  assert.throws(()=>selectRows(rows,{where:false}),/Invalid or excessively nested filter/);
+});
+
+test("Unicode search intersects postings without reordering cached shards",async()=>{
+  const catalog=new Catalog("https://catalog.test");
+  const q="😀abc", pages=Object.freeze(["b","a","c"]);
+  const files={"search-unicode-v2/0-0.json":{},"search-unicode-v2/0-1.json":{"😀ab":["c","a","b"]},
+    "search-unicode-v2/1-2.json":{abc:["a","b"]}};
+  for (const page of pages) files[page]=Object.freeze([1,2].map(i=>({id:page+i,bundle_id:"x",
+    metadata_status:"verified",name:q,packages:[]})));
+  catalog.manifest={files};
+  catalog.patchIndex=async()=>({pages});
+  catalog.file=async name=>files[name];
+  for (const reverse_pages of [true,false]) {
+    const result=await catalog.patchRows({q,reverse_pages,bundle_rows:[{id:"x"}]});
+    assert.equal(result.candidate_pages,2);
+    assert.deepEqual(result.rows.map(row=>row.id),reverse_pages?["a2","a1","b2","b1"]:["b1","b2","a1","a2"]);
+  }
+});
+
+test("Scoped search honors both a bundle ID and a bundle list",async()=>{
+  const catalog=new Catalog("https://catalog.test");
+  catalog.manifest={files:{"patch-bundle-index.json":{}}};
+  const index={a:["first","shared"],b:["shared","last"]};
+  catalog.file=async name=>name==="patch-bundle-index.json" ? index :
+    ["a","b"].map(bundle_id=>({bundle_id,name,metadata_status:"verified",packages:[]}));
+  const args={bundle_rows:[{id:"a"},{id:"b"}],bundle_id:"a"};
+  assert.equal((await catalog.patchRows(args)).candidate_pages,2);
+  const result=await catalog.patchRows({...args,bundle_ids:["a","b"]});
+  assert.deepEqual(result.rows.map(row=>row.name),["first","shared"]);
+  const disjoint=await catalog.patchRows({...args,bundle_ids:["b"]});
+  assert.equal(disjoint.candidate_pages,1);
+  assert.deepEqual(disjoint.rows,[]);
+});
+
+test("Parallel pages start at the actual first page length and keep comparison overrides",async()=>{
+  const api=new ApiCatalog("https://api.test");
+  api.manifest={generation:"a".repeat(24)};
+  api.fetcher=async input=>{
+    const params=new URL(input).searchParams, offset=Number(params.get("offset"));
+    const length=offset ? Number(params.get("limit")) : 7;
+    if (offset===7) await new Promise(resolve=>setImmediate(resolve));
+    return Response.json({total:109,data:Array.from({length},(_,i)=>({id:offset+i,patch_count:5,
+      comparison_patch_count:i===0?0:null}))});
+  };
+  assert.deepEqual((await api.bundles()).map(row=>row.id),Array.from({length:109},(_,i)=>i));
+  assert.deepEqual(await api.comparisonCounts(new Set([7,8,107,109])),new Map([[7,0],[8,5],[107,0]]));
+});
 
 test("Bundle summaries omit repeated inventories and load full changelogs on demand",async()=>{
   const f=d1Fixture();

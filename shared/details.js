@@ -37,11 +37,17 @@ export function groupBundlePatches(patches, apps = []) {
 }
 
 export function filterPatchGroups(groups, query, matches) {
+    const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (!terms.length) return groups.filter(group => group.patches.length);
+    const results = new Map();
+    function matchesPatch(patch) {
+        if (!results.has(patch)) results.set(patch, matches(patch, query, terms));
+        return results.get(patch);
+    }
     return groups.flatMap(group => {
         const label = (group.app_name + " " + group.package_name).toLowerCase();
-        const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
         const patches = terms.every(term => label.includes(term)) ? group.patches :
-            group.patches.filter(patch => matches(patch, query));
+            group.patches.filter(matchesPatch);
         return patches.length ? [{ ...group, patches }] : [];
     });
 }

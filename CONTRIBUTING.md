@@ -50,8 +50,16 @@ From the repository root, run `python scripts/preview_site.py --live` and open <
 
 To test against a local catalog snapshot, run `python scripts/preview_site.py`. With a snapshot in `database/`, this builds a separate catalog in `internal/site-preview` using your current configuration. It uses live data if a local snapshot is unavailable. Add `--refresh-apps` in local snapshot mode to fetch fresh F-Droid and Google Play names and icons.
 
+## Validate bundle JSON
+
+Run `python scripts/validate_json.py` to check both schemas and their example payloads, even on a fresh checkout. The script also checks cached files ending in `-patches-bundle.json` or `-patches-list.json` and reports other JSON files separately. Pass individual file paths to limit the artifact checks.
+
 ## Validate API changes
 
 Preserve existing REST and GraphQL fields, numeric IDs, manager import URLs, and upstream attribution. Changes to historical queries should include pagination coverage beyond 100 records and preserve original changelogs and asset metadata.
 
 Run `npm test` for API and compatibility tests. For Worker changes, also run `npm run build:worker`, `npm run test:runtime` and `npm run test:runtime:d1`. The runtime checks run locally without cloud credentials. Include the relevant results with your pull request.
+
+## Deploy the Worker
+
+Use the [Deploy patch catalog API workflow](.github/workflows/catalog-worker.yml) for reviewed changes on `bundles`. `npm run deploy:worker` exits without deploying because the checked-in Wrangler file lacks the generated backend bindings. Verify staging first with its separate Access configuration. Production D1 requires `ACTIVATE` and a ready catalog. Both targets check that `/health` returns `ok: true` and a 24-character lowercase hexadecimal generation.

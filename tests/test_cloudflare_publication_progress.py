@@ -520,7 +520,7 @@ def test_d1_diff_releases_patch_rows_as_writes_accumulate(tmp_path, monkeypatch)
     monkeypatch.setattr(cloud, "ROOT", tmp_path)
     catalog(tmp_path)
     filter_records = cloud.filter_records
-    storage_row = memory.storage_row
+    prepare_row = memory._prepare_row
     patches = []
 
     class TrackedPatch(dict):
@@ -534,13 +534,13 @@ def test_d1_diff_releases_patch_rows_as_writes_accumulate(tmp_path, monkeypatch)
                 patches.append(weakref.ref(records[key]))
         return records
 
-    def serialize(kind, row, known):
+    def serialize(kind, row, known, **kwargs):
         if kind == "source":  # Patch writes have already been queued in this generation.
             assert patches and all(ref() is None for ref in patches)
-        return storage_row(kind, row, known)
+        return prepare_row(kind, row, known, **kwargs)
 
     monkeypatch.setattr(cloud, "filter_records", track)
-    monkeypatch.setattr(memory, "storage_row", serialize)
+    monkeypatch.setattr(memory, "_prepare_row", serialize)
     memory.publish()
     assert memory.active() is not None
 

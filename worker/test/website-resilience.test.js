@@ -265,6 +265,31 @@ test("Website parses case-insensitive HTTP-date Retry-After values", {timeout:50
   }
 });
 
+test("Website backs off on repeated HTTP-date manifest hints instead of using base delays", {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.UTC(2026,0,1,0,0,0,500)});
+  t.mock.method(Math,"random",()=>0);
+  const generation="a".repeat(24), paths=[];
+  t.mock.method(globalThis,"fetch",async input=>{
+    paths.push(new URL(input).pathname);
+    if (paths.length<=3) return new Response(null,{status:503,
+      headers:{"Retry-After":new Date(Date.now()+2000).toUTCString()}});
+    return Response.json({schema_version:1,generation,snapshot:"snapshots/"+generation,files:{}});
+  });
+  const loading=new ApiCatalog("https://api.test").initialize();
+  loading.catch(()=>{});
+  await flushTimers();
+  for (const [i,delay] of [2000,4000,8000].entries()) {
+    t.mock.timers.tick(delay-1);
+    await flushTimers();
+    assert.equal(paths.length,i+1);
+    t.mock.timers.tick(1);
+    await flushTimers();
+    assert.equal(paths.length,i+2);
+  }
+  assert.deepEqual(paths,Array(4).fill("/catalog/data/manifest.json"));
+  assert.equal((await loading).manifest.generation,generation);
+});
+
 test("Website classifies HTTP-date Retry-After by whole-second resolution", {timeout:5000}, async t => {
   const start = Date.UTC(2026,0,1,0,0,0,500);
   t.mock.timers.enable({ apis:["Date", "setTimeout"], now:start });

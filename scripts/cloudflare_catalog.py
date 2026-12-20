@@ -63,6 +63,7 @@ from scripts.source_cleanup import clean_inputs, clean_snapshots, configured_sou
 from scripts.source_policy import disabled_sources, source_channels
 
 ROOT = Path(__file__).resolve().parents[1]
+INLINE_RECORD_BYTES = 1_500_000
 D1_CLEANUP_BATCH_SIZE = 1000
 D1_CLEANUP_SCAN_SIZE = 10_000
 D1_WRITE_BATCH_SIZE = 1000
@@ -1814,6 +1815,7 @@ class Cloud:
         ]
         with self.phase("diff_d1_records"):
             pending_rows = []
+            record_objects = set()
             expired = []
             record_count = len(records)
             writes = 0
@@ -1829,13 +1831,12 @@ class Cloud:
                 if row is None:
                     expired.append((kind, key))
                     continue
-                digest = record_hash(row)
-                if old is not None and record_hash(old) == digest:
+                prepared = self._prepare_row(
+                    kind, row, known, old=old, record_objects=record_objects,
+                )
+                if prepared is None:
                     continue
-                body = self.storage_row(kind, row, known)
-                if len(body.encode()) > 1_900_000:
-                    raise ValueError("Record exceeds D1 row budget; publication refused")
-                pending_rows.append((kind, key, seq, body, digest))
+                pending_rows.append((kind, key, seq, *prepared))
                 writes += 1
                 changed_kinds[kind] += 1
                 if old is not None and {k: v for k, v in old.items() if k not in volatile} == {
@@ -1861,17 +1862,7 @@ class Cloud:
                 **compact_file_index(files, manifest),
                 "record_blocks": record_blocks,
                 "record_block_encoding": "gzip",
-                "record_objects": sorted(
-                    {
-                        hashlib.sha256(body).hexdigest()
-                        for body in (
-                            encode(item["data"])
-                            for item in history_records
-                            if item["kind"] == "history_release"
-                        )
-                        if len(body) > 1_500_000
-                    }
-                ),
+                "record_objects": sorted(record_objects),
                 "ids": self.blob((ROOT / "database/ids.json").read_bytes(), known),
                 "complete": require_complete and inventory_complete,
                 "source_purge_pending": bool(removed)
@@ -2272,8 +2263,8 @@ class Cloud:
         for row in self.iter_records(document):
             if row["kind"] == "app":
                 retained_packages.add(row["key"])
-            if row["kind"] == "history_release" and len(encode(row["data"])) > 1_500_000:
-                retained.add("objects/" + hashlib.sha256(encode(row["data"])).hexdigest())
+            if row["kind"] == "history_release":
+                self._collect_external(row["data"], retained, prefix="objects/")
         # A checkpoint written before removal must never restore deleted content.
         clean_inputs(ROOT)
         clean_snapshots(ROOT, retained_packages=retained_packages)
@@ -2422,9 +2413,7 @@ class Cloud:
                 seen.add(identity)
                 if row["kind"] != "history_release":
                     continue
-                body = encode(row["data"])
-                if len(body) > 1_500_000:
-                    external.add(hashlib.sha256(body).hexdigest())
+                self._collect_external(row["data"], external)
             if len(seen) != document["record_count"]:
                 raise ValueError("Snapshot record count or identity mismatch")
             if "record_objects" in document:
@@ -2441,10 +2430,11 @@ class Cloud:
         for row in self.iter_records(document):
             body = encode(row["data"])
             digest = stored = hashlib.sha256(body).hexdigest()
-            if row["kind"] == "history_release" and len(body) > 1_500_000:
+            if row["kind"] == "history_release" and len(body) > INLINE_RECORD_BYTES:
                 compact = self.compact_history_release(row["data"], digest)
                 stored = hashlib.sha256(compact).hexdigest()
             expected[row["kind"], row["key"]] = (digest, stored)
+            del body
         # Include the version in the cursor so a second visible copy of the last
         # record on a page cannot slip past verification on the next page.
         after = ("", "", 0)
@@ -2494,15 +2484,37 @@ class Cloud:
         if expected:
             raise GenerationMismatch("D1 generation is missing record bodies")
 
-    def storage_row(self, kind, row, known=None):
+    @staticmethod
+    def _collect_external(row, digests, prefix=""):
         body = encode(row)
-        if len(body) <= 1_500_000:
-            return body.decode()
-        if kind != "history_release":
-            raise ValueError("Record exceeds D1 row budget; publication refused")
+        if len(body) > INLINE_RECORD_BYTES:
+            digests.add(prefix + hashlib.sha256(body).hexdigest())
+
+    def _prepare_row(self, kind, row, known, *, old=None, record_objects=None):
+        # Compare the original bytes, even if D1 will only serve a compact document.
+        previous = record_hash(old) if old is not None else None
+        body = encode(row)
         digest = hashlib.sha256(body).hexdigest()
-        self.blob(body, known if known is not None else set())
-        return self.compact_history_release(row, digest).decode()
+        if len(body) > INLINE_RECORD_BYTES and kind == "history_release":
+            # Unchanged originals also belong to the new generation's object index.
+            if record_objects is not None:
+                record_objects.add(digest)
+            if previous == digest:
+                return None
+            if known is not None:  # Rebuild has already verified the original in R2.
+                self.transfers()._upload_hashed(body, known, digest)
+            del body
+            body = self.compact_history_release(row, digest)
+        elif previous == digest:
+            return None
+        elif len(body) > INLINE_RECORD_BYTES:
+            raise ValueError("Record exceeds D1 row budget; publication refused")
+        if len(body) > 1_900_000:
+            raise ValueError("Record exceeds D1 row budget; publication refused")
+        return body.decode(), digest
+
+    def storage_row(self, kind, row, known=None):
+        return self._prepare_row(kind, row, known if known is not None else set())[0]
 
     @staticmethod
     def compact_history_release(row, digest):
@@ -2555,11 +2567,6 @@ class Cloud:
         records = self.read_records(document)
         # verify_document has just checked these originals remotely, including
         # legacy manifests without a record_objects index. Rebuild only D1 rows.
-        known = {
-            hashlib.sha256(encode(row["data"])).hexdigest()
-            for row in records
-            if row["kind"] == "history_release" and len(encode(row["data"])) > 1_500_000
-        }
         # Explicit disaster recovery only. Verified R2 data is loaded before D1 is cleared.
         self.replayable_write("UPDATE catalog_state SET active_seq=NULL WHERE id=1")
         self.replayable_write("DELETE FROM catalog_records")
@@ -2573,15 +2580,8 @@ class Cloud:
         )
         batch = []
         for row in records:
-            batch.append(
-                (
-                    row["kind"],
-                    row["key"],
-                    1,
-                    self.storage_row(row["kind"], row["data"], known),
-                    record_hash(row["data"]),
-                )
-            )
+            prepared = self._prepare_row(row["kind"], row["data"], None)
+            batch.append((row["kind"], row["key"], 1, *prepared))
             if len(batch) == 200:
                 self.insert_rows(batch)
                 batch = []

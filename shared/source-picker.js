@@ -1,7 +1,28 @@
+// Some IMEs commit with compositionend alone, others also send a final input.
+export function bindSearchInput(input, apply, composing) {
+    let committed;
+    if (composing) input.addEventListener("compositionstart", composing);
+    input.addEventListener("compositionend", () => {
+        committed = input.value;
+        setTimeout(() => { committed = undefined; }, 0);
+        // A navigation may have discarded this composition before blur.
+        apply(true);
+    });
+    input.addEventListener("input", event => {
+        if (event?.isComposing) return composing?.();
+        const duplicate = input.value === committed;
+        committed = undefined;
+        if (!duplicate) apply(false);
+    });
+}
+
 export function matchingOptions(options, query) {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return options.filter(option => terms.every(term =>
-        (option.label + " " + option.value).toLowerCase().includes(term)));
+    if (!terms.length) return options;
+    return options.filter(option => {
+        const text = (option.label + " " + option.value).toLowerCase();
+        return terms.every(term => text.includes(term));
+    });
 }
 
 // The native control holds the filter value and provides a fallback for older browsers.
@@ -37,7 +58,8 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
     for (const associatedLabel of associatedLabels) associatedLabel.htmlFor = button.id;
     select.hidden = true;
     button.hidden = false;
-    let choices = [];
+    const choiceCache = new WeakMap();
+    let choices = [], activeChoice;
     let pointerStartedOpen = false;
     const isOpen = () => panel.matches(":popover-open");
 
@@ -74,7 +96,9 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
     }
 
     function focusChoice(choice) {
-        choices.forEach(item => { item.tabIndex = item === choice ? 0 : -1; });
+        if (activeChoice) activeChoice.tabIndex = -1;
+        activeChoice = choice;
+        if (choice) choice.tabIndex = 0;
         choice?.focus({ preventScroll: true });
         revealChoice(choice);
     }
@@ -84,11 +108,14 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
         const query = search?.value || "";
         const matches = matchingOptions([...select.options].filter(option => !option.disabled), query);
         choices = matches.map(option => {
+            const cached = choiceCache.get(option);
+            if (cached && cached.label === option.label && cached.choice.dataset.value === option.value)
+                return cached.choice;
             const choice = document.createElement("button");
+            choiceCache.set(option, { choice, label: option.label });
             choice.type = "button";
             choice.className = "filter-option";
             choice.dataset.value = option.value;
-            choice.setAttribute("aria-pressed", String(option.value === select.value));
             const name = document.createElement("span");
             name.textContent = option.label;
             choice.append(name);
@@ -99,8 +126,12 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
             }
             return choice;
         });
-        const selected = choices.find(item => item.dataset.value === select.value) || choices[0];
-        choices.forEach(item => { item.tabIndex = item === selected ? 0 : -1; });
+        const selected = select.value;
+        activeChoice = choices.find(item => item.dataset.value === selected) || choices[0];
+        for (const item of choices) {
+            item.setAttribute("aria-pressed", String(item.dataset.value === selected));
+            item.tabIndex = item === activeChoice ? 0 : -1;
+        }
         list.replaceChildren(...choices);
         message.hidden = choices.length > 0;
         message.textContent = choices.length ? "" : "No matching options.";
@@ -124,7 +155,7 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
         panel.showPopover();
         render();
         if (!isOpen()) return;
-        const selected = choices.find(item => item.tabIndex === 0);
+        const selected = activeChoice;
         if (search && !preferOption && !matchMedia("(pointer: coarse)").matches) {
             search.focus({ preventScroll: true });
             revealChoice(selected);
@@ -151,6 +182,7 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
         else open();
     });
     button.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (event.key === "Escape" && isOpen()) {
             event.preventDefault();
             event.stopPropagation();
@@ -189,6 +221,7 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
         if (!panel.contains(event.relatedTarget) && event.relatedTarget !== button && isOpen()) panel.hidePopover();
     });
     panel.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
@@ -209,7 +242,8 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
             else focusChoice(choices[destination]);
         }
     });
-    search?.addEventListener("input", () => {
+    if (search) bindSearchInput(search, () => {
+        if (!isOpen()) return;
         list.scrollTop = 0;
         render();
     });

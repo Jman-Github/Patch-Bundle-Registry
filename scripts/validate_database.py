@@ -17,14 +17,19 @@ def validate(root=ROOT):
     if reference is not None:
         assert isinstance(reference, str) and re.fullmatch(r"[a-f0-9]{40}", reference)
     snapshot = output / manifest["snapshot"]
-    for name, metadata in manifest["files"].items():
+    files = manifest["files"]
+
+    def checked(name, *, utf8=True):
         assert ".." not in name and not name.startswith("/")
+        assert name in files, name
+        metadata = files[name]
         data = (snapshot / name).read_bytes()
         assert len(data) == metadata["bytes"], name
         assert hashlib.sha256(data).hexdigest() == metadata["sha256"], name
-        json.loads(data)
-    sources = json.loads((snapshot / "sources.json").read_text(encoding="utf-8"))
-    bundles = json.loads((snapshot / "bundles.json").read_text(encoding="utf-8"))
+        return json.loads(data.decode("utf-8") if utf8 else data)
+
+    sources = checked("sources.json")
+    bundles = checked("bundles.json")
     source_ids = {source["id"] for source in sources}
     bundle_ids = {bundle["id"] for bundle in bundles}
     assert len(source_ids) == len(sources) == manifest["counts"]["sources"]
@@ -42,10 +47,14 @@ def validate(root=ROOT):
                 assert bundle["patcher_failure_config_hash"]
             else:
                 assert bundle["need_patches_update"]
-    index = json.loads((snapshot / "patch-index.json").read_text(encoding="utf-8"))
+    del sources, bundles
+    index = checked("patch-index.json")
+    validated = {"sources.json", "bundles.json", "patch-index.json"}
     count = 0
     for page in index["pages"]:
-        rows = json.loads((snapshot / page).read_text(encoding="utf-8"))
+        assert page not in validated, page
+        rows = checked(page)
+        validated.add(page)
         count += len(rows)
         for row in rows:
             assert row["bundle_id"] in bundle_ids
@@ -53,7 +62,12 @@ def validate(root=ROOT):
             assert page in index["bundles"][row["bundle_id"]]
             for package in row["packages"]:
                 assert page in index["packages"][package["name"]]
+        del rows
     assert count == manifest["counts"]["patches"]
+    del index, source_ids, bundle_ids
+    for name in files:
+        if name not in validated:
+            checked(name, utf8=False)
     print(f"Validated catalog {manifest['generation']}: {count} patch records")
     return manifest
 

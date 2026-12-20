@@ -1137,8 +1137,6 @@ def build_database(root=ROOT, *, restore=True):
             )
             if channel == "stable":
                 bundle["is_prerelease"] = False
-        if identity not in source["bundles"]:
-            source["bundles"].append(identity)
     for identity, item in history.items():
         if item["bundle"]["source_id"] not in sources:
             continue
@@ -1195,7 +1193,6 @@ def build_database(root=ROOT, *, restore=True):
                             unattributed=bundle.get("patcher_runtime") is None,
                         ))
             bundles[identity] = bundle
-            sources[bundle["source_id"]]["bundles"].append(identity)
 
     # Upstream upserts one record per source/version/release category. Keep the
     # previously published ID while replacing its artifact and extraction proof.
@@ -1532,14 +1529,11 @@ def build_database(root=ROOT, *, restore=True):
             ):
                 retained_lists.setdefault(retained, {}).update(binding)
     bundles, details, input_bundles = canonical, canonical_details, canonical_inputs
-    for source in sources.values():
-        source["bundles"] = [
-            key for key, bundle in bundles.items() if bundle["source_id"] == source["id"]
-        ]
 
     # History can survive without a restored extraction input. Runtime changes
     # must still make its paused failures eligible in the published catalog.
-    for bundle in bundles.values():
+    for identity, bundle in bundles.items():
+        sources[bundle["source_id"]]["bundles"].append(identity)
         if not valid_recorded_runtime(bundle.get("patcher_runtime")):
             bundle["patcher_runtime"] = None
         if bundle.get("extraction_terminal"):
@@ -1595,29 +1589,6 @@ def build_database(root=ROOT, *, restore=True):
             newest[category] = bundle
     for bundle in newest.values():
         bundle["is_latest"] = True
-    # Keep internal dependency helper metadata in private history/checkpoints, not
-    # public patch counts, search results, or app compatibility indexes.
-    internal_details, public_positions = {}, {}
-    for identity, bundle in bundles.items():
-        inventory = details.get(identity, [])
-        internal_details[identity] = []
-        public_positions[identity] = []
-        for position, patch in enumerate(inventory):
-            if is_internal_patch(patch, bundle["bundle_type"]):
-                internal_details[identity].append(patch)
-            else:
-                public_positions[identity].append(position)
-        public = [inventory[position] for position in public_positions[identity]]
-        bundle["packages"] = sorted(
-            {package["name"] for patch in public for package in packages_for(patch)}
-        )
-        bundle.pop("extracted_patch_count", None)
-        if bundle["metadata_status"] == "verified":
-            bundle["patch_count"] = len(public)
-            if internal_details[identity]:
-                # Retained D1 rows contain only the public patches.
-                bundle["extracted_patch_count"] = len(inventory)
-
     identifiers = read_json(output / "ids.json", {})
     next_ids = {table: max(mapping.values(), default=0) for table, mapping in identifiers.items()}
 
@@ -1642,9 +1613,18 @@ def build_database(root=ROOT, *, restore=True):
             bundle.pop("reseam_bundle", None)
         bundle["legacy_id"] = numeric_id("bundle", bundle["id"])
     rows = []
+    internal_details, public_positions = {}, {}
     for identity, patches in sorted(details.items()):
-        for position in public_positions[identity]:
-            patch = patches[position]
+        bundle = bundles[identity]
+        internal_details[identity] = internal = []
+        public_positions[identity] = positions = []
+        package_names = set()
+        for position, patch in enumerate(patches):
+            # Dependency helpers stay in private history at their original positions.
+            if is_internal_patch(patch, bundle["bundle_type"]):
+                internal.append(patch)
+                continue
+            positions.append(position)
             packages = packages_for(patch)
             rows.append(
                 {
@@ -1654,15 +1634,22 @@ def build_database(root=ROOT, *, restore=True):
                     "id": f"{identity}:{position}",
                     "legacy_id": numeric_id("patch", f"{identity}:{position}"),
                     "bundle_id": identity,
-                    "source_id": bundles[identity]["source_id"],
+                    "source_id": bundle["source_id"],
                     "packages": packages,
-                    "metadata_status": bundles[identity]["metadata_status"],
-                    "patch_metadata_version": bundles[identity]["patch_metadata_version"],
+                    "metadata_status": bundle["metadata_status"],
+                    "patch_metadata_version": bundle["patch_metadata_version"],
                 }
             )
             for package in packages:
+                package_names.add(package["name"])
                 for version in package["versions"] or [None]:
                     numeric_id("package", package_key(package, version))
+        bundle["packages"] = sorted(package_names)
+        bundle.pop("extracted_patch_count", None)
+        if bundle["metadata_status"] == "verified":
+            bundle["patch_count"] = len(positions)
+            if internal:
+                bundle["extracted_patch_count"] = len(patches)
     app_metadata = read_json(output / "app-metadata.json", {})
     app_metadata["overrides"] = read_json(root / "config/apps.json", {})
     files = public_indexes(

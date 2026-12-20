@@ -500,7 +500,7 @@ def send(webhook, contents):
                         raise RuntimeError("Discord notification rate limit exceeds retry budget")
                     time.sleep(max(1, delay))
                     continue
-                if response.is_error:
+                if not response.is_success:
                     raise RuntimeError(f"Discord notification failed (HTTP {response.status_code})")
                 break
 

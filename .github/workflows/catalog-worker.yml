@@ -29,17 +29,24 @@ jobs:
     env:
       CATALOG_BACKEND: ${{ inputs.backend }}
       TARGET: ${{ inputs.target }}
-      CONFIRMATION: ${{ inputs.confirmation }}
       CATALOG_D1_ID: ${{ vars.CATALOG_D1_ID }}
       CATALOG_D1_NAME: ${{ vars.CATALOG_D1_NAME }}
       CATALOG_R2_BUCKET: ${{ vars.CATALOG_R2_BUCKET }}
       CATALOG_SUBSCRIPTION_MAX_CONNECTIONS: ${{ vars.CATALOG_SUBSCRIPTION_MAX_CONNECTIONS }}
       CATALOG_SUBSCRIPTION_CONNECTIONS_PER_IP: ${{ vars.CATALOG_SUBSCRIPTION_CONNECTIONS_PER_IP }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
     steps:
+      - name: Validate deployment inputs
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          case "$TARGET:$CATALOG_BACKEND" in
+            production:d1) test "$CONFIRMATION" = ACTIVATE || {
+              echo "Production D1 deployment requires ACTIVATE" >&2
+              exit 1
+            } ;;
+            production:legacy|staging:d1|staging:legacy) ;;
+            *) echo "Invalid deployment target or backend" >&2; exit 1 ;;
+          esac
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: bundles
@@ -58,21 +65,26 @@ jobs:
       - run: npm ci
       # npm test runs Python catalog generation in subprocesses. Install the
       # Python dependencies first, as the validation workflow already does.
-      - run: python -m pip install -r requirements.txt
+      - name: Install Python dependencies
+        run: |
+          requirements=requirements.txt
+          if [[ "$TARGET" == production && "$CATALOG_BACKEND" == d1 ]]; then
+            requirements=requirements-cloudflare.txt
+          fi
+          python -m pip install -r "$requirements"
       - run: npm test
       - run: npm run build:worker
       - run: npm run test:runtime
       - run: npm run test:runtime:d1
-      - name: Prepare production catalog verification
-        if: inputs.target == 'production' && inputs.backend == 'd1'
-        timeout-minutes: 5
-        run: |
-          test "$CONFIRMATION" = ACTIVATE
-          python -m pip install -r requirements-cloudflare.txt
       - name: Check production catalog readiness
         if: inputs.target == 'production' && inputs.backend == 'd1'
         # Allow the D1 overload retries to finish before Actions cancels verification.
         timeout-minutes: 20
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           # Refresh can mark a generation ready with recorded upstream failures.
           # Deploy against the verified active generation even if backfill is incomplete.
@@ -84,21 +96,27 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.STAGING_CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.STAGING_CF_ACCESS_CLIENT_SECRET }}
         run: node scripts/api_access.mjs --check-config
-      - name: Deploy reviewed Worker
+      - name: Generate deployment configuration
         shell: bash
         run: |
           args=()
           if [ "$TARGET" = staging ]; then args+=(--staging); fi
           node scripts/configure_cloudflare.mjs "${args[@]}"
-          npx wrangler deploy --config worker/wrangler.generated.json --env production
+      - name: Deploy reviewed Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --config worker/wrangler.generated.json --env production
       - name: Verify production health
         if: inputs.target == 'production'
         timeout-minutes: 2
-        run: >-
-          curl --fail --connect-timeout 10 --max-time 20
-          --retry 5 --retry-delay 3 --retry-max-time 90
-          https://patch-bundles.api.jmancentral.com/health
-
+        run: |
+          status=$(curl --fail --silent --show-error --connect-timeout 10 --max-time 20 \
+            --retry 5 --retry-delay 3 --retry-max-time 90 \
+            --output "$RUNNER_TEMP/health.json" --write-out '%{http_code}' \
+            https://patch-bundles.api.jmancentral.com/health)
+          test "$status" = 200
+          python scripts/validate_worker_health.py < "$RUNNER_TEMP/health.json"
       - name: Verify protected staging health
         if: inputs.target == 'staging'
         env:

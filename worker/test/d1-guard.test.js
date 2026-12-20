@@ -214,6 +214,33 @@ test("late failure uses newer cooldown advice instead of stale seconds", async t
   assert.equal(warns.at(-1)?.d1_read, "D1_TIMEOUT");
 });
 
+test("same-origin longer sibling extends the deadline and changes the reported code", async t => {
+  const {guardD1Read,d1Failure} = await guard();
+  t.mock.timers.enable({apis:["Date"],now:1000});
+  const warns = t.mock.method(console,"warn",()=>{});
+  const db = {}, first = Promise.withResolvers(), second = Promise.withResolvers();
+  const initial = guardD1Read(db,()=>first.promise);
+  const late = guardD1Read(db,()=>second.promise);
+  first.reject({code:7429});
+  await assert.rejects(initial,error=>{
+    assert.deepEqual(d1Failure(error),{code:"D1_OVERLOADED",retryAfter:11});return true;
+  });
+  t.mock.timers.tick(2000);
+  const before = warns.mock.callCount();
+  second.reject({status:504,retryAfter:20});
+  await assert.rejects(late,error=>{
+    assert.deepEqual(d1Failure(error),{code:"D1_TIMEOUT",retryAfter:20});return true;
+  });
+  assert.equal(warns.mock.callCount(),before+1);
+  assert.equal(warns.mock.calls.at(-1).arguments[0].d1_read,"D1_TIMEOUT");
+  t.mock.timers.tick(19999);
+  await assert.rejects(guardD1Read(db,()=>assert.fail("early probe")),error=>{
+    assert.deepEqual(d1Failure(error),{code:"D1_TIMEOUT",retryAfter:1});return true;
+  });
+  t.mock.timers.tick(1);
+  assert.equal(await guardD1Read(db,async()=>"ready"),"ready");
+});
+
 test("same-origin shorter sibling failure reports the active cooldown", async t => {
   const {guardD1Read,d1Failure} = await guard();
   t.mock.timers.enable({apis:["Date"],now:1000});

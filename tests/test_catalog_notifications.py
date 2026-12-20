@@ -379,6 +379,23 @@ def test_delivery_splits_safely_and_respects_discord_retry_after(monkeypatch):
     assert all(request.url.params["thread_id"] == "123" for request in requests)
 
 
+def test_delivery_rejects_redirect_without_following_it(monkeypatch):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(307, headers={"Location": "https://other.test/"})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        notify.httpx, "Client",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 307"):
+        notify.send("https://example.test/webhook", [{"content": "test"}])
+    assert len(requests) == 1
+
+
 def test_delivery_errors_do_not_leak_webhook_tokens(monkeypatch):
     def respond(request):
         raise httpx.ConnectError("https://example.test/SECRET", request=request)

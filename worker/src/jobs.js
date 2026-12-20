@@ -22,10 +22,12 @@ async function github(env, path) {
   if (!response.ok) {
     const error = new RefreshFailure();
     const retry = response.headers.get("Retry-After");
-    const delay = retry && /^\d+$/.test(retry) ? Number(retry)*1000 : Date.parse(retry ?? "")-Date.now();
-    const exhausted = response.headers.get("X-RateLimit-Remaining") === "0";
-    error.retryAt = Date.now() + Math.max(60000, Number.isFinite(delay) ? delay : 0,
-      exhausted ? Number(response.headers.get("X-RateLimit-Reset"))*1000-Date.now() : 0);
+    const now = Date.now();
+    const delay = retry && /^\d+$/.test(retry) ? Number(retry)*1000 : Date.parse(retry ?? "")-now;
+    const reset = response.headers.get("X-RateLimit-Remaining") === "0" ?
+      Number(response.headers.get("X-RateLimit-Reset"))*1000 : 0;
+    error.retryAt = Math.max(now+60000, Number.isFinite(delay) ? now+delay : 0,
+      Number.isFinite(reset) ? reset : 0);
     throw error;
   }
   return readStatus(() => readGithubBody(response));
@@ -111,47 +113,60 @@ export class RefreshStatus {
     this.inFlight.set(key,pending);
     try { return (await pending).clone(); } finally { this.inFlight.delete(key); }
   }
-  async evictOldestIfFull(key) {
-    const entries = await this.ctx.storage.list({prefix:"job:",limit:100});
-    if (entries.size >= 100 && !entries.has(key)) {
-      let oldestKey = null, oldestExpires = Infinity;
-      for (const [entryKey, value] of entries) {
-        const exp = value?.expires ?? 0;
-        if (exp < oldestExpires) { oldestExpires = exp; oldestKey = entryKey; }
-      }
-      if (oldestKey !== null) await this.ctx.storage.delete(oldestKey);
-    }
+  async cache(key,entry,replacing) {
+    const storage = this.ctx.storage;
+    try {
+      if (key === "recent") return await storage.put(key,entry);
+      await storage.transaction(async tx => {
+        // An expired entry can disappear while GitHub is responding. Only
+        // skip the eviction scan if it still occupies a slot in this transaction.
+        if (!replacing || await tx.get(key) === undefined) {
+          const entries = await tx.list({prefix:"job:",limit:100});
+          if (entries.size >= 100 && !entries.has(key)) {
+            let oldestKey, oldestExpires = Infinity;
+            for (const [entryKey,value] of entries) {
+              const expires = value?.expires ?? 0;
+              if (expires < oldestExpires) { oldestExpires = expires; oldestKey = entryKey; }
+            }
+            if (oldestKey === undefined) return;
+            await tx.delete(oldestKey);
+          }
+        }
+        await tx.put(key,entry);
+      });
+    } catch { /* A verified result does not depend on cache persistence. */ }
   }
   async read(key,id) {
     const now = Date.now();
-    let entry = await this.ctx.storage.get(key);
+    let entry;
     try {
+      entry = await this.ctx.storage.get(key);
       const recent = id && await this.ctx.storage.get("recent");
       const known = recent?.expires > now && recent.rows.find(row => row.job_id === id);
-      // Reusing a list entry must not restart its freshness window. A newer
-      // list also supersedes an older individual response for the same job.
+      // A newer list supersedes an individual response without extending its TTL.
       if (known && recent.expires >= (entry?.expires ?? 0)) return Response.json([known]);
       if (entry?.expires > now) {
         if (entry.notFound) return Response.json({error:"Refresh job not found"},{status:404});
         return Response.json(entry.rows);
       }
+    } catch { /* Neither cache alone proves freshness. Require a gated read. */ }
+    const ttl = this.env.GITHUB_STATUS_TOKEN ? 15000 : 120000;
+    try {
       const rows = await fetchJobs({...this.env,STATUS_GATE:()=>this.reserve(Boolean(id))},id ?? undefined);
-      entry = { rows, expires: Date.now() + (this.env.GITHUB_STATUS_TOKEN ? 15000 : 120000) };
-      // Keep a bounded cache of individual lookups.
-      if (id) await this.evictOldestIfFull(key);
-      await this.ctx.storage.put(key,entry);
+      await this.cache(key,{rows,expires:Date.now()+ttl},entry !== undefined);
       return Response.json(rows);
     } catch(error) {
       if (id && error instanceof CatalogError && error.status === 404) {
-        await this.evictOldestIfFull(key);
-        await this.ctx.storage.put(key, {
-          notFound: true,
-          expires: Date.now() + (this.env.GITHUB_STATUS_TOKEN ? 15000 : 120000)
-        });
+        await this.cache(key,{notFound:true,expires:Date.now()+ttl},entry !== undefined);
         return Response.json({error:"Refresh job not found"},{status:404});
       }
-      if (error instanceof RefreshFailure && Number.isFinite(error.retryAt))
-        await this.ctx.storage.put("github-cooldown",error.retryAt);
+      if (error instanceof RefreshFailure && Number.isFinite(error.retryAt)) {
+        await this.ctx.storage.transaction(async storage => {
+          const current = await storage.get("github-cooldown");
+          if (!Number.isFinite(current) || current < error.retryAt)
+            await storage.put("github-cooldown",error.retryAt);
+        });
+      }
       return Response.json({error:new RefreshFailure().message},{status:503});
     }
   }

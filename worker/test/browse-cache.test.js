@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {beginBrowse,browseState,endBrowse,readActive,remember,staleBrowse} from "../src/browse-cache.js";
 import {D1Catalog} from "../src/d1-catalog.js";
+import {Lexer} from "graphql";
 import worker from "../src/index.js";
 import {d1Fixture} from "./d1-fixture.js";
 
@@ -29,6 +30,13 @@ function setup(t) {
   const post = query => fetch("/graphql",{"Content-Type":"application/json"},"POST",JSON.stringify({query}));
   const offline = () => {failure = Object.assign(new Error("D1_ERROR: overloaded"),{code:7429});};
   return {...f,fetch,post,offline,probes:()=>probes,fail:error=>{failure=error;}};
+}
+
+async function finishBurst(t, requests) {
+  // The leader publishes before followers wake for their first poll.
+  await Promise.race(requests);
+  t.mock.timers.tick(8);
+  return Promise.all(requests);
 }
 
 function publish(f) {
@@ -201,7 +209,7 @@ for (const [path,delay] of [["/bundles?sort=bogus",2000],["/api/v1/bundles?sort=
 
 for (const scenario of ["an old hint miss","a cold isolate without bookmarks","a cold isolate with bookmarks"]) {
   test(`a prewarmed edge burst shares one primary read after ${scenario}`, async t => {
-    t.mock.timers.enable({apis:["Date"],now:10000});
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), {DB,ARCHIVE} = f.env;
     if (scenario !== "a cold isolate without bookmarks")
       DB.withSession = () => ({prepare:DB.prepare,getBookmark:()=>"marker"});
@@ -215,7 +223,7 @@ for (const scenario of ["an old hint miss","a cold isolate without bookmarks","a
       if (generation === next) return new Response("published",{headers:{"X-Catalog-Generation":next}});
     };
     const methods = ["HEAD","GET","HEAD","GET"];
-    const responses = await Promise.all(methods.map(method=>f.fetch("/bundles",{},method)));
+    const responses = await finishBurst(t,methods.map(method=>f.fetch("/bundles",{},method)));
     for (const [i,response] of responses.entries()) {
       assert.equal(response.status,200);
       assert.equal(response.headers.get("X-Catalog-Generation"),next);
@@ -234,7 +242,7 @@ for (const scenario of ["an old hint miss","a cold isolate without bookmarks","a
 
 for (const reason of ["expiry","withdrawal","eviction"]) {
   test(`a follower rechecks the primary after edge hint ${reason}`, async t => {
-    t.mock.timers.enable({apis:["Date"],now:10000});
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), generation = f.old.manifest.generation;
     let hits = 0;
     globalThis.caches.default.match = async () => {
@@ -243,11 +251,12 @@ for (const reason of ["expiry","withdrawal","eviction"]) {
     };
     const leader = f.fetch(), follower = f.fetch();
     assert.equal(await (await leader).text(),"edge");
-    if (reason === "expiry") t.mock.timers.tick(2000);
+    if (reason === "expiry") t.mock.timers.setTime(Date.now()+2000);
     if (reason === "withdrawal") {
       f.sqlite.exec("UPDATE catalog_state SET active_seq=NULL");
       assert.equal((await f.fetch("/health")).status,503);
     }
+    t.mock.timers.tick(8);
     const response = await follower;
     assert.equal(response.status,reason === "withdrawal" ? 503 : 200);
     assert.equal(f.probes(),reason === "withdrawal" ? 3 : 2);
@@ -326,15 +335,19 @@ function holdPrimary(f) {
 
 for (const arrival of ["waiting","new"]) {
   test(`cold ${arrival} followers stay together when health observes the same generation first`, async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), finish = await holdPrimary(f)("/bundles");
     const burst = () => Array.from({length:8},()=>f.fetch());
     const waiting = arrival === "waiting" && burst();
     assert.equal((await f.fetch("/health")).status,200);
     const followers = waiting || burst();
     // Let the first follower poll run while the primary is still blocked.
-    await new Promise(resolve=>setTimeout(resolve,20));
+    t.mock.timers.tick(8);
+    await new Promise(resolve=>setImmediate(resolve));
     const beforeRelease = f.probes();
-    const responses = await Promise.all([finish(),...followers]);
+    const leader = await finish();
+    t.mock.timers.tick(16);
+    const responses = await Promise.all([leader,...followers]);
     assert.equal(beforeRelease,2);
     assert.equal(f.probes(),2);
     assert.ok(responses.every(r=>r.status===200));
@@ -345,6 +358,7 @@ for (const arrival of ["waiting","new"]) {
 
 for (const scenario of ["conflict","withdrawal","primary failure"]) {
   test(`cold followers recheck after ${scenario}`, async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), finish = await holdPrimary(f)("/bundles");
     const waiting = f.fetch();
     if (scenario === "withdrawal") f.sqlite.exec("UPDATE catalog_state SET active_seq=NULL");
@@ -355,6 +369,7 @@ for (const scenario of ["conflict","withdrawal","primary failure"]) {
     const failure = scenario === "primary failure" && Object.assign(Error("unavailable"),{code:"D1_UNAVAILABLE"});
     const leader = await finish(failure);
     assert.equal(leader.status,failure ? 503 : 200);
+    t.mock.timers.tick(8);
     for (const response of await Promise.all([waiting,later])) {
       assert.equal(response.status,200);
       assert.equal(response.headers.get("X-Catalog-Generation"),expected);
@@ -505,8 +520,9 @@ test("CORS preflight permits the Cache-Control browse opt-out", async t => {
 });
 
 test("a cold browse burst does one primary read and gives every caller its own body", async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t);
-  const responses = await Promise.all(Array.from({length:24},()=>f.fetch()));
+  const responses = await finishBurst(t,Array.from({length:24},()=>f.fetch()));
   const bodies = await Promise.all(responses.map(response=>response.text()));
   assert.ok(responses.every(response=>response.status===200));
   assert.ok(bodies.every(body=>body && body===bodies[0]));
@@ -516,7 +532,7 @@ test("a cold browse burst does one primary read and gives every caller its own b
 });
 
 test("only transient D1 failures reuse bounded public data, without renewing its age", async t => {
-  t.mock.timers.enable({apis:["Date"],now:10000});
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t), headers = {Origin:f.env.CORS_ORIGINS};
   const fresh = await f.fetch("/bundles",headers), body = await fresh.text();
   assert.equal(fresh.status,200);
@@ -524,7 +540,7 @@ test("only transient D1 failures reuse bounded public data, without renewing its
   assert.equal((await f.fetch("/bundles",headers)).status,503);
   f.offline();
   t.mock.timers.tick(61000);
-  const burst = await Promise.all(Array.from({length:8},()=>f.fetch("/bundles",headers)));
+  const burst = await finishBurst(t,Array.from({length:8},()=>f.fetch("/bundles",headers)));
   for (const stale of burst) {
     assert.equal(stale.status,200);
     assert.equal(await stale.text(),body);
@@ -585,15 +601,15 @@ for (const method of ["GET","POST"]) {
   });
 
   test(`GraphQL ${method} prewarmed hits share a primary read without extending its TTL`, async t => {
-    t.mock.timers.enable({apis:["Date"],now:10000});
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), {DB} = f.env, generation = f.old.manifest.generation;
     DB.withSession = () => ({prepare:DB.prepare,getBookmark:()=>"marker"});
     globalThis.caches.default.match = async () => new Response("published",{headers:{"X-Catalog-Generation":generation}});
     const query = "{bundle(limit:1){id}}";
     const send = () => method === "POST" ? f.post(query) : f.fetch("/graphql?"+new URLSearchParams({query}));
-    for (const response of await Promise.all([send(),send()])) assert.equal(await response.text(),"published");
+    for (const response of await finishBurst(t,[send(),send()])) assert.equal(await response.text(),"published");
     assert.equal(f.probes(),1);
-    t.mock.timers.tick(1999);
+    t.mock.timers.tick(1999-8);
     assert.equal(await (await send()).text(),"published");
     assert.equal(f.probes(),1);
     t.mock.timers.tick(1);
@@ -602,7 +618,7 @@ for (const method of ["GET","POST"]) {
   });
 
   test(`GraphQL ${method} browse reuse follows the selected operation and directives`, async t => {
-    t.mock.timers.enable({apis:["Date"],now:10000});
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), {DB} = f.env, stored = new Map();
     DB.withSession = () => ({prepare:DB.prepare,getBookmark:()=>"marker"});
     globalThis.caches.default = {async match(key){return stored.get(key.url)?.clone();},
@@ -619,7 +635,7 @@ for (const method of ["GET","POST"]) {
       f.fetch("/graphql",{"Content-Type":"application/json"},method,JSON.stringify({query,operationName,variables})) :
       f.fetch("/graphql?"+new URLSearchParams({query,operationName,variables:JSON.stringify(variables)}));
     const expected = {data:{bundle_by_pk:{id:1}}};
-    for (const response of await Promise.all([send(),send()])) assert.deepEqual(await response.json(),expected);
+    for (const response of await finishBurst(t,[send(),send()])) assert.deepEqual(await response.json(),expected);
     assert.equal(f.probes(),1);
     assert.deepEqual(await (await send()).json(),expected);
     assert.equal(f.probes(),1,"the warm edge hit should not probe D1");
@@ -640,6 +656,67 @@ for (const method of ["GET","POST"]) {
   });
 }
 
+for (const padding of [0,4200]) {
+  test(`browse eligibility parses a valid query once with ${padding} spaces`,async t=>{
+    const f=setup(t), lexers=new Set(), advance=Lexer.prototype.advance;
+    t.mock.method(Lexer.prototype,"advance",function(...args) {
+      if (this.source.body.includes("ReadBundles")) lexers.add(this);
+      return advance.apply(this,args);
+    });
+    const query=`query ReadBundles { bundle(limit:1){id} }`+" ".repeat(padding);
+    for (const count of [1,2]) {
+      const response=await f.post(query);
+      assert.equal(response.status,200);
+      assert.equal((await response.json()).data.bundle.length,1);
+      assert.equal(lexers.size,padding ? count : 1);
+    }
+  });
+}
+
+for (const sync of [false,true])
+test(`an unavailable file cache still reads and verifies the static snapshot (sync=${sync})`,async t=>{
+  const f=setup(t);
+  const cache=globalThis.caches.default;
+  let misses=0;
+  const fail=()=>{misses++;throw new Error("unavailable");};
+  cache.match=sync ? fail : async()=>fail();
+  const response=await worker.fetch(new Request("https://api.test/bundles"),f.old.env);
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).total,2);
+  assert.ok(misses>0);
+  const fetch=f.old.env.FETCH;
+  f.old.env.FETCH=url=>String(url).endsWith("/bundles.json") ? Response.json([]) : fetch(url);
+  const corrupt=await worker.fetch(new Request("https://api.test/bundles"),f.old.env);
+  assert.equal(corrupt.status,503);
+});
+
+test("optional cache failures do not hide a primary failure or discard a verified response",async t=>{
+  const f=setup(t), cache=globalThis.caches.default;
+  let matches=0, writes=0;
+  cache.match=()=>{matches++;throw new Error("cache unavailable");};
+  cache.put=()=>{writes++;throw new Error("cache unavailable");};
+  const response=await f.fetch();
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).total,2);
+  f.offline();
+  const unavailable=await f.fetch("/sources");
+  assert.equal(unavailable.status,503);
+  assert.equal((await unavailable.json()).code,"D1_OVERLOADED");
+  assert.equal(matches,1);
+  assert.equal(writes,1);
+});
+
+test("D1 REST predicates keep source and bundle matching separate and preserve SQL validation",async t=>{
+  const f=setup(t);
+  for (const [route,total] of [["/sources?q=GITHUB",1],["/bundles?q=GITHUB",2],["/bundles?q=absent",0]]) {
+    const response=await f.fetch(route);
+    assert.equal((await response.json()).total,total);
+  }
+  const bad=await f.fetch("/bundles?channel=invalid&q=absent");
+  assert.equal(bad.status,400);
+  assert.equal((await bad.json()).error,"Invalid channel");
+});
+
 test("invalid GraphQL requests keep their errors without warming browse hints", async t => {
   const f = setup(t), {DB} = f.env;
   DB.withSession = () => ({prepare:DB.prepare,getBookmark:()=>"marker"});
@@ -658,8 +735,12 @@ test("invalid GraphQL requests keep their errors without warming browse hints", 
 });
 
 test("GraphQL flights partition POST bodies and never share strict operations", async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t), a = "{bundle(limit:1){id}}", b = "{source(limit:1){id}}";
-  const responses = await Promise.all([a,b,a,b].map(f.post));
+  const [firstA,firstB,secondA,secondB] = [a,b,a,b].map(f.post);
+  await Promise.all([Promise.race([firstA,secondA]),Promise.race([firstB,secondB])]);
+  t.mock.timers.tick(8);
+  const responses = await Promise.all([firstA,firstB,secondA,secondB]);
   for (const [index,response] of responses.entries())
     assert.ok((await response.json()).data[index%2 ? "source" : "bundle"]);
   assert.equal(f.probes(),2);
@@ -672,6 +753,7 @@ test("GraphQL flights partition POST bodies and never share strict operations", 
 
 for (const scenario of ["waiting", "new", "overlap", "completed", "unchanged"]) {
   test(`browse failure sharing: ${scenario}`, async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
     const f = setup(t), {DB} = f.env, prepare = DB.prepare;
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     let held = false;
@@ -709,6 +791,7 @@ for (const scenario of ["waiting", "new", "overlap", "completed", "unchanged"]) 
     assert.equal(failed.status,503);
     assert.equal(failed.headers.get("X-Catalog-Generation"),f.old.manifest.generation);
     if (scenario === "completed") next = await observe();
+    t.mock.timers.tick(8);
     const response = await follower;
     assert.equal(response.status,scenario === "unchanged" ? 503 : 200);
     assert.equal(response.headers.get("X-Catalog-Generation"),next);
@@ -752,14 +835,16 @@ for (const replace of [false,true]) {
 }
 
 test("a cold outage coalesces transient failures and returns non-cacheable errors", async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t);
   f.offline();
-  const responses = await Promise.all(Array.from({length:24},()=>f.fetch()));
+  const responses = await finishBurst(t,Array.from({length:24},()=>f.fetch()));
   assert.ok(responses.every(r=>r.status===503 && r.headers.get("Cache-Control")==="no-store"));
   assert.ok(f.probes()<24,"a concurrent outage should not hit D1 once per caller");
 });
 
 test("a follower can finish independently when the original request stalls", {timeout:4000}, async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t), {ARCHIVE} = f.env, get = ARCHIVE.get;
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   ARCHIVE.get = async key => {
@@ -771,7 +856,14 @@ test("a follower can finish independently when the original request stalls", {ti
   const leader = f.fetch();
   await entered.promise;
   try {
-    const follower = await f.fetch();
+    const pending = f.fetch();
+    for (const delay of [8,16,32,64,128,249]) {
+      t.mock.timers.tick(delay);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(f.probes(),1);
+    }
+    t.mock.timers.tick(1);
+    const follower = await pending;
     assert.equal(follower.status,200);
     assert.equal(f.probes(),2);
   } finally {release.resolve();}

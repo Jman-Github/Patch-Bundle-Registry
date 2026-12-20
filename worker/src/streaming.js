@@ -28,18 +28,18 @@ export function streamArguments(args, previous) {
 }
 
 export function streamBatch(rows, selection) {
-  const ordered = rows.length ? selectRows(rows, {
-    ...selection, limit: rows.length
-  }, Math.max(100, rows.length)).data : [];
-  const last = ordered[Math.min(selection.limit, ordered.length) - 1];
+  // Filter and sort all rows. One extra row suffices to detect a tie overflow.
+  const ordered = rows.length ? selectRows(rows, { ...selection, limit: 101 }, 101).data : [];
   let end = Math.min(selection.limit, ordered.length);
+  const last = ordered[end - 1];
   // Hasura uses WITH TIES: don't skip rows sharing the last cursor value.
   const tied = row => selection.columns.every(column => compareValues(
     row[column.name], last[column.name], isTimestampField(row, column.name)) === 0);
   while (end < ordered.length && tied(ordered[end])) end++;
   if (end > 100) throw new CatalogError(
     "Stream cursor ties exceed 100 rows; use a unique cursor or narrow the filter", 422);
-  const data = ordered.slice(0, end);
+  const data = ordered;
+  data.length = end;
   return { data, cursor: data.length ?
     selection.columns.map(column => data.at(-1)[column.name]) : null };
 }

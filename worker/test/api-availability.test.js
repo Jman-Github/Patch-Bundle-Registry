@@ -681,25 +681,35 @@ test("Coalesced browse follower receives current cooldown after a failed probe",
   assert.equal(warn.mock.calls.filter(call=>call.arguments[0]?.catalog_failure).length-before,2);
 });
 
-test("Parked browse follower bounds repeated probe recovery",{timeout:5000},async t=>{
-  t.mock.timers.enable({apis:["Date"],now:10000});
-  const f=d1Fixture();t.after(()=>f.sqlite.close());
-  const state=browseState(f.env.DB);
-  const url="https://api.test/bundles";
-  const key=JSON.stringify([archiveId(state,f.env.ARCHIVE),url,undefined,null,f.env.POSTGRES_LOCALE]);
-  let doneReads=0;
-  state.flights.set(key,{
-    start:Date.now(),epoch:state.epoch,
-    get done(){
-      if (++doneReads>6) throw new Error("unbounded recovery loop");
-      return true;
-    },
-    failure:{probing:true,code:"D1_OVERLOADED",retryAfter:2}
+for (const probing of [false,true]) {
+  test(`a parked follower rejoins once and ${probing ? "stops on another retired probe" : "shares an ordinary failure"}`,async t=>{
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+    const f=d1Fixture();t.after(()=>f.sqlite.close());
+    const state=browseState(f.env.DB), url="https://api.test/bundles";
+    const key=JSON.stringify([archiveId(state,f.env.ARCHIVE),url,undefined,null,f.env.POSTGRES_LOCALE]);
+    const park=()=>{
+      const flight={start:Date.now(),epoch:state.epoch};
+      state.flights.set(key,flight);
+      return flight;
+    };
+    const first=park();
+    const pending=worker.fetch(new Request(url),f.env,{waitUntil(){}});
+    const complete=(flight,probing)=>Object.assign(flight,{done:true,failure:{probing,code:"D1_OVERLOADED",retryAfter:2}});
+    complete(first,true);
+    const second=park();
+    t.mock.timers.tick(8);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.queryLog.length,0);
+    complete(second,probing);
+    // A third join would incorrectly serve this failure instead of reading D1.
+    complete(park(),false);
+    t.mock.timers.tick(8);
+    const response=await pending;
+    assert.equal(response.status,probing ? 200 : 503);
+    assert.equal(f.queryLog.some(sql=>sql.includes("catalog_state")),probing);
+    if (!probing) assert.equal((await response.json()).code,"D1_OVERLOADED");
   });
-  const response=await worker.fetch(new Request(url),f.env,{waitUntil(){}});
-  assert.equal(response.status,200);
-  assert.equal(doneReads,6);
-});
+}
 
 test("Live subscription survives a slow failed probe and following cooldown",{timeout:5000},async t=>{
   t.mock.timers.enable({apis:["Date"],now:10000});
@@ -770,17 +780,27 @@ test("D1 overload inside a GraphQL field keeps retry guidance",async t=>{
   assert.equal((await response.json()).code,"D1_OVERLOADED");
 });
 
-test("sustained overload terminates a live operation after bounded retries",async t=>{
+for (const retryAfter of [undefined,null,0,-1,"60",true,Infinity])
+test(`sustained overload with ${typeof retryAfter} advice ${retryAfter} stops after four deferrals`,async t=>{
+  t.mock.method(Math,"random",()=>0.5);
   t.mock.timers.enable({apis:["Date"],now:10000});
   const state={id:"demo",initialized:true,protocol:"graphql-transport-ws"}, sent=[];
   const ws={deserializeAttachment:()=>state,send:value=>sent.push(JSON.parse(value))};
   let attempts=0, ops={one:{payload:{query:"subscription {source {id}}"},token:"a",live:true}};
   const env={SUBSCRIPTIONS:{idFromName:x=>x,get:()=>({fetch:async()=>{
-    attempts++;return Response.json({error:"busy",code:"D1_OVERLOADED"},{status:503});
+    attempts++;
+    if (retryAfter===Infinity) return new Response('{"code":"D1_OVERLOADED","retryAfter":1e999}',{status:503});
+    return Response.json({error:"busy",code:"D1_OVERLOADED",retryAfter},{status:503});
   }})}};
   const socket=new CatalogSubscriptions({getWebSockets:()=>[ws],storage:{get:async()=>structuredClone(ops),
     put:async(_,next)=>{ops=next;},setAlarm:async()=>{}}},env);
-  for(let i=0;i<8;i++){await socket.alarm();t.mock.timers.tick(20000);}
+  await socket.alarm();
+  for (const [i,delay] of [2500,4500,8500,16500].entries()) {
+    assert.equal(ops.one.retryAt,Date.now()+delay);
+    t.mock.timers.tick(delay-1);await socket.alarm();assert.equal(attempts,i+1);
+    t.mock.timers.tick(1);await socket.alarm();
+  }
+  t.mock.timers.tick(60000);await socket.alarm();
   assert.equal(attempts,5);assert.deepEqual(ops,{});
   assert.equal(sent.filter(m=>m.type==="error").length,1);
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { RefreshStatus, refreshJob } from "../src/jobs.js";
+import {Lexer} from "graphql";
 import { CatalogSubscriptions } from "../src/subscriptions.js";
 
 function memoryStorage(values = new Map()) {
@@ -39,6 +40,73 @@ test("a refreshed job list supersedes an older cached individual status",async()
   const response=await object.fetch(new Request("https://internal/?id="+running.job_id));
   assert.equal((await response.json())[0].status,"COMPLETED");
 });
+test("subscription admission parses once without persisting or forwarding the AST",async t=>{
+  const values=new Map(),storage=memoryStorage(values), lexers=new Set(), advance=Lexer.prototype.advance;
+  t.mock.method(Lexer.prototype,"advance",function(...args) {
+    if (this.source.body.includes("WatchJobs")) lexers.add(this);
+    return advance.apply(this,args);
+  });
+  storage.getAlarm=async()=>Date.now();
+  const payload={query:"subscription WatchJobs { ...Live } fragment Live on subscription_root { refresh_jobs { id } }"};
+  const state={id:"client",initialized:true,protocol:"graphql-transport-ws"};
+  const ws={deserializeAttachment:()=>state,send(){}};
+  let body;
+  const socket=new CatalogSubscriptions({storage},{SUBSCRIPTIONS:{idFromName:x=>x,get:()=>({fetch:async(_,init)=>{
+    body=JSON.parse(init.body);return Response.json({data:{refresh_jobs:[]}});
+  }})}});
+  await socket.webSocketMessage(ws,JSON.stringify({type:"subscribe",id:"watch",payload}));
+  const operation=values.get("connection:client").watch;
+  assert.equal(operation.volatile,true);
+  assert.deepEqual(operation.payload,payload);
+  assert.deepEqual(body,{payload});
+  assert.doesNotMatch(JSON.stringify(operation),/selectionSet|definitions/);
+  assert.equal(lexers.size,1);
+});
+
+test("subscription delivery hashes only comparable results and checks ownership once after I/O",async t=>{
+  const state={id:"client",protocol:"graphql-transport-ws"}, key="connection:client";
+  const values=new Map(), storage=memoryStorage(values), sent=[];
+  const ws={send:message=>sent.push(JSON.parse(message).type)};
+  const digest=t.mock.method(crypto.subtle,"digest"), get=t.mock.method(storage,"get");
+  let result;
+  const socket=new CatalogSubscriptions({storage},{SUBSCRIPTIONS:{idFromName:x=>x,
+    get:()=>({fetch:async()=>Response.json(result)})}});
+  async function emit(next,operation={token:"a",live:true}) {
+    result=next;
+    values.set(key,{watch:structuredClone(operation)});
+    get.mock.resetCalls();
+    await socket.emit(ws,state,"watch",operation);
+    assert.equal(get.mock.callCount(),1);
+    return values.get(key).watch;
+  }
+  assert.equal((await emit({data:{},extensions:{registryStream:{empty:false,cursor:"next"}}})).cursor,"next");
+  await emit({data:{},extensions:{registryStream:{empty:true,cursor:"next"}}});
+  assert.equal(await emit({errors:[{message:"bad"}]}),undefined);
+  assert.equal(await emit({data:{}},{token:"a",live:false}),undefined);
+  assert.equal(digest.mock.callCount(),0);
+  const first=await emit({data:{value:1}});
+  await emit({data:{value:1}},first);
+  assert.equal(digest.mock.callCount(),2);
+  assert.deepEqual(sent,["next","next","complete","next","complete","next"]);
+});
+
+test("a cancellation or replacement during a result hash prevents both send and write",async t=>{
+  const state={id:"client"}, key="connection:client", values=new Map(), storage=memoryStorage(values);
+  const sent=[], ws={send:message=>sent.push(message)}, put=t.mock.method(storage,"put");
+  const socket=new CatalogSubscriptions({storage},{SUBSCRIPTIONS:{idFromName:x=>x,
+    get:()=>({fetch:async()=>Response.json({data:{}})})}});
+  const hash=crypto.subtle.digest.bind(crypto.subtle);
+  let replacement;
+  t.mock.method(crypto.subtle,"digest",(...args)=>{values.set(key,replacement);return hash(...args);});
+  for (replacement of [{},{watch:{token:"new"}}]) {
+    values.set(key,{watch:{token:"old"}});
+    await socket.emit(ws,state,"watch",{token:"old",live:true});
+    assert.deepEqual(values.get(key),replacement);
+  }
+  assert.deepEqual(sent,[]);
+  assert.equal(put.mock.callCount(),0);
+});
+
 test("subscription polling waits for an in-flight evaluation of the same operation",async()=>{
   const operation={payload:{query:"{source{id}}"},token:"same"};
   const values=new Map([["connection:client",{watch:operation}]]);

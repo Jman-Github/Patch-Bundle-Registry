@@ -67,6 +67,114 @@ test("status requests coalesce, honor shared cooldowns and preserve polling quot
   await object.reserve(false);
   assert.equal(values.get("github-budget").count,26);
 });
+function statusStore() {
+  const values=new Map();
+  const storage={get:async key=>structuredClone(values.get(key)),put:async(key,value)=>values.set(key,value),
+    delete:async key=>values.delete(key),
+    list:async({prefix,limit})=>new Map([...values].filter(([key])=>key.startsWith(prefix)).slice(0,limit)),
+    transaction:async fn=>fn(storage)};
+  return {values,storage};
+}
+const statusRequest=id=>new Request("https://internal/"+(id ? "?id="+id : ""));
+
+for (const reset of ["bad","1e999","150"]) {
+  test(`rate reset ${reset} preserves a finite cooldown and honors longer advice`,async t=>{
+    t.mock.timers.enable({apis:["Date"],now:10000});
+    const {values,storage}=statusStore();
+    const upstream=t.mock.fn(async()=>new Response(null,{status:429,headers:{
+      "Retry-After":"90","X-RateLimit-Remaining":"0","X-RateLimit-Reset":reset}}));
+    const object=new RefreshStatus({storage},{JOBS_FETCH:upstream});
+    assert.equal((await object.fetch(statusRequest())).status,503);
+    const deadline=reset==="150" ? 150000 : 100000;
+    assert.equal(values.get("github-cooldown"),deadline);
+    t.mock.timers.tick(deadline-Date.now()-1);
+    assert.equal((await object.fetch(statusRequest())).status,503);
+    assert.equal(upstream.mock.callCount(),1);
+    t.mock.timers.tick(1);
+    assert.equal((await object.fetch(statusRequest())).status,503);
+    assert.equal(upstream.mock.callCount(),2);
+  });
+}
+
+test("a later short GitHub failure cannot shorten a concurrent cooldown",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  const {values,storage}=statusStore(),entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const object=new RefreshStatus({storage},{JOBS_FETCH:async url=>{
+    const individual=url.endsWith("/42");
+    if (individual) {entered.resolve();await release.promise;}
+    return new Response(null,{status:429,headers:{"Retry-After":individual ? "60" : "300"}});
+  }});
+  const short=object.fetch(statusRequest(42));
+  await entered.promise;
+  assert.equal((await object.fetch(statusRequest())).status,503);
+  release.resolve();
+  assert.equal((await short).status,503);
+  assert.equal(values.get("github-cooldown"),310000);
+});
+
+for (const evicted of [false,true]) {
+  test(`refreshing a ${evicted ? "concurrently evicted" : "resident"} job keeps the cache bounded`,async t=>{
+    const {storage,values}=statusStore(),list=t.mock.method(storage,"list");
+    for (let i=1;i<=100;i++) values.set("job:"+i,{expires:i});
+    const object=new RefreshStatus({storage},{JOBS_FETCH:async()=>{
+      if (evicted) {values.delete("job:42");values.set("job:101",{expires:101});}
+      return Response.json({...run,id:42});
+    }});
+    assert.equal((await object.fetch(statusRequest(42))).status,200);
+    assert.equal(values.get("job:42").rows[0].job_id,"42");
+    assert.equal([...values.keys()].filter(key=>key.startsWith("job:")).length,100);
+    assert.equal(values.has("job:1"),!evicted);
+    assert.equal(list.mock.callCount(),evicted ? 1 : 0);
+  });
+}
+
+for (const failure of ["job:42","recent","github-budget","github-cooldown"]) {
+  test(`storage failure on ${failure} never bypasses the GitHub gate`,async()=>{
+    const {storage}=statusStore(), get=storage.get;
+    let errors=0, calls=0;
+    storage.get=async key=>{
+      if (key===failure) {errors++;throw new Error("private");}
+      return get(key);
+    };
+    const object=new RefreshStatus({storage},{JOBS_FETCH:async()=>{calls++;return Response.json({...run,id:42});}});
+    const response=await object.fetch(statusRequest(42));
+    const mandatory=failure.startsWith("github-");
+    assert.equal(response.status,mandatory ? 503 : 200);
+    assert.equal(calls,mandatory ? 0 : 1);
+    assert.ok(errors>0);
+    assert.doesNotMatch(await response.text(),/private/);
+  });
+}
+
+test("a partial cache read cannot serve an outdated job or bypass cooldown",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:10000});
+  const {storage,values}=statusStore(), get=storage.get;
+  values.set("job:42",{rows:[{job_id:"42",status:"STARTED"}],expires:20000});
+  values.set("github-cooldown",30000);
+  storage.get=async key=>{
+    if (key==="recent") throw new Error("unavailable");
+    return get(key);
+  };
+  const upstream=t.mock.fn(async()=>Response.json({...run,id:42}));
+  const object=new RefreshStatus({storage},{JOBS_FETCH:upstream});
+  assert.equal((await object.fetch(statusRequest(42))).status,503);
+  assert.equal(upstream.mock.callCount(),0);
+});
+
+for (const status of [200,404]) {
+  test(`an optional cache write failure preserves verified status ${status}`,async()=>{
+    const {storage}=statusStore(), put=storage.put;
+    let errors=0;
+    storage.put=async(key,value)=>{
+      if(key==="job:42") {errors++;throw new Error("cache unavailable");}
+      return put(key,value);
+    };
+    const object=new RefreshStatus({storage},{JOBS_FETCH:async()=>Response.json({...run,id:42},{status})});
+    assert.equal((await object.fetch(statusRequest(42))).status,status);
+    assert.equal(errors,1);
+  });
+}
+
 test("subscription alarms isolate closed clients and stop polling inactive connections",async()=>{
   const messages=[],deleted=[];let alarms=0;
   const bad={deserializeAttachment:()=>({id:"bad",initialized:true}),send:()=>{throw new Error("Closed");},close:()=>{}};

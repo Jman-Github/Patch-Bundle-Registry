@@ -1,27 +1,20 @@
 import assert from "node:assert/strict";
-import {fileURLToPath} from "node:url";
+import {runtimeOptions,insertRows} from "./worker_runtime.mjs";
 import {Miniflare,convertV4MiniflareOptions} from "miniflare";
 import {d1Fixture} from "../worker/test/d1-fixture.js";
 
 const f=d1Fixture(237);
 const mf=new Miniflare(convertV4MiniflareOptions({
-  modules:true,scriptPath:fileURLToPath(new URL("../worker/dist/index.js",import.meta.url)),
-  compatibilityDate:"2026-10-07",compatibilityFlags:["nodejs_compat"],
+  ...runtimeOptions(),
   bindings:{CATALOG_BACKEND:"d1"},
-  d1Databases:{DB:"11111111-1111-1111-1111-111111111111"},r2Buckets:["ARCHIVE"],
-  durableObjects:{SUBSCRIPTIONS:{className:"CatalogSubscriptions",useSQLite:true},
-    REFRESH_STATUS:{className:"RefreshStatus",useSQLite:true}}
+  d1Databases:{DB:"11111111-1111-1111-1111-111111111111"},r2Buckets:["ARCHIVE"]
 }));
 try {
   const db=await mf.getD1Database("DB"),bucket=await mf.getR2Bucket("ARCHIVE");
   for (const row of f.sqlite.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type='trigger',type='index'").all())
     await db.prepare(row.sql).run();
   for (const name of ["catalog_generations","catalog_state","catalog_records"]) {
-    for (const row of f.sqlite.prepare("SELECT * FROM "+name).all()) {
-      const fields=Object.keys(row);
-      await db.prepare("INSERT INTO "+name+"("+fields.join(",")+") VALUES("+fields.map(()=>"?").join(",")+")")
-        .bind(...Object.values(row)).run();
-    }
+    await insertRows(db, name, f.sqlite.prepare("SELECT * FROM "+name).all());
   }
   for (const [key,body] of f.objects) await bucket.put(key,body);
   const request=async path=>{
@@ -121,4 +114,3 @@ try {
   f.sqlite.close();
   await mf.dispose();
 }
-

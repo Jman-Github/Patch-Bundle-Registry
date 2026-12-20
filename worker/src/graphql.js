@@ -506,9 +506,9 @@ export function subscriptionPayload(payload) {
   const errors = validate(schema, document);
   if (errors.length) throw new CatalogError(errors.map(error => error.message).join("; "));
   const stream = operation.operation === "subscription";
-  return { payload, stream };
+  return { payload, stream, document, operation };
 }
-async function executeQuery(catalog, payload, options) {
+export function prepareGraphQL(payload, subscription = false) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
       (payload.variables != null && (typeof payload.variables !== "object" || Array.isArray(payload.variables))) ||
       (payload.operationName != null && typeof payload.operationName !== "string"))
@@ -523,7 +523,7 @@ async function executeQuery(catalog, payload, options) {
   }
   const operation = getOperationAST(document, payload.operationName);
   if (!operation || (operation.operation !== "query" &&
-      !(operation.operation === "subscription" && options.subscription)))
+      !(operation.operation === "subscription" && subscription)))
     throw new CatalogError("Only named or unambiguous read-only queries are supported");
   if (!cached) {
     const errors = validate(schema, document);
@@ -537,6 +537,12 @@ async function executeQuery(catalog, payload, options) {
   }
   const variables = getVariableValues(schema, operation.variableDefinitions ?? [], payload.variables ?? {});
   if (variables.errors) return { errors: variables.errors.map(e => ({ message: e.message })) };
+  return {document,operation,variables};
+}
+async function executeQuery(catalog, payload, options) {
+  const preparedQuery = options.preparedQuery ?? prepareGraphQL(payload,options.subscription);
+  if (preparedQuery.errors) return preparedQuery;
+  const {document,operation,variables} = preparedQuery;
   const {fields, invalidDirective, bundleChildren, bundleParents} = checkedOperationFields(document, operation, variables.coerced);
   const live = fields.some(({node}) => node.name.value === "refresh_jobs" || node.name.value === "refresh_jobs_by_pk");
   if (operation.operation === "query" && !live) options.onCacheableQuery?.();
@@ -2030,7 +2036,7 @@ async function executeQuery(catalog, payload, options) {
         return rootValues[info.fieldName]?.(args,info);
       const field = info.fieldName;
       if (info.parentType.name === "historical_release" && field === "document")
-        return catalog.historyDocument(source.id,args);
+        return catalog.historyDocument(source.id,args,source);
       if (source?.__archived && catalog.historicalField) {
         const resolved = await catalog.historicalField(source,args,info,{aggregate,selectRows,graphRow,prepared});
         if (resolved.handled) return resolved.value;

@@ -45,28 +45,26 @@ def build_apps(rows, bundles, metadata):
             name = package["name"]
             if not isinstance(name, str) or not PACKAGE.fullmatch(name):
                 continue
-            info = {**records.get(name, {}), **overrides.get(name, {})}
-            if name in overrides:
-                info["metadata_source"] = "manual"
-            app = apps.setdefault(
-                name,
-                {
+            app = apps.get(name)
+            if app is None:
+                info = records.get(name, {})
+                if name in overrides:
+                    info = {**info, **overrides[name], "metadata_source": "manual"}
+                apps[name] = app = {
                     "package_name": name,
                     "app_name": info.get("app_name") or name,
                     "icon_url": safe_icon(info.get("icon_url")),
                     "metadata_source": info.get("metadata_source"),
                     "bundles": {},
-                },
-            )
-            association = app["bundles"].setdefault(
-                row["bundle_id"],
-                {
+                }
+            association = app["bundles"].get(row["bundle_id"])
+            if association is None:
+                app["bundles"][row["bundle_id"]] = association = {
                     "bundle_id": row["bundle_id"],
                     "patch_count": 0,
                     "versions": set(),
                     "unrestricted": False,
-                },
-            )
+                }
             if name not in seen:
                 association["patch_count"] += 1
                 seen.add(name)

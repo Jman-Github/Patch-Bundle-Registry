@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import {runtimeOptions} from "./worker_runtime.mjs";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { fixture } from "../worker/test/fixture.js";
 
@@ -13,13 +13,10 @@ const origin=async request=>{
 const run={id:12345678900,path:".github/workflows/catalog-updater.yml",head_branch:"bundles",
   status:"in_progress",run_started_at:"2026-10-08T00:00:00Z"};
 const mf=new Miniflare(convertV4MiniflareOptions({
-  modules:true, scriptPath:fileURLToPath(new URL("../worker/dist/index.js",import.meta.url)),
-  compatibilityDate:"2026-10-07",compatibilityFlags:["nodejs_compat"],
+  ...runtimeOptions(),
   bindings:{DATA_BASE_URL:"https://example.test/database/",CORS_ORIGINS:"https://website.test"},
   serviceBindings:{FETCH:origin,JOBS_FETCH:async request=>Response.json(
-    new URL(request.url).pathname.includes("/actions/runs/") ? run : {workflow_runs:[run]})},
-  durableObjects:{SUBSCRIPTIONS:{className:"CatalogSubscriptions",useSQLite:true},
-    REFRESH_STATUS:{className:"RefreshStatus",useSQLite:true}}
+    new URL(request.url).pathname.includes("/actions/runs/") ? run : {workflow_runs:[run]})}
 }));
 const sockets=[];
 async function connect(protocol) {
