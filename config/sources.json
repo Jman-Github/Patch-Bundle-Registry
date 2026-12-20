@@ -6054,5 +6054,45 @@
     "patches": "https://github.com/Ashishsri2018/quickedit-patches",
     "integrations": false,
     "disabled": false
+  },
+  "gboardsamsung-gigaam-patches": {
+    "patches": "https://github.com/ElectroUndead/GboardSamsung-GigaAM-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "ezorith-patches": {
+    "patches": "https://github.com/Ezorith/ezorith-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bestest-patches": {
+    "patches": "https://github.com/HelioFloxZ/bestest-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "craft": {
+    "patches": "https://github.com/Idoatelunch/Craft",
+    "integrations": false,
+    "disabled": false
+  },
+  "nql-patches": {
+    "patches": "https://github.com/nguoiquanli/nql-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bliola-patches": {
+    "patches": "https://github.com/rlauuzo/bliola-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "fastic-patches": {
+    "patches": "https://github.com/stimfree/fastic-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-detox-patches": {
+    "patches": "https://github.com/tshrwbl/morphe-detox-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
