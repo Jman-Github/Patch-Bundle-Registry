@@ -5535,11 +5535,6 @@
     "integrations": false,
     "disabled": false
   },
-  "cinemana-morphe-patches": {
-    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "twitcasting-patches": {
     "patches": "https://github.com/t1224-dev/twitcasting-patches",
     "integrations": false,
