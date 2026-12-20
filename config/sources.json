@@ -6094,10 +6094,5 @@
     "patches": "https://github.com/tshrwbl/morphe-detox-patches",
     "integrations": false,
     "disabled": false
-  },
-  "patches": {
-    "patches": "https://gitlab.com/yologurt/patches",
-    "integrations": false,
-    "disabled": false
   }
 }
