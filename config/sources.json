@@ -1210,11 +1210,6 @@
     "integrations": false,
     "disabled": false
   },
-  "heliofloxz": {
-    "patches": "https://github.com/HelioFloxZ/HelioFloxZ-Patches",
-    "integrations": false,
-    "disabled": false
-  },
   "ahmedyarub": {
     "patches": "https://github.com/ahmedyarub/morphe-patches",
     "integrations": false,
@@ -6067,11 +6062,6 @@
   },
   "quickedit-patches": {
     "patches": "https://github.com/Ashishsri2018/quickedit-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "cinemana-morphe-patches": {
-    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
     "integrations": false,
     "disabled": false
   }
