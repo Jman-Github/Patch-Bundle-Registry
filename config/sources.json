@@ -2505,11 +2505,6 @@
     "integrations": false,
     "disabled": false
   },
-  "cordly": {
-    "patches": "https://github.com/lildanlid1/Cordly",
-    "integrations": false,
-    "disabled": false
-  },
   "mpvex-patches": {
     "patches": "https://github.com/kyurem39/mpvEx-patches",
     "integrations": false,
