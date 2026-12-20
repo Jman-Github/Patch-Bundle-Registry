@@ -6059,20 +6059,5 @@
     "patches": "https://github.com/Ashishsri2018/quickedit-patches",
     "integrations": false,
     "disabled": false
-  },
-  "heliofloxz-patches": {
-    "patches": "https://github.com/HelioFloxZ/HelioFloxZ-Patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "cinemana-morphe-patches": {
-    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "cordly": {
-    "patches": "https://github.com/lildanlid1/Cordly",
-    "integrations": false,
-    "disabled": false
   }
 }
