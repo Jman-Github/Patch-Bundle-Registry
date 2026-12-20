@@ -6054,20 +6054,5 @@
     "patches": "https://github.com/Ashishsri2018/quickedit-patches",
     "integrations": false,
     "disabled": false
-  },
-  "heliofloxz-patches": {
-    "patches": "https://github.com/HelioFloxZ/HelioFloxZ-Patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "fujifilm-app": {
-    "patches": "https://github.com/henry10100/Fujifilm-app",
-    "integrations": false,
-    "disabled": false
-  },
-  "cinemana-morphe-patches": {
-    "patches": "https://github.com/iSoFe/cinemana-morphe-patches",
-    "integrations": false,
-    "disabled": false
   }
 }
