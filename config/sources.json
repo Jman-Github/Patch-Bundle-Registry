@@ -1865,11 +1865,6 @@
     "integrations": false,
     "disabled": false
   },
-  "sqzass": {
-    "patches": "https://github.com/sqzass/patches",
-    "integrations": false,
-    "disabled": false
-  },
   "sailhighsea": {
     "patches": "https://github.com/SailHighSea/sailhighsea-patches",
     "integrations": false,
@@ -4475,11 +4470,6 @@
     "integrations": false,
     "disabled": false
   },
-  "patches": {
-    "patches": "https://gitlab.com/yologurt/patches",
-    "integrations": false,
-    "disabled": false
-  },
   "gboard-patches-2": {
     "patches": "https://github.com/havaem/Gboard-patches",
     "integrations": false,
@@ -5257,11 +5247,6 @@
   },
   "morphe-patches-43": {
     "patches": "https://github.com/nibih/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "gin-patches": {
-    "patches": "https://gitlab.com/ginDoki19/gin-patches",
     "integrations": false,
     "disabled": false
   },
