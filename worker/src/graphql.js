@@ -1215,15 +1215,14 @@ async function executeQuery(catalog, payload, options) {
       return rows;
     }
     if (kind === "refresh_jobs") {
-      if (!tables.refresh_jobs) {
+      return tables.refresh_jobs ??= (async () => {
         const recorded = catalog.manifest.files["refresh-jobs.json"] ?
           await catalog.file("refresh-jobs.json") : [];
         let live = [];
         try { live = catalog.liveJobs ? await catalog.liveJobs() : []; }
         catch (error) { if (!recorded.length) throw error; }
-        tables.refresh_jobs = mergeJobs(recorded, live).map(row => graphRow(kind, row));
-      }
-      return tables.refresh_jobs;
+        return mergeJobs(recorded, live).map(row => graphRow(kind, row));
+      })();
     }
     await ensureGraph();
     if (kind === "source_metadata") {

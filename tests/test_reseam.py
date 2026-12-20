@@ -74,7 +74,7 @@ def test_reseam_catalog_preserves_publisher_and_native_import(tmp_path, family):
 
 
 def test_native_runtime_checksum_and_cache(tmp_path, monkeypatch):
-    content = b"fixture executable"
+    content = b"fixture executable" * 65536 + b"!"
     calls = []
 
     def stream(*args, **kwargs):
@@ -99,9 +99,16 @@ def test_native_runtime_checksum_and_cache(tmp_path, monkeypatch):
             }
         },
     }
-    assert install(runtime, tmp_path)["available"]
-    assert install(runtime, tmp_path)["available"]
+    installed = install(runtime, tmp_path)
+    assert installed["available"]
+    monkeypatch.setattr(type(tmp_path), "read_bytes", lambda self: pytest.fail("whole-file read"))
+    assert install(runtime, tmp_path) == installed
     assert len(calls) == 1
+    with open(installed["executable"], "r+b") as cached:
+        cached.seek(-1, 2)
+        cached.write(b"?")
+    assert install(runtime, tmp_path) == installed
+    assert len(calls) == 2
     runtime["executables"]["linux-x64"]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="checksum"):
         install(runtime, tmp_path)

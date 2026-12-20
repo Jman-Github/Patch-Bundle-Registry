@@ -394,6 +394,13 @@ async function packagePage(catalog, params) {
   page.data = page.data.map(row => ({...row, versions: row.versions.filter(v => links.get(row.name).has(v))}));
   return page;
 }
+// Use the validated SQL window, before hydration or response trimming. An
+// empty page after a skip cannot distinguish an exact end from an overshoot.
+function pageTotal(catalog, kind, {limit,offset,where,include_archived}, rows) {
+  if (rows.length < limit && (rows.length || offset === 0)) return offset + rows.length;
+  return catalog.count(kind,{where,include_archived});
+}
+
 async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
   const originalPath = url.pathname.replace(/\/$/, "");
   if (/^\/api\/v1\/api(?:\/|$)/.test(originalPath)) throw new CatalogError("Endpoint not found", 404);
@@ -402,7 +409,7 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
   if (catalog.rows && path === "/catalog/bundles") {
     if (params.get("generation") !== catalog.manifest.generation)
       throw new CatalogError("Catalog changed; restart pagination",409);
-    const where = {source:{enabled:{_eq:true}}};
+    const where = {}; // D1 public bundle visibility already requires an enabled source.
     if (params.has("ids")) {
       const ids = params.get("ids").split(",");
       if (params.has("source") || ids.length > 80 || ids.some(id => !/^[a-f0-9]{1,64}$/.test(id)))
@@ -411,7 +418,8 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
     } else if (params.has("source")) where.source_fk = {_in:await catalog.sourceIds(params.get("source"))};
     else where.is_latest = {_eq:true};
     const args = {limit:Number(params.get("limit") ?? 100),offset:Number(params.get("offset") ?? 0),where,allowDeepOffset:true};
-    const data = await catalog.browserBundles(await catalog.restRows(await catalog.rows("bundle",args)));
+    const rows = await catalog.rows("bundle",args);
+    const data = await catalog.browserBundles(await catalog.restRows(rows));
     // Browsing needs summaries; changelogs and full source inventories are loaded on demand.
     for (const row of data) {
       row.description = row.description ? "Available" : "";
@@ -420,7 +428,7 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
         row.source = source;
       }
     }
-    const total = await catalog.count("bundle",{where});
+    const total = await pageTotal(catalog,"bundle",args,rows);
     return {data,total,generation:catalog.manifest.generation};
   }
   if (catalog.rows && path === "/catalog/patches") {
@@ -478,8 +486,9 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
     }
     const args = {where,limit:Number(params.get("limit") ?? 25),offset:Number(params.get("offset") ?? 0),
       include_archived:true,generation:params.get("generation")};
-    return {generation:catalog.manifest.generation,data:await catalog.restRows(await catalog.rows(historicalKind,args)),
-      total:await catalog.count(historicalKind,{where,include_archived:true}),limit:args.limit,offset:args.offset};
+    const rows = await catalog.rows(historicalKind,args);
+    return {generation:catalog.manifest.generation,data:await catalog.restRows(rows),
+      total:await pageTotal(catalog,historicalKind,args,rows),limit:args.limit,offset:args.offset};
   }
   if (catalog.history && path.startsWith("/history/")) {
     const documentMatch = path.match(/^\/history\/releases\/([a-f0-9]{24})\/document$/);
@@ -495,7 +504,7 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
     if (path === "/history/sources") {
       const args = {limit:Number(params.get("limit") ?? 25),offset:Number(params.get("offset") ?? 0),generation:params.get("generation")};
       const rows = await catalog.rows("history_source",args);
-      return {data:await catalog.restRows(rows),total:await catalog.count("history_source"),...args,generation:catalog.manifest.generation};
+      return {data:await catalog.restRows(rows),total:await pageTotal(catalog,"history_source",args,rows),...args,generation:catalog.manifest.generation};
     }
   }
   if (catalog.rows && ["/sources","/bundles","/releases"].includes(path)) {
@@ -518,10 +527,10 @@ async function rest(catalog, url, env = {}, summaryOrigin = undefined) {
       const restOrder = restArgs(params,["id"]);
       const direction = restOrder.order_by?.id ?? "asc";
       const args = {...restOrder,where,order_by:{catalog_id:direction}};
-      if (kind === "bundle") args.where = {...where,source:{...(where.source ?? {}),enabled:{_eq:true}}};
-      const rows = await catalog.restRows(await catalog.rows(kind,args));
-      const data = kind === "bundle" ? await catalog.checkedBundles(rows) : rows;
-      return {data,total:await catalog.count(kind,{where:args.where}),limit:args.limit,offset:args.offset};
+      const rows = await catalog.rows(kind,args);
+      const hydrated = await catalog.restRows(rows);
+      const data = kind === "bundle" ? await catalog.checkedBundles(hydrated) : hydrated;
+      return {data,total:await pageTotal(catalog,kind,args,rows),limit:args.limit,offset:args.offset};
     }
     const args={...restArgs(params,kind==="bundle"?["id","version","created_at","patch_count"]:["id","url","repo"]),where};
     // D1 validates SQL filters before testing candidates. Keep that error order.

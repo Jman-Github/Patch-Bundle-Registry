@@ -27,6 +27,22 @@ class HistoricalQueueTest {
         return folder
     }
 
+    @Test fun onlyMatchingTerminalFailuresReadTheFingerprint() {
+        val record = ExtractionRecord("v1", "url", "failed", "a".repeat(64), terminal = true,
+            bundle_type = "Morphe:V1", failure_fingerprint = "current")
+        var reads = 0
+        fun paused(candidate: ExtractionRecord, digest: String? = null) =
+            pausedFailure(candidate, "v1", "url", "Morphe:V1", digest) { reads++; "current" }
+        kotlin.test.assertFalse(paused(record.copy(terminal = false)))
+        kotlin.test.assertFalse(paused(record.copy(status = "verified")))
+        kotlin.test.assertFalse(paused(record.copy(version = "v2")))
+        kotlin.test.assertFalse(paused(record, "b".repeat(64)))
+        assertEquals(0, reads)
+        kotlin.test.assertTrue(paused(record))
+        kotlin.test.assertFalse(paused(record.copy(failure_fingerprint = "old")))
+        assertEquals(2, reads)
+    }
+
     @Test fun `malformed metadata does not stop the historical queue`() {
         val malformed = entry("malformed", null, null)
         File(malformed, "malformed-stable-patches-bundle.json").writeText("""{"patches":[],"bundle_type":{},"provider_digest":{}}""")
@@ -277,7 +293,7 @@ class HistoricalQueueTest {
             recordFile.writeText(Json.encodeToString(impossible))
             assertEquals(listOf(folder), historicalCandidates(directory, 1, "runtime"))
             kotlin.test.assertFalse(pausedFailure(impossible, record.version, record.download_url,
-                "ReVanced:v22", null, "runtime"))
+                "ReVanced:v22", null) { "runtime" })
             recordFile.writeText(Json.encodeToString(record))
             assertEquals(emptyList(), historicalCandidates(directory, 1, "runtime"))
         } finally { directory.deleteRecursively() }

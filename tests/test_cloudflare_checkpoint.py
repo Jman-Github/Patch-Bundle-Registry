@@ -24,6 +24,52 @@ def setup(root, monkeypatch):
     return memory, folder
 
 
+def test_checkpoint_rejects_wrong_upload_digest(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    memory.checkpoint()
+    previous = memory.objects[checkpoint.MANIFEST_KEY]
+    (folder / "one.json").write_text("{}")
+    monkeypatch.setattr(checkpoint.BlobCache, "_upload_hashed", lambda *args: "f" * 64)
+    with pytest.raises(ValueError, match="Checkpoint upload digest mismatch"):
+        memory.checkpoint()
+    assert memory.objects[checkpoint.MANIFEST_KEY] == previous
+
+
+def test_checkpoint_hashes_emitted_bytes_without_digest_pass(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    for index in range(20):
+        (folder / f"{index}.json").write_bytes('{"x":"é🌐"}\n'.encode())
+    groups = {}
+    for path in folder.glob("*.json"):
+        name = path.relative_to(tmp_path).as_posix()
+        groups.setdefault(checkpoint.bucket(name), {})[name] = path.read_bytes().decode()
+    monkeypatch.setattr(hashlib, "file_digest", lambda *args: pytest.fail("second digest pass"))
+    memory.checkpoint()
+    manifest = json.loads(memory.objects[checkpoint.MANIFEST_KEY])
+    for group, data in groups.items():
+        raw = checkpoint.encode(data)
+        digest = hashlib.sha256(raw).hexdigest()
+        assert manifest["blocks"][group] == digest
+        assert gzip.decompress(memory.objects[checkpoint.PREFIX + digest + ".json.gz"]) == raw
+    memory.checkpoint()
+
+
+def test_checkpoint_rejects_changed_block_before_upload(tmp_path, monkeypatch):
+    memory, folder = setup(tmp_path, monkeypatch)
+    memory.checkpoint()
+    original = memory.objects.copy()
+    (folder / "one.json").write_text("{}")
+    read = Path.read_bytes
+
+    def tamper(path):
+        return b"{}" if path.parent.parent.name.startswith("checkpoint-blocks-") else read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tamper)
+    with pytest.raises(ValueError, match="Checkpoint block changed"):
+        memory.checkpoint()
+    assert memory.objects == original
+
+
 def test_incremental_checkpoint_uploads_only_changed_content_and_complete_manifest(
     tmp_path, monkeypatch
 ):

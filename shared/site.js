@@ -88,12 +88,12 @@ export function patchMatchesSearch(patch, query, terms = query.trim().toLowerCas
 }
 
 export function repositoryNames(bundle) {
+    // Publisher metadata takes precedence over the tracked URL after a rename.
+    if (bundle.ownerName && bundle.repoName) return { tracked: bundle.ownerName + "/" + bundle.repoName, renamed: "" };
     let tracked;
     try { tracked = decodeURIComponent(new URL(bundle.sourceUrl).pathname).replace(/^\/+|\/+$/g, ""); }
     catch { tracked = [bundle.ownerName, bundle.repoName].filter(Boolean).join("/"); }
-    const current = bundle.ownerName && bundle.repoName ? bundle.ownerName + "/" + bundle.repoName : "";
-    // Show the current repository name once, including after a rename.
-    return { tracked: current || tracked, renamed: "" };
+    return { tracked, renamed: "" };
 }
 
 export function matchesReleaseFilter(bundle, filter) {

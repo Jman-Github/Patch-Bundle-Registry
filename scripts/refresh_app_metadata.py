@@ -544,9 +544,12 @@ def refresh(
     repositories = [
         (source, base, urls, state.setdefault(source, {})) for source, base, urls in REPOSITORIES
     ]
-    cached_index = {
-        package for _, _, _, cache in repositories for package in cache.get("applications", {})
-    }
+    # Preserve the old key-set validation before any provider I/O. Normal
+    # dictionaries already guarantee hashable keys and need no copy.
+    indexes_before_refresh = (cache.get("applications", {}) for _, _, _, cache in repositories)
+    cached_indexes = [
+        index if isinstance(index, dict) else set(index) for index in indexes_before_refresh
+    ]
     apps = state.setdefault("apps", {})
     manifest = read_json(root / "database/manifest.json", {})
     snapshot = root / "database" / manifest.get("snapshot", "")
@@ -566,11 +569,12 @@ def refresh(
 
     pending = sum(
         unchecked(package)
-        and package not in cached_index
+        and not any(package in index for index in cached_indexes)
         and package not in overrides
         and PACKAGE.fullmatch(package) is not None
         for package in wanted
     )
+    del cached_indexes
     backfill = pending > 50 and (max_play is None or max_play > 50)
     max_play = (1500 if backfill else 50) if max_play is None else max_play
     budget = (1800 if backfill else 180) if budget is None else budget
@@ -638,19 +642,33 @@ def refresh(
                     if time.monotonic() >= deadline:
                         break
 
-    indexed = {}
-    for _, _, _, cache in repositories:
-        for package, info in cache.get("applications", {}).items():
-            indexed.setdefault(package, {**info, "checked_at": cache.get("checked_at")})
-            if not indexed[package].get("icon_url") and info.get("icon_url"):
-                indexed[package]["icon_url"] = info["icon_url"]
+    # Keep complete provider caches, but merge only the packages in this catalog.
+    indexes = [
+        (cache.get("applications", {}), cache.get("checked_at")) for _, _, _, cache in repositories
+    ]
+    # Validate even unused entries before saving or starting individual lookups.
+    for applications, _ in indexes:
+        if not isinstance(applications, dict) or not all(
+            isinstance(info, dict) for info in applications.values()
+        ):
+            raise ValueError("Invalid application index")
+    indexed = set()
     for package in wanted:
-        if package in indexed:
-            apps[package] = {
-                **indexed[package],
-                "icon_url": indexed[package].get("icon_url")
-                or apps.get(package, {}).get("icon_url"),
-            }
+        record = None
+        for applications, checked_at in indexes:
+            if package not in applications:
+                continue
+            info = applications[package]
+            if record is None:
+                record = {**info, "checked_at": checked_at}
+            elif info.get("icon_url"):
+                record["icon_url"] = info["icon_url"]
+            if record.get("icon_url"):
+                break
+        if record is not None:
+            record["icon_url"] = record.get("icon_url") or apps.get(package, {}).get("icon_url")
+            apps[package] = record
+            indexed.add(package)
     save_state()  # Preserve the bulk index even if a long backfill is interrupted.
     candidates = sorted(
         wanted,

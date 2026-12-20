@@ -68,6 +68,10 @@ def _gitlab_release_project(path):
 
 
 def normalize_source(value, root=ROOT):
+    return _source_and_kind(value, root)[0]
+
+
+def _source_and_kind(value, root):
     parsed = urlparse(value if "://" in value else "https://" + value)
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
         raise ValueError("Expected a repository URL without credentials")
@@ -92,7 +96,7 @@ def normalize_source(value, root=ROOT):
     if kind != "gitlab":
         parts = parts[:2]
     scheme = parsed.scheme if authority != "github.com" else "https"
-    return scheme + "://" + authority + "/" + "/".join(parts)
+    return scheme + "://" + authority + "/" + "/".join(parts), kind
 
 
 def configured_source_key(value, configured, root):
@@ -107,9 +111,8 @@ def configured_source_key(value, configured, root):
 
 
 def endpoint(value, releases=True, root=ROOT):
-    url = normalize_source(value, root)
+    url, kind = _source_and_kind(value, root)
     parsed = urlparse(url)
-    kind = hosts(root)[parsed.netloc.lower()]
     path = parsed.path.strip("/")
     origin = parsed.scheme + "://" + parsed.netloc
     if kind == "github":
@@ -198,12 +201,12 @@ def release_inventory_url(api_url):
 
 
 def auth_headers(value, root=ROOT):
-    parsed = urlparse(normalize_source(value, root))
+    url, kind = _source_and_kind(value, root)
+    parsed = urlparse(url)
     headers = {"Accept": "application/json", "User-Agent": "Patch-Bundle-Registry"}
     # Normalization upgrades GitHub aliases. Check the original scheme as well.
     if parsed.scheme != "https" or ("://" in value and urlparse(value).scheme != "https"):
         return headers
-    kind = hosts(root)[parsed.netloc.lower()]
     tokens = json.loads(os.environ.get("GIT_HOST_TOKENS") or "{}")
     token = tokens.get(parsed.netloc.lower()) or (
         os.environ.get("GH_PAT")

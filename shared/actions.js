@@ -21,16 +21,17 @@ export function iconAction(kind, label, escape, {href, copy, disabled = false} =
     const tag = safeHref ? "a" : "button";
     const target = safeHref ? `href="${escape(safeHref)}" target="_blank" rel="noopener noreferrer"` :
         `type="button" ${disabled ? "disabled" : ""} data-copy-text="${escape(copy ?? "")}"`;
-    return `<${tag} class="icon-action" ${target} aria-label="${escape(label)}" data-tooltip="${escape(label)}">
+    const text = escape(label);
+    return `<${tag} class="icon-action" ${target} aria-label="${text}" data-tooltip="${text}">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[kind]}</svg>
-        <span class="action-tooltip" aria-hidden="true">${escape(label)}</span></${tag}>`;
+        <span class="action-tooltip" aria-hidden="true">${text}</span></${tag}>`;
 }
 
 /** Reseam releases support two import contracts; keep the choice local to this card. */
 export function importFormatAction(escape, registryUrl, reseamUrl, registryDisabled = false) {
     const choices = [
-        ["Registry URL (URV)", registryUrl, registryDisabled],
-        ["Reseam Manager JSON", reseamUrl, false]
+        [escape("Registry URL (URV)"), registryUrl, registryDisabled],
+        [escape("Reseam Manager JSON"), reseamUrl, false]
     ];
     return `<span class="copy-format-menu">
         <button type="button" class="icon-action copy-format-trigger"
@@ -41,9 +42,9 @@ export function importFormatAction(escape, registryUrl, reseamUrl, registryDisab
         </button>
         <span class="copy-format-options" role="group" aria-label="Import link format" hidden>
             ${choices.map(([label, url, disabled]) => `<button type="button" class="icon-action copy-format-option"
-                data-copy-text="${escape(url)}" data-tooltip="Copy ${escape(label)}"
-                aria-label="Copy ${escape(label)}" ${disabled ? "disabled" : ""}>${escape(label)}
-                <span class="action-tooltip" aria-hidden="true">Copy ${escape(label)}</span></button>`).join("")}
+                data-copy-text="${escape(url)}" data-tooltip="Copy ${label}"
+                aria-label="Copy ${label}" ${disabled ? "disabled" : ""}>${label}
+                <span class="action-tooltip" aria-hidden="true">Copy ${label}</span></button>`).join("")}
         </span>
     </span>`;
 }

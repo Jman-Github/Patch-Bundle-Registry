@@ -229,6 +229,7 @@ export async function readCatalogDocument(object, generation) {
 export class D1Catalog extends Catalog {
   #releaseRows;
   #readSavedDocument;
+  #documentSizes;
   constructor(env, {cacheDocuments = false, bookmark = "first-primary"} = {}) {
     super("https://catalog.invalid/", fetch);
     this.env = env;
@@ -1537,9 +1538,17 @@ export class D1Catalog extends Catalog {
     let bytes, total;
     if (row.document_key) {
       const key = "objects/"+row.document_key;
-      const metadata = await readArchive(this.env.ARCHIVE,"head",key);
-      if (!metadata) throw new CatalogError("Release document unavailable",503);
-      total = metadata.size;
+      // Only the immutable size is shared. Each range keeps its own read slot.
+      const sizes = this.#documentSizes ??= new Map();
+      if (!sizes.has(key)) {
+        const size = readArchive(this.env.ARCHIVE,"head",key).then(metadata => {
+          if (!metadata) throw new CatalogError("Release document unavailable",503);
+          return metadata.size;
+        });
+        sizes.set(key,size);
+        size.catch(() => sizes.delete(key));
+      }
+      total = await sizes.get(key);
       if (offset >= total) bytes = new Uint8Array();
       else {
         const object = await readArchive(this.env.ARCHIVE,"get",key,{range:{offset,length:limit}});

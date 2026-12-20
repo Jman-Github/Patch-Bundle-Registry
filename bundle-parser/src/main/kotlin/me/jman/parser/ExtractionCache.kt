@@ -169,10 +169,19 @@ internal class RuntimeResultCache(
     private val entries = LinkedHashMap<String, Pair<RuntimeResult, Long>>(16, 0.75f, true)
     private var bytes = 0L
     @Synchronized operator fun get(key: String): RuntimeResult? = entries[key]?.first
-    @Synchronized operator fun set(key: String, result: RuntimeResult) {
+    operator fun set(key: String, result: RuntimeResult) = put(key, result, protectAudit = false)
+
+    fun put(key: String, result: RuntimeResult, protectAudit: Boolean) {
         val weight = 256L + 2L * (result.patches?.toString()?.length ?: 0) +
             2L * (result.reseamBundle?.toString()?.length ?: 0) +
             result.attempts.sumOf { 128L + 2L * (it.runtime.length + it.status.length + (it.cause?.length ?: 0)) }
+        store(key, result, weight, protectAudit)
+    }
+
+    @Synchronized private fun store(key: String, result: RuntimeResult, weight: Long, protectAudit: Boolean) {
+        // A different source can seed an older checkpoint while this artifact is being audited.
+        if (protectAudit && result.completenessVersion < AUDITED_EXPORT_COMPLETENESS &&
+            (entries[key]?.first?.completenessVersion ?: 0) >= AUDITED_EXPORT_COMPLETENESS) return
         entries.remove(key)?.let { bytes -= it.second }
         if (weight > maxBytes) return
         entries[key] = result to weight
@@ -245,12 +254,7 @@ internal object ExtractionCache {
 
     private fun putValidated(family: String, result: RuntimeResult) {
         val cacheKey = key(family, requireNotNull(result.hash))
-        // A different source can seed an older checkpoint while this artifact is being audited.
-        synchronized(results) {
-            if (family in exportFamilies && result.completenessVersion < AUDITED_EXPORT_COMPLETENESS &&
-                (results[cacheKey]?.completenessVersion ?: 0) >= AUDITED_EXPORT_COMPLETENESS) return
-            results[cacheKey] = result
-        }
+        results.put(cacheKey, result, protectAudit = family in exportFamilies)
     }
 
     fun readAndSeed(family: String, record: ExtractionRecord?, bytes: ByteArray) =

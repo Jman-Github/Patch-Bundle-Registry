@@ -70,6 +70,54 @@ def test_apps_check_icon_once_across_repeated_packages(monkeypatch):
     icon.assert_called_once_with(app["icon_url"])
 
 
+@pytest.mark.parametrize("damage", [None, "source", "bundle", "bundles", "packages"])
+def test_repeated_postings_still_validate_every_row_and_page(tmp_path, damage, monkeypatch):
+    fixture(tmp_path)
+    manifest = db.build_database(tmp_path)
+    path, _ = snapshot(tmp_path, manifest)
+    index = db.read_json(path / "patch-index.json")
+    first, = index["pages"]
+    second = "patches/00001.json"
+    index["pages"].append(second)
+    row, = db.read_json(path / first)
+    for group in ("bundles", "packages"):
+        if damage != group:
+            for pages in index[group].values():
+                pages.append(second)
+    duplicate = row.copy()
+    if damage in ("source", "bundle"):
+        duplicate[f"{damage}_id"] = "unknown"
+        if damage == "bundle":
+            index["bundles"]["unknown"] = [second]
+    for name, value in ((second, [row, duplicate]), ("patch-index.json", index)):
+        data = db.encoded(value)
+        (path / name).write_bytes(data)
+        manifest["files"][name] = {"bytes": len(data), "sha256": db.digest(data)}
+    manifest["counts"]["patches"] = 3
+    write(tmp_path / "database/manifest.json", manifest)
+    if damage is None:
+        checks = []
+
+        class Postings(list):
+            def __contains__(self, page):
+                checks.append(page)
+                return super().__contains__(page)
+
+        def parse(data):
+            value = json.loads(data)
+            if value == index:
+                for group in ("bundles", "packages"):
+                    for key, pages in value[group].items():
+                        value[group][key] = Postings(pages)
+            return value
+
+        monkeypatch.setattr(validate_database, "json", Mock(loads=parse))
+        assert validate_database.validate(tmp_path) == manifest
+        assert checks == [first, first, second, second]
+    else:
+        with pytest.raises(AssertionError):
+            validate_database.validate(tmp_path)
+
 def test_snapshot_parsed_once_per_file(tmp_path, monkeypatch):
     fixture(tmp_path)
     manifest = db.build_database(tmp_path)

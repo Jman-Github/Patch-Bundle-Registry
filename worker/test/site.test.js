@@ -283,63 +283,91 @@ test("Latest stats reuse selected ids and compare each contender once", () => {
 
 test("Pickers build no cards and a displayed card resolves images once", () => {
   const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
-  let images = 0;
+  let images = 0, parses = 0;
   const summaries = ["old", "new"].map(id => ({id,version:id,source:{url:"https://example.test/team/video"}}));
-  const context = {URL,summaries,sourceVersions:summaries,currentSourceUrl:"",currentBundleVersion:"",
+  const context = {URL:class extends URL { constructor(value){super(value);parses++;} },summaries,sourceVersions:summaries,currentSourceUrl:"",currentBundleVersion:"",
     currentBundleType:"",currentFilter:"latest",currentLatestIds:new Set(["new"]),matchesReleaseFilter,
     sourceFilter:{replaceChildren(...options){this.options=options;}},bundleVersionFilter:{replaceChildren(...options){this.options=options;}},
     versionPicker:{sync(){}},syncSourceFilter(){},Option:function(label,value){Object.assign(this,{label,value});},
-    sourceName:()=>"team/video",bundleImages(row){images++;return bundleImages(row);}};
-  runInNewContext(source.slice(source.indexOf("function sourceOptionLabel("),source.indexOf("async function renderReleaseFeed(")),context);
+    bundleImages(row){images++;return bundleImages(row);}};
+  runInNewContext(source.slice(source.indexOf("function sourceOptionLabel("),source.indexOf("async function renderReleaseFeed(")) +
+    source.slice(source.indexOf("function sourceName("),source.indexOf("function releaseTagUrl(")),context);
   context.populateSourceOptions();
   context.populateVersionOptions();
   assert.deepEqual(context.sourceFilter.options.map(o=>o.label),["All sources","team / video"]);
   assert.deepEqual(context.bundleVersionFilter.options.map(o=>o.value),["","new"]);
   assert.equal(images,0);
+  assert.equal(parses,1);
+  context.summaries=[...summaries,{source:{url:"https://mirror.test/team/video"}}];
+  context.populateSourceOptions();
+  assert.deepEqual(context.sourceFilter.options.map(o=>o.label),["All sources","team / video (example.test)","team / video (mirror.test)"]);
+  assert.equal(context.sourceOptionLabel({sourceUrl:"bad",ownerName:"team",repoName:"repo"}),"team / repo");
+  assert.equal(context.sourceOptionLabel({sourceUrl:"https://host/group/team/name%20here/"}),"group/team / name%20here");
   context.transformBundle(summaries[1]);
   assert.equal(images,1);
+});
+
+test("Repository labels skip parsing when publisher names are complete", () => {
+  let reads=0;
+  const bundle={ownerName:"team",repoName:"video",get sourceUrl(){reads++;return "https://host/old/repo";}};
+  assert.equal(repositoryNames(bundle).tracked,"team/video");
+  assert.equal(reads,0);
+  bundle.repoName="";
+  assert.equal(repositoryNames(bundle).tracked,"old/repo");
+  assert.equal(reads,1);
 });
 
 test("Empty patch searches skip patch text", () => {
   assert(patchMatchesSearch({get name(){assert.fail("idle text read");}},"  "));
 });
 
-test("Browse skips idle text, prepares one package matcher and deduplicates only accepted rows", async () => {
+test("Browse skips idle text, prepares one package matcher and stops after an accepted row", async () => {
   const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
   const {packageQueryMatcher} = await import("../../shared/catalog.js");
-  let transformed=0, prepared=0, text=0;
+  let checks=0, prepared=0, text=0;
   const row = {bundle_id:"bundle",id:"a",packages:[{name:"com.video",versions:["1"]}]};
   const context = {currentTab:"bundles",currentSearchQuery:"",currentPackageFilter:"",currentSourceUrl:"",
     currentBundleVersion:"",currentBundleType:"",currentFilter:"all",searchSequence:0,filteredBundles:[],
     allBundles:[{id:"bundle",description:{toString(){text++;return "text";}}}],status:{},resetFilters:{},searchRetry:{},
     saveBrowsePreferences(){},setupVirtualizer(){},resetResultsScroll(){},updateStatus(){},matchesReleaseFilter,
-    packageQueryMatcher(q){prepared++;return packageQueryMatcher(q);},
-    transformPatch(p){transformed++;return p;},
-    catalog:{patchRows:async()=>({rows:[{...row,packages:[]},row,row,{...row,id:"b"}],next_cursor:null})}};
+    packageQueryMatcher(q){
+      prepared++;
+      const matches=packageQueryMatcher(q);
+      return (...args)=>{checks++;return matches(...args);};
+    },
+    catalog:{preparePatchRows:()=>async()=>({rows:[{...row,packages:[{name:"wrong",versions:[]}]},row,row,{...row,id:"b"}],next_cursor:null})}};
   runInNewContext(source.slice(source.indexOf("async function renderFilteredBundles("),source.indexOf("function renderFilteredApps(")),context);
   await context.renderFilteredBundles();
   assert.equal(text,0);
   context.currentPackageFilter="com.video@1";
   await context.renderFilteredBundles();
-  assert.deepEqual(Array.from(context.filteredBundles[0].patches,p=>p.id),["a","b"]);
+  assert.deepEqual(context.filteredBundles,context.allBundles);
+  assert.equal(context.filteredBundles[0],context.allBundles[0]);
   assert.equal(prepared,1);
-  assert.equal(transformed,2);
+  assert.equal(checks,2);
   assert.equal(text,0);
 });
 
 test("Grid setup reads width once and uses the same column count for row grouping", () => {
   const source = readFileSync(new URL("../../web/app.js", import.meta.url), "utf8");
-  let widths = 0;
-  const context = {ROW_GAP:16,MIN_COLUMN_WIDTH:380,window:{scrollY:0},
+  let widths = 0, slices = 0;
+  const cards = [1,2,3,4,5], rendered = [];
+  cards.slice = (...args) => { slices++; return Array.prototype.slice.call(cards,...args); };
+  const context = {ROW_GAP:16,MIN_COLUMN_WIDTH:380,window:{scrollY:0},cards,currentTab:"bundles",
+    document:{createElement:()=>({style:{},dataset:{}})},renderBundle(card){rendered.push(card);},
     results:{classList:{contains:()=>true},get clientWidth(){widths++;return 800;}},
-    track:{replaceChildren(){},getBoundingClientRect:()=>({top:0})},
-    Virtualizer:class { _willUpdate(){} getVirtualItems(){return [];} getTotalSize(){return 0;} measureElement(){} },
+    track:{replaceChildren(){},insertBefore(){},style:{},getBoundingClientRect:()=>({top:0})},
+    Virtualizer:class {
+      constructor(options){this.options=options;assert.equal(options.count,3);}
+      _willUpdate(){} getVirtualItems(){return [{index:1,start:10},{index:2,start:20}];}
+      getTotalSize(){return 30;} measureElement(){} scrollToIndex(index){assert.equal(index,2);}
+    },
     measureElement(){},observeWindowRect(){},observeWindowOffset(){},windowScroll(){}};
-  context.track.style={};
   runInNewContext(source.slice(source.indexOf("let filteredBundles ="),source.indexOf("const browsePreferences =")) +
-    "filteredBundles=[1,2,3];setupVirtualizer();this.rows=rowData;",context);
+    "filteredBundles=cards;setupVirtualizer(10);",context);
   assert.equal(widths,1);
-  assert.deepEqual(Array.from(context.rows,row=>Array.from(row)),[[1,2],[3]]);
+  assert.deepEqual(rendered,[3,4,5]);
+  assert.equal(slices,0);
 });
 
 test("Release dates follow timezone changes without reloading the page", () => {

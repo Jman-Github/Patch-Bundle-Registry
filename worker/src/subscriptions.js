@@ -7,6 +7,16 @@ import { executeCatalogQuery } from "./index.js";
 import {admission,handleAdmission,SESSION_MS} from "./subscription-admission.js";
 
 const INTERVAL = 1000;
+
+function sameOperation(saved, next) {
+  // Storage clones the two JSON objects. Compare every own field, including
+  // absent versus undefined flags on subscriptions restored after hibernation.
+  const keys = Object.keys(next);
+  return keys.length === Object.keys(saved).length && keys.every(key =>
+    Object.hasOwn(saved,key) && (Object.is(saved[key],next[key]) ||
+      ((key === "cursor" || key === "payload") && JSON.stringify(saved[key]) === JSON.stringify(next[key]))));
+}
+
 const jobRoots = new Set(["refresh_jobs","refresh_jobs_by_pk","refresh_jobs_stream"]);
 // Only visit the selected operation's root, never aliases or nested result fields.
 function selectsJobs({query,operationName,variables},document = parse(query,{maxTokens:4000}),
@@ -234,7 +244,10 @@ export class CatalogSubscriptions {
       if (cursorStream && !result.errors) operation.cursor = cursorStream.cursor;
       if (!stream || result.errors) {
         this.send(ws,"complete",id); delete operations[id];
-      } else operations[id] = operation;
+      } else {
+        if (sameOperation(operations[id],operation)) return;
+        operations[id] = operation;
+      }
       await this.ctx.storage.put(key,operations);
     } catch(error) {
       const operations = await this.ctx.storage.get(key) ?? Object.create(null);

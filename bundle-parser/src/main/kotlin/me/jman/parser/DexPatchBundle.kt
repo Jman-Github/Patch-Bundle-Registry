@@ -118,21 +118,25 @@ private fun validateSwitchPayloads(bytes: ByteArray) {
     for (owner in DexBackedDexFile(null, bytes).classes) for (method in owner.methods) {
         val instructions = method.implementation?.instructions ?: continue
         var offset = 0
-        val switches = mutableListOf<Pair<Int, Opcode>>()
-        val payloads = mutableMapOf<Int, Opcode>()
+        var switches: MutableList<Pair<Int, Opcode>>? = null
+        var payloads: MutableMap<Int, Opcode>? = null
         for (instruction in instructions) {
             when (val op = instruction.opcode) {
                 Opcode.PACKED_SWITCH, Opcode.SPARSE_SWITCH -> {
                     val target = Math.addExact(offset, (instruction as OffsetInstruction).codeOffset)
+                    if (switches == null) switches = mutableListOf()
                     switches += target to if (op == Opcode.PACKED_SWITCH) Opcode.PACKED_SWITCH_PAYLOAD
                         else Opcode.SPARSE_SWITCH_PAYLOAD
                 }
-                Opcode.PACKED_SWITCH_PAYLOAD, Opcode.SPARSE_SWITCH_PAYLOAD -> payloads[offset] = op
+                Opcode.PACKED_SWITCH_PAYLOAD, Opcode.SPARSE_SWITCH_PAYLOAD -> {
+                    if (payloads == null) payloads = mutableMapOf()
+                    payloads[offset] = op
+                }
                 else -> Unit
             }
             offset += instruction.codeUnits
         }
-        if (switches.any { (target, expected) -> target % 2 != 0 || payloads[target] != expected })
+        if (switches?.any { (target, expected) -> target % 2 != 0 || payloads?.get(target) != expected } == true)
             throw IncompletePatchInventory("Mismatched DEX switch payload")
     }
 }
@@ -175,12 +179,17 @@ internal fun prepareDexArtifact(file: File, workspace: File, legacy: Boolean): D
     val inspectedDex = File(workspace, "patch-dex.jar")
     val jvmClasses = mutableSetOf<String>()
     JarFile(file).use { jar ->
-        jar.entries().asSequence()
-            .filter { !it.isDirectory && it.name.endsWith(".class") && !it.name.startsWith("META-INF/") }
-            .mapTo(jvmClasses) { it.name }
+        val entries = mutableListOf<JarEntry>()
+        for (entry in jar.entries()) {
+            val name = entry.name
+            if (!entry.isDirectory && name.endsWith(".class") && !name.startsWith("META-INF/")) {
+                jvmClasses += name
+            } else if (rootDex.matches(name)) {
+                require(entries.size < 32) { "Too many patch DEX files" }
+                entries += entry
+            }
+        }
         var total = 0
-        val entries = jar.entries().asSequence().filter { rootDex.matches(it.name) }.toList()
-        require(entries.size <= 32) { "Too many patch DEX files" }
         JarOutputStream(inspectedDex.outputStream()).use { out ->
             for (entry in entries) {
                 require(entry.size in 112..MAX_DEX_BYTES.toLong()) { "Patch DEX exceeds inspection budget" }
@@ -307,6 +316,7 @@ internal fun prepareDexArtifact(file: File, workspace: File, legacy: Boolean): D
                 // Retain original resources, including extension DEX files that
                 // are not patch roots. The inspection copy is never published.
                 var resources = 0L
+                val buffer = ByteArray(8192)
                 for (entry in original.entries().asSequence().filter {
                     !it.isDirectory && !rootDex.matches(it.name) && !isJarSignature(it.name)
                 }) {
@@ -316,7 +326,6 @@ internal fun prepareDexArtifact(file: File, workspace: File, legacy: Boolean): D
                     require(written.add(entry.name)) { "Duplicate class or resource in patch archive" }
                     out.putNextEntry(JarEntry(entry.name))
                     original.getInputStream(entry).use { input ->
-                        val buffer = ByteArray(8192)
                         while (true) {
                             val count = input.read(buffer)
                             if (count < 0) break

@@ -23,6 +23,33 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     equal("json_extract(b.data,'$."+field+"')",params.get(field));
   if (params.has("bundle_type")) equal(bundleFamilyColumn("b"),canonicalBundleType(params.get("bundle_type")));
   if (params.get("include_unverified") !== "true") equal("json_extract(b.data,'$.metadata_status')","verified");
+  const source = params.get("source") ?? params.get("source_url");
+  const terms = [...new Set(q.toLowerCase().trim().split(/\s+/).filter(Boolean))];
+  const channel = params.has("channel") ?
+    {any:"latest",latest:"latest",stable:"stable",prerelease:"dev",dev:"dev"}[params.get("channel").trim().toLowerCase()] : null;
+  let listKey, legacy, sourceIds;
+  if (packageName === null && !bundlesOnly && !packageQuery.trim() && summaryOrigin !== undefined) {
+    // Key the remaining selectors by input, before expanding latest and source
+    // IDs. Only a successful, validated public query can populate this entry.
+    const key = JSON.stringify([catalog.manifest.generation,catalog.seq,summaryOrigin,
+      filter,bindings,release,source !== null,channel,version,terms]);
+    if ((channel === null || typeof channel === "string") && key.length + (source?.length ?? 0) <= 8192) {
+      listKey = key;
+      const cached = appLists.get(catalog.env.DB);
+      if (cached?.key === key && cached.archive === catalog.env.ARCHIVE) {
+        legacy = await catalog.legacyAppIndex();
+        if (!legacy) {
+          if (source === cached.source) return selectRows(cached.rows,args);
+          // Different aliases can resolve to the same exact SQL binding.
+          sourceIds = JSON.stringify(await catalog.sourceIds(source));
+          if (sourceIds === cached.sourceIds && key.length + source.length + sourceIds.length <= 8192) {
+            cached.source = source;
+            return selectRows(cached.rows,args);
+          }
+        }
+      }
+    }
+  }
   if (release === "latest") {
     const fields=["catalog_id","source_id","created_at","channels","is_latest"];
     const projection="json_object("+fields.map(field=>"'"+field+"',json_extract(data,'$."+field+"')").join(",")+")";
@@ -33,12 +60,12 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     bindings.push(JSON.stringify([...latestReleaseIds(candidates)]));
   }
   if (release === "release" || release === "prerelease") equal("json_extract(b.data,'$.is_prerelease')",Number(release==="prerelease"));
-  if (params.has("source") || params.has("source_url")) {
+  if (source !== null) {
     filter+=" AND json_extract(b.data,'$.source_fk') IN (SELECT value FROM json_each(?))";
-    bindings.push(JSON.stringify(await catalog.sourceIds(params.get("source")??params.get("source_url"))));
+    sourceIds ??= JSON.stringify(await catalog.sourceIds(source));
+    bindings.push(sourceIds);
   }
   if (params.has("channel")) {
-    const channel={any:"latest",latest:"latest",stable:"stable",prerelease:"dev",dev:"dev"}[params.get("channel").trim().toLowerCase()];
     if (typeof channel!=="string") throw new CatalogError("Invalid channel");
     filter+=" AND EXISTS(SELECT 1 FROM json_each(b.data,'$.channels') WHERE value=?)";bindings.push(channel);
   }
@@ -46,7 +73,6 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     filter+=" AND (json_extract(ref.value,'$.unrestricted')=1 OR EXISTS("+
       "SELECT 1 FROM json_each(ref.value,'$.versions') WHERE value=?))";bindings.push(version);
   }
-  const terms = [...new Set(q.toLowerCase().trim().split(/\s+/).filter(Boolean))];
   const asciiTerms = terms.filter(item => /^[\x00-\x7f]*$/.test(item)).slice(0, 16);
   const appText = "COALESCE(json_extract(a.data,'$.app_name'),'')||' '||json_extract(a.data,'$.package_name')";
   if (asciiTerms.length) {
@@ -59,7 +85,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   }
   // SQL lower() is ASCII-only. Version matching below uses exact JS semantics
   // through a bounded projection whenever a package/version query is supplied.
-  const legacy = await catalog.legacyAppIndex();
+  legacy ??= await catalog.legacyAppIndex();
   const links = "SELECT a.record_key AS app_key,json_extract(a.data,'$.package_name') AS package_name,"+
     "json_extract(a.data,'$.app_name') AS app_name,json_extract(a.data,'$.icon_url') AS icon_url,"+
     "json_extract(a.data,'$.metadata_source') AS metadata_source,ref.value AS reference,"+
@@ -72,7 +98,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     "CROSS JOIN catalog_records s ON s.kind='source' AND s.record_key=json_extract(b.data,'$.source_id') "+
     "WHERE a.kind='app' AND "+filter;
   const matchesPackage = packageQueryMatcher(packageQuery);
-  let summaries, listKey;
+  let summaries;
   if (legacy || packageQuery.trim() || bundlesOnly) {
     const rows=(await catalog.db.prepare("WITH links AS ("+links+") SELECT * FROM links ORDER BY app_key")
       .bind(...bindings).all()).results;
@@ -113,14 +139,6 @@ export async function browseApps(catalog, params, args, packageName = null, bund
       "MAX(COALESCE(json_extract(reference,'$.unrestricted'),0))"+oncePerBundle+" AS unrestricted,"+
       "json_group_array(DISTINCT v.value) FILTER (WHERE v.type IS NOT NULL) AS versions "+
       "FROM links LEFT JOIN json_each(reference,'$.versions') v ON TRUE GROUP BY app_key";
-    if (packageName === null && summaryOrigin !== undefined) {
-      // SQL captures the release/source selectors. Include the remaining JS
-      // terms as well: only the first 16 ASCII terms are pushed down to D1.
-      listKey = JSON.stringify([catalog.manifest.generation,catalog.seq,summaryOrigin,filter,bindings,terms]);
-      const cached = appLists.get(catalog.env.DB);
-      if (cached?.key === listKey && cached.archive === catalog.env.ARCHIVE)
-        return selectRows(cached.rows,args);
-    }
     const {results} = await catalog.db.prepare(sql).bind(...bindings).all();
     summaries=results.map(row=>({...row,versions:JSON.parse(row.versions).sort(),unrestricted:Boolean(row.unrestricted)}));
   }
@@ -154,11 +172,12 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   }
   const rows = summaries.map(clean);
   const page = selectRows(rows,args);
-  if (listKey && rows.length <= 5000) {
+  if (!legacy && listKey && rows.length <= 5000 &&
+      listKey.length + (source?.length ?? 0) + (sourceIds?.length ?? 0) <= 8192) {
     const json = JSON.stringify(rows), maxBytes = 1024 * 1024;
     // Each UTF-16 code unit encodes to at most three UTF-8 bytes.
     if (json.length * 3 <= maxBytes || (json.length <= maxBytes && new TextEncoder().encode(json).length <= maxBytes))
-      appLists.set(catalog.env.DB,{key:listKey,archive:catalog.env.ARCHIVE,rows});
+      appLists.set(catalog.env.DB,{key:listKey,source,sourceIds,archive:catalog.env.ARCHIVE,rows});
   }
   return page;
 }

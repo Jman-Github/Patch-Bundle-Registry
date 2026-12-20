@@ -113,7 +113,13 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
         installAvatarFallback(dialog, title);
         if (!dialog.open) dialog.showModal();
         dialog.querySelector(".details-search").focus();
-        return { token: revision, body: dialog.querySelector(".details-body"),
+        // Patches can belong to multiple app groups. Keep markup local to this dialog view.
+        const markup = new WeakMap();
+        function patchHtml(patch) {
+            if (!markup.has(patch)) markup.set(patch, renderPatch(patch));
+            return markup.get(patch);
+        }
+        return { token: revision, patchHtml, body: dialog.querySelector(".details-body"),
             search: dialog.querySelector(".details-search"), count: dialog.querySelector(".details-count"),
             toolbar: dialog.querySelector(".details-toolbar"), sections: dialog.querySelector(".details-sections"),
             changelog: dialog.querySelector(".details-changelog"), compare: dialog.querySelector(".release-comparison") };
@@ -163,7 +169,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
                                 <strong>${escape(group.app_name)}</strong>
                                 <span class="app-package">${escape(group.package_name || "Applies across applications")}</span></span>
                                 <span class="bundle-badge">${countLabel(group.patches.length, "patch", "patches")}</span>${disclosureArrow}</summary>
-                            <div class="details-patches">${group.patches.map(renderPatch).join("")}</div></details>`).join("") ||
+                            <div class="details-patches">${group.patches.map(view.patchHtml).join("")}</div></details>`).join("") ||
                         '<p role="status">No app groups match. This release may have no available compatibility metadata.</p>';
                     if (bundle.metadataStatus !== "verified")
                         view.body.insertAdjacentHTML("afterbegin", '<p class="metadata-note">Compatibility metadata for this release is unverified.</p>');
@@ -261,7 +267,7 @@ export function createDetailsBrowser({ getApplications, getSummaries, transformB
             const patches = byLabel ? group.patches :
                 group.patches.filter(patch => patchMatchesSearch(patch, query, terms));
             if (!byLabel && !patches.length) return null;
-            return patches.length ? patches.map(renderPatch).join("") :
+            return patches.length ? patches.map(view.patchHtml).join("") :
                 '<p class="patch-empty">No patches match this search.</p>';
         }
         function updateCount() {

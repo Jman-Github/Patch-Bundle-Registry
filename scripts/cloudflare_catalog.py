@@ -71,6 +71,17 @@ D1_CLEANUP_INTERVAL_SECONDS = 1.0
 D1_OVERLOAD_ATTEMPTS = 9
 
 
+def _batch_payload(fragments):
+    # Each encode() includes a newline. Keep it in the size estimate but emit it
+    # only once, after the array, exactly as encode(rows) would.
+    payload = bytearray(b"[")
+    for fragment in fragments:
+        payload.extend(fragment)
+        payload[-1] = ord(",")
+    payload[-1:] = b"]\n"
+    return payload.decode()
+
+
 def source_purge_pending(document):
     # Legacy manifests omitted this flag. Never coerce other JSON values to bool.
     pending = document.get("source_purge_pending", False)
@@ -1009,18 +1020,15 @@ class Cloud:
             "metadata_document_url",
             "document_key",
         }
-        return {
-            "releases": {
-                item["key"]: {
+        releases, sources = {}, {}
+        for item in records:
+            if item["kind"] == "history_release":
+                releases[item["key"]] = {
                     key: value for key, value in item["data"].items() if key not in computed
                 }
-                for item in records
-                if item["kind"] == "history_release"
-            },
-            "sources": {
-                item["key"]: item["data"] for item in records if item["kind"] == "history_source"
-            },
-        }
+            elif item["kind"] == "history_source":
+                sources[item["key"]] = item["data"]
+        return {"releases": releases, "sources": sources}
 
     def refresh_archive(self, document, base, records):
         files = document_files(document)
@@ -1099,7 +1107,7 @@ class Cloud:
             entries = {prefix + name: self.verified_blob(files[name]) for name in names}
             entries["database/manifest.json"] = encode(manifest)
             entries["internal/cache/history/archive.json"] = encode(
-                self.history_archive(self.read_records(document))
+                self.history_archive(self.iter_records(document))
             )
             print(
                 "Restoring legacy generation input subset; skipping generated API shards",
@@ -2269,7 +2277,8 @@ class Cloud:
         clean_inputs(ROOT)
         clean_snapshots(ROOT, retained_packages=retained_packages)
         (ROOT / "internal/cache/source-removals.json").unlink(missing_ok=True)
-        self.checkpoint()
+        # The mandatory bucket sweep below also deletes stale checkpoint objects.
+        self.checkpoint(cleanup_obsolete=False)
         from scripts.cloudflare_checkpoint import retained_keys
 
         retained.update(retained_keys(self, ROOT))
@@ -2620,14 +2629,15 @@ class Cloud:
                     "json_extract(value,'$[2]'),json_extract(value,'$[3]'),"
                     "json_extract(value,'$[4]') "
                     "FROM json_each(?) WHERE 1" + conflict,
-                    [encode(batch).decode()],
+                    [_batch_payload(batch)],
                 )
                 self.transfers().add("d1_insert_batches")
                 completed += len(batch)
                 progress.update(completed)
 
             for row in rows:
-                length = len(encode(row)) + 1
+                fragment = encode(row)
+                length = len(fragment) + 1
                 if batch and (len(batch) >= D1_WRITE_BATCH_SIZE or size + length > 512_000):
                     flush()
                     batch, size = [], 2
@@ -2641,7 +2651,7 @@ class Cloud:
                     completed += 1
                     progress.update(completed)
                     continue
-                batch.append(row)
+                batch.append(fragment)
                 size += length
             flush()
 
@@ -2662,18 +2672,19 @@ class Cloud:
                     "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') "
                     "FROM json_each(?)"
                     ")",
-                    [seq, encode(batch).decode()],
+                    [seq, _batch_payload(batch)],
                 )
                 self.transfers().add("d1_expire_batches")
                 completed += len(batch)
                 progress.update(completed)
 
             for key in keys:
-                length = len(encode(key)) + 1
+                fragment = encode(key)
+                length = len(fragment) + 1
                 if batch and (len(batch) >= D1_WRITE_BATCH_SIZE or size + length > 512_000):
                     flush()
                     batch, size = [], 2
-                batch.append(key)
+                batch.append(fragment)
                 size += length
             flush()
 

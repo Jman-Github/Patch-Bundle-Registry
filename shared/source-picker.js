@@ -228,19 +228,19 @@ export function createFilterPicker({ button, select, label, searchLabel, showVal
             closeAndFocus();
             return;
         }
-        const index = choices.indexOf(event.target);
-        const fromSearch = event.target === search;
-        const destination = {
-            ArrowDown: index < 0 ? 0 : Math.min(index + 1, choices.length - 1),
-            ArrowUp: index < 0 ? choices.length - 1 : Math.max(index - 1, 0),
-            Home: fromSearch ? -1 : 0,
-            End: fromSearch ? -1 : choices.length - 1
-        }[event.key];
-        if (destination >= 0 && choices.length) {
-            event.preventDefault();
-            if (search && index === 0 && event.key === "ArrowUp") search.focus({ preventScroll: true });
-            else focusChoice(choices[destination]);
-        }
+        if (!choices.length) return;
+        const target = event.target;
+        let next;
+        if (event.key === "ArrowDown") {
+            next = target === search ? choices[0] : target.nextElementSibling || target;
+        } else if (event.key === "ArrowUp") {
+            next = target === search ? choices.at(-1) : target.previousElementSibling || search || target;
+        } else if (target !== search && event.key === "Home") next = choices[0];
+        else if (target !== search && event.key === "End") next = choices.at(-1);
+        else return;
+        event.preventDefault();
+        if (next === search) search.focus({ preventScroll: true });
+        else focusChoice(next);
     });
     if (search) bindSearchInput(search, () => {
         if (!isOpen()) return;

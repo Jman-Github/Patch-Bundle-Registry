@@ -136,6 +136,17 @@ class PatcherRuntimeSelectionTest {
         }
     }
 
+    @Test fun equalVersionsAndInvalidCoordinatesKeepInputOrder() {
+        val family = "Morphe:V1"
+        val config = configuration.copy(runtimes = listOf(
+            definition("bad", family, "legacy"), definition("first", family, "1.0.0+one"),
+            definition("newest", family, "2.0.0"), definition("second", family, "1.0.0+two"),
+            definition("invalid", family, "1.0.0-01")
+        ))
+        assertEquals(listOf("first", "newest", "second", "bad", "invalid"),
+            selectRuntimes(config, family, "1.0.0").map { it.id })
+    }
+
     @Test fun prereleaseOrderingIsSemantic() {
         assertTrue(matchesPatcherRange(">=21.1.0-dev.5 <22.0.0", "21.1.0-dev.10"))
         assertFalse(matchesPatcherRange(">=21.1.0", "21.1.0-dev.10"))

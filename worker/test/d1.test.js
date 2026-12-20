@@ -105,7 +105,7 @@ test("Reused history rows respect the request budget and four read slots",async 
   while(catalog.remainingQueries()>0) await catalog.db.prepare(`SELECT ${catalog.remainingQueries()}`).all();
   await read(data[0]);
   await assert.rejects(read(data[5]),/database budget/);
-  assert.equal(heads,7);
+  assert.equal(heads,5);
 });
 
 for (const external of [false,true]) {
@@ -115,7 +115,8 @@ for (const external of [false,true]) {
     f.add("history_release",id,row);
     const body=Buffer.from(external ? "stored release" : JSON.stringify(row));
     const archive=f.env.ARCHIVE, get=archive.get, ranges=[];
-    archive.head=async key=>{assert.equal(key,"objects/private-key");return {size:body.length};};
+    let heads=0;
+    archive.head=async key=>{heads++;assert.equal(key,"objects/private-key");return {size:body.length};};
     archive.get=async (key,options)=>{
       if (!options) return get(key);
       assert.equal(key,"objects/private-key");
@@ -135,6 +136,7 @@ for (const external of [false,true]) {
       assert.equal(item.full.data,body.toString("base64"));
       assert.equal(f.queryLog.filter(sql=>sql.includes("catalog_records")).length,1);
     }
+    assert.equal(heads,external ? 2 : 0);
     assert.deepEqual(ranges,external ? [[1,5],[0,65536],[1,5],[0,65536]] : []);
     assert.deepEqual(await f.request("/history/releases/"+id),{id,name:"demo"});
     assert.equal((await f.request(`/history/releases/${id}/document`)).data,body.toString("base64"));
@@ -697,4 +699,54 @@ test("large D1 manifest bootstraps the website while query responses stay bounde
     assert.equal(oversized.status,422);
     assert.match((await oversized.json()).error,/Response too large/);
   } finally {f.sqlite.close();}
+});
+
+test("REST counts only full or out-of-range D1 pages",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const catalog=`/catalog/bundles?generation=${f.old.manifest.generation}`;
+  for (const [path,total,length,counts] of [
+    ["/bundles?limit=2",2,2,1], ["/bundles?offset=3",2,0,1],
+    ["/bundles?limit=10&limit=1",2,1,1], ["/history/packages?limit=1&limit=10",2,1,1],
+    ["/history/packages?limit=1",2,1,1], ["/history/packages?offset=2",2,0,1],
+    [catalog+"&limit=1",2,1,1], ["/sources",1,1,0], ["/releases?offset=1",2,1,0],
+    ["/bundles?version=missing",0,0,0], ["/history/packages?offset=1",2,1,0],
+    ["/history/sources",0,0,0], [catalog,2,2,0]
+  ]) {
+    f.queryLog.length=0;
+    const page=await f.request(path);
+    assert.deepEqual([page.total,page.data.length], [total,length],path);
+    assert.equal(f.queryLog.filter(sql=>sql.startsWith("SELECT COUNT(*) AS n FROM (")).length,counts,path);
+  }
+});
+
+test("Public bundle pages check enabled sources once and exclude disabled sources",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  f.sqlite.exec(`UPDATE catalog_records SET data=json_set(data,'$.enabled',0) WHERE kind='source'`);
+  for (const path of ["/bundles",`/catalog/bundles?generation=${f.old.manifest.generation}`]) {
+    f.queryLog.length=0;
+    assert.equal((await f.request(path)).total,0);
+    const sql=f.queryLog.find(sql=>sql.includes("$.enabled"));
+    assert.equal(sql.match(/\$\.enabled/g).length,1);
+  }
+  assert.equal((await f.request("/history/bundles")).total,2);
+});
+
+test("History size retries failed HEADs and shares by object, not release budget",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const {D1Catalog}=await import("../src/d1-catalog.js");
+  for (const id of ["a".repeat(24),"b".repeat(24)]) f.add("history_release",id,{id,document_key:"shared"});
+  const catalog=await new D1Catalog(f.env).initialize();
+  const {data}=await catalog.history();
+  const before=catalog.remainingQueries();
+  let heads=0;
+  f.env.ARCHIVE.head=async()=>{
+    if (++heads===1) throw new Error("temporary");
+    return {size:3};
+  };
+  const read=row=>catalog.historyDocument(row.id,{offset:3},row);
+  await assert.rejects(read(data[0]),/temporary archive failure/);
+  const pages=await Promise.all(data.map(read));
+  assert.deepEqual(pages.map(page=>[page.total_bytes,page.data]),[[3,""],[3,""]]);
+  assert.equal(heads,2);
+  assert.equal(catalog.remainingQueries(),before-2);
 });

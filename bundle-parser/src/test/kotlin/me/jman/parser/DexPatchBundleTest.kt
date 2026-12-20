@@ -298,8 +298,10 @@ class DexPatchBundleTest {
         try {
             val first = dex(root, "First", true).readBytes()
             val second = dex(root, "Second", false).readBytes()
+            val large = ByteArray(16387) { it.toByte() }
             val input = archive(File(root, "patches.mpp"), mapOf(
                 "classes.dex" to first, "classes2.dex" to second,
+                "fixture/large.bin" to large, "fixture/empty.bin" to byteArrayOf(),
                 "fixture/resource.txt" to "preserved".toByteArray()))
             val originalHash = sha256(input)
             val converted = jvmInspectionArtifact(input, File(root, "work"))
@@ -311,6 +313,8 @@ class DexPatchBundleTest {
             JarFile(converted).use {
                 assertNotNull(it.getJarEntry("fixture/First.class"))
                 assertNotNull(it.getJarEntry("fixture/Second.class"))
+                kotlin.test.assertContentEquals(large, it.getInputStream(it.getJarEntry("fixture/large.bin")).readBytes())
+                assertEquals(0L, it.getJarEntry("fixture/empty.bin").size)
                 assertEquals("preserved", it.getInputStream(it.getJarEntry("fixture/resource.txt")).reader().readText())
             }
             assertEquals("DEX patch", parseLegacyPatchBundle(converted)[0].jsonObject["name"]!!.jsonPrimitive.content)

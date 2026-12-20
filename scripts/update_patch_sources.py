@@ -168,11 +168,13 @@ def update_sources(root, client, token=None):
         raise ValueError("Invalid source inventory")
 
     discovered = discover(client, root)
-    existing = {
-        alias: normalize_source(settings["patches"], root) for alias, settings in inventory.items()
-    }
+    existing = {}
     repositories = dict(discovered)
-    repositories.update((repository_key(url), url) for url in existing.values())
+    for alias, settings in inventory.items():
+        url = normalize_source(settings["patches"], root)
+        key = repository_key(url)
+        existing[alias] = key
+        repositories[key] = url
     keys = list(repositories)
     with ThreadPoolExecutor(max_workers=8) as pool:
         missing = {
@@ -186,8 +188,8 @@ def update_sources(root, client, token=None):
             )
             if dead
         }
-    removed = [alias for alias, url in existing.items() if repository_key(url) in missing]
-    known = {repository_key(url) for url in existing.values()}
+    removed = [alias for alias, key in existing.items() if key in missing]
+    known = set(existing.values())
     for alias in removed:
         del inventory[alias]
     channels = set(source_channels(inventory, root))

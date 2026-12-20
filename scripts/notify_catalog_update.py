@@ -17,6 +17,7 @@ except ModuleNotFoundError:
     from generate_database import packages_for, public_patch_options, timestamp_rank
 
 ROOT = Path(__file__).resolve().parents[1]
+STRING_SPECIAL = re.compile(r'["\\\x00-\x1f]')
 
 
 def read(path):
@@ -148,6 +149,14 @@ def history_items(path):
             nonlocal buffer, pos
             if peek() != "{":
                 raise ValueError("Invalid notification history entry")
+            # Decode complete objects in place. For a split or malformed object,
+            # scan once rather than retrying the decoder on ever larger prefixes.
+            try:
+                value, pos = decoder.raw_decode(buffer, pos)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return value
             start = pos
             i = pos
             pieces = []
@@ -183,6 +192,11 @@ def history_items(path):
                         raise ValueError("Invalid notification history entry")
                 elif char == '"':
                     in_string = True
+                    # Skip plain string content in long, split entries. Leave
+                    # escapes, controls and closing quotes to the scanner.
+                    special = STRING_SPECIAL.search(buffer, i + 1)
+                    i = special.start() if special else len(buffer)
+                    continue
                 elif char in "{[":
                     stack.append("}" if char == "{" else "]")
                 elif char in "}]":

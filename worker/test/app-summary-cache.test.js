@@ -75,3 +75,56 @@ test("app summaries isolate Unicode terms and bindings and cap UTF-8 bytes", asy
   assert.equal(await page("界"), "com.large");
   assert.equal(scans(), 6);
 });
+
+for (const selector of ["channel", "source"]) {
+  test(`Equivalent ${selector} selectors share the app aggregate`, async t => {
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const key = "generations/test.json";
+    f.objects.set(key, JSON.stringify({...JSON.parse(f.objects.get(key)), patch_indexes_aligned:true}));
+    f.add("app", "com.test", {package_name:"com.test", app_name:"Test",
+      bundles:[{bundle_id:f.old.bundle.id, patch_count:1, versions:[]}]});
+    const values = selector === "channel" ? ["any", "latest", "dev"] :
+      ["demo", JSON.parse(f.old.bodies["sources.json"])[0].id, "missing"];
+    const scans = () => f.queryLog.filter(sql => sql.includes("WITH links AS")).length;
+    for (const [i,value] of values.entries()) {
+      const response = await worker.fetch(new Request(`https://api.test/apps?${selector}=${value}`),
+        f.env, {waitUntil() {}});
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).total, i === 2 ? 0 : 1);
+      assert.equal(scans(), i === 2 ? 2 : 1);
+    }
+  });
+}
+
+test("App summary hits skip latest and source lookups without conflating selectors", async t => {
+  const f = d1Fixture();
+  t.after(() => f.sqlite.close());
+  const key = "generations/test.json";
+  f.objects.set(key,JSON.stringify({...JSON.parse(f.objects.get(key)),patch_indexes_aligned:true}));
+  f.add("app","com.test",{package_name:"com.test",app_name:"Test",
+    bundles:[{bundle_id:f.old.bundle.id,patch_count:1,versions:[]}]});
+  const request = search => worker.fetch(new Request("https://api.test/apps?"+search),f.env,{waitUntil(){}});
+  const page = async search => {
+    f.queryLog.length=0;
+    const response=await request(search);
+    assert.equal(response.status,200);
+    return (await response.json()).total;
+  };
+  const records=()=>f.queryLog.filter(sql=>sql.includes("catalog_records")).length;
+  const query="release=latest&source=demo";
+  assert.equal(await page(query),1);
+  assert.equal(records(),3);
+  assert.equal(await page(query+"&offset=1"),1);
+  assert.equal(records(),0);
+  assert.equal((await request(query+"&channel=invalid")).status,400);
+  assert.equal((await request(query+"&limit=0")).status,400);
+  assert.equal(await page("release=latest&source=missing"),0);
+  assert.equal(await page("release=all&source=demo"),1);
+  assert.equal(await page(query),1);
+  assert.equal(records(),3);
+  const large="source="+"a".repeat(9000);
+  assert.equal(await page(large),0);
+  assert.equal(await page(large+"&offset=1"),0);
+  assert.equal(records(),2);
+});

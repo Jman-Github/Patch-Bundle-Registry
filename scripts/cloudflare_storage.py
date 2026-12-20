@@ -281,12 +281,15 @@ class BlobCache:
         return digests
 
     def trim(self, maximum):
-        files = [
-            (path.stat().st_mtime, path.stat().st_size, path)
-            for path in self.directory.glob("*/*.blob")
-        ]
-        size = sum(item[1] for item in files)
-        for _, length, path in sorted(files):
+        files = []
+        size = 0
+        for path in self.directory.glob("*/*.blob"):
+            stat = path.stat()
+            size += stat.st_size
+            files.append((stat.st_mtime, stat.st_size, path))
+        if size > maximum:
+            files.sort()
+        for _, length, path in files:
             if size <= maximum:
                 break
             path.unlink(missing_ok=True)

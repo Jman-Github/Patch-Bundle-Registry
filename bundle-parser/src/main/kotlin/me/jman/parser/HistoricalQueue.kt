@@ -41,11 +41,12 @@ internal fun runtimeConfigHash(): String {
 
 internal fun pausedFailure(
     record: ExtractionRecord?, version: String?, download: String?, family: String?,
-    providerDigest: String?, fingerprint: String
+    providerDigest: String?, fingerprint: () -> String
 ): Boolean = record?.terminal == true && record.status != "verified" && record.file_hash?.matches(binaryHash) == true &&
     record.version == version && record.download_url == download &&
-    canonicalBundleFamily(record.bundle_type) == family && record.failure_fingerprint == fingerprint &&
-    matchesProviderDigest(providerDigest, record.file_hash, record.provider_digest)
+    canonicalBundleFamily(record.bundle_type) == family &&
+    matchesProviderDigest(providerDigest, record.file_hash, record.provider_digest) &&
+    record.failure_fingerprint == fingerprint()
 
 internal const val DEFAULT_HISTORICAL_BATCH_SIZE = 1000
 internal const val MAX_HISTORICAL_BATCH_SIZE = 10000
@@ -161,7 +162,7 @@ private fun historicalPriority(
     val providerDigest = metadata.providerDigest
     val family = metadata.family
     if (record.status != "verified") {
-        return if (pausedFailure(record, version, download, family, providerDigest, fingerprint)) null else priority
+        return if (pausedFailure(record, version, download, family, providerDigest) { fingerprint }) null else priority
     }
     if (record.file_hash?.matches(binaryHash) != true ||
         record.runtime.isNullOrBlank() || canonicalBundleFamily(record.bundle_type) != family ||

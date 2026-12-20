@@ -177,7 +177,11 @@ def refresh(root, client, limit=None, now=None, workers=None):
     availability = source_availability(root)
     checks = read_json(root / "internal/cache/release-checks.json", {})
     recovered = {url for url, completed in checks.items() if completed is True}
-    result = {url.lower(): previous.get(url.lower(), {}) for url in sorted(urls)}
+    # Keep the first spelling in dispatch order for each case-insensitive cache key.
+    unique_urls = {}
+    for url in sorted(urls):
+        unique_urls.setdefault(url.lower(), url)
+    result = {key: previous.get(key, {}) for key in unique_urls}
     morphe = morphe_sources(root)
     cooldowns = read_json(root / PROVIDER_COOLDOWNS_PATH, {})
     if not isinstance(cooldowns, dict):
@@ -223,33 +227,31 @@ def refresh(root, client, limit=None, now=None, workers=None):
 
     candidates = {}
     origins = {}
-    # Cache identities are case-insensitive; dispatch each identity only once.
-    unique_urls = {url.lower(): url for url in sorted(urls, reverse=True)}
     # The GitLab mirror supplies metadata only. Its cooldown or request limit
     # must not keep an independently recovered official feed disabled.
     official = REVANCED_OFFICIAL_SOURCE.lower()
     if official in unique_urls and official not in disabled and official in recovered:
         availability.pop(official, None)
-    for url in sorted(unique_urls.values()):
+    for key, url in unique_urls.items():
         if limit is not None and len(candidates) >= limit:
             break
-        cached = result[url.lower()]
-        if url.lower() in disabled:
+        cached = result[key]
+        if key in disabled:
             continue
         try:
             checked = datetime.fromisoformat(cached.get("checked_at", ""))
             icon_checked = (
                 datetime.fromisoformat(cached.get("icon_checked_at", ""))
-                if url.lower() in morphe else now
+                if key in morphe else now
             )
-            if (url.lower() not in availability and now - checked < timedelta(days=1)
+            if (key not in availability and now - checked < timedelta(days=1)
                     and now - icon_checked < timedelta(days=1)):
                 continue
         except (ValueError, TypeError):
             pass
         target_url = (
             REVANCED_METADATA_REPO
-            if url.lower() == official
+            if key == official
             else url
         )
         api = endpoint(target_url, releases=False)

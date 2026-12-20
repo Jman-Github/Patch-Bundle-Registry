@@ -671,9 +671,16 @@ export class Catalog {
     // Reverse only local arrays, never the cached shard contents.
     return reverse ? shards.reverse().flat().reverse() : shards.flat();
   }
-  async patchRows({ q = "", package: packageName, bundle_id: bundleId, bundle_ids: bundleIds, page_cursor = 0,
+  async patchRows(args = {}, options) {
+    const cursor = args.page_cursor;
+    const readPage = await this.preparePatchRows(args, options);
+    return readPage(cursor);
+  }
+  // One reader per query and snapshot. Website callers consume raw matches immediately;
+  // API callers still receive the related bundle and expanded package rows.
+  async preparePatchRows({ q = "", package: packageName, bundle_id: bundleId, bundle_ids: bundleIds,
                     page_count = 12, all = false, include_unverified = false, patch_id: patchId, patch_ids: patchIds,
-                    compact_bundles = false, bundle_rows: bundleRows, reverse_pages = false, chargeShards } = {}) {
+                    compact_bundles = false, bundle_rows: bundleRows, reverse_pages = false, chargeShards } = {}, { website = false } = {}) {
     const scoped = (bundleId || bundleIds) && !packageName && patchId == null &&
       !patchIds && this.manifest.files["patch-bundle-index.json"];
     let index, pages;
@@ -801,25 +808,30 @@ export class Catalog {
     }
     if (all) checkPatchShardCount(pages.length);
     if (reverse_pages) pages = pages.slice().reverse();
-    if (!Number.isInteger(+page_cursor) || +page_cursor < 0 || +page_cursor > pages.length)
-      throw new CatalogError("Invalid page_cursor");
-    const selected = all ? pages : pages.slice(+page_cursor, +page_cursor + page_count);
-    if (!selected.length) return { rows: [], next_cursor: null, candidate_pages: pages.length };
-    const bundles = new Map((bundleRows ?? await this.bundles({ compact: compact_bundles }))
-      .filter(b => b.availability !== "unavailable" && b.source?.enabled !== false)
-      .map(b => [b.id, b]));
-    chargeShards?.(selected);
-    const candidates = await this.patchCandidates(selected, reverse_pages);
-    const rows = candidates
-      .filter(p => isPublicPatch(p, bundles) &&
-        (!patchIds || patchIds.includes(p.legacy_id)) &&
-        (include_unverified || p.metadata_status === "verified") && patchMatchesText(p, q) &&
-        (!bundleId || p.bundle_id === bundleId) &&
-        (!bundleIds || bundleIds.includes(p.bundle_id)) &&
-        (!packageName || p.packages.some(pkg => pkg.name === packageName)))
-      .map(p => ({ ...p, bundle: bundles.get(p.bundle_id), patch_packages: patchPackages(p) }));
-    const next = +page_cursor + selected.length;
-    return { rows, next_cursor: next < pages.length ? next : null,
-             candidate_pages: pages.length };
+    const allowedBundles = bundleIds && new Set(bundleIds);
+    let bundles;
+    return async (page_cursor = 0) => {
+      if (!Number.isInteger(+page_cursor) || +page_cursor < 0 || +page_cursor > pages.length)
+        throw new CatalogError("Invalid page_cursor");
+      const selected = all ? pages : pages.slice(+page_cursor, +page_cursor + page_count);
+      if (!selected.length) return { rows: [], next_cursor: null, candidate_pages: pages.length };
+      bundles ??= new Map((bundleRows ?? await this.bundles({ compact: compact_bundles }))
+        .filter(b => b.availability !== "unavailable" && b.source?.enabled !== false)
+        .map(b => [b.id, b]));
+      chargeShards?.(selected);
+      const candidates = await this.patchCandidates(selected, reverse_pages);
+      const matches = candidates
+        .filter(p => isPublicPatch(p, bundles) &&
+          (!patchIds || patchIds.includes(p.legacy_id)) &&
+          (include_unverified || p.metadata_status === "verified") && patchMatchesText(p, q) &&
+          (!bundleId || p.bundle_id === bundleId) &&
+          (!allowedBundles || allowedBundles.has(p.bundle_id)) &&
+          (!packageName || p.packages.some(pkg => pkg.name === packageName)));
+      const rows = website ? matches : matches.map(p =>
+        ({ ...p, bundle: bundles.get(p.bundle_id), patch_packages: patchPackages(p) }));
+      const next = +page_cursor + selected.length;
+      return { rows, next_cursor: next < pages.length ? next : null,
+               candidate_pages: pages.length };
+    };
   }
 }

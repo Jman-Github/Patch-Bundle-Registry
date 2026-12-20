@@ -56,12 +56,19 @@ def validate(root=ROOT):
         rows = checked(page)
         validated.add(page)
         count += len(rows)
+        seen_bundles, seen_packages = set(), set()
         for row in rows:
-            assert row["bundle_id"] in bundle_ids
+            bundle = row["bundle_id"]
+            assert bundle in bundle_ids
             assert row["source_id"] in source_ids
-            assert page in index["bundles"][row["bundle_id"]]
+            if bundle not in seen_bundles:
+                assert page in index["bundles"][bundle]
+                seen_bundles.add(bundle)
             for package in row["packages"]:
-                assert page in index["packages"][package["name"]]
+                name = package["name"]
+                if name not in seen_packages:
+                    assert page in index["packages"][name]
+                    seen_packages.add(name)
         del rows
     assert count == manifest["counts"]["patches"]
     del index, source_ids, bundle_ids

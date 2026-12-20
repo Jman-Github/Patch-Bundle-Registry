@@ -12,6 +12,14 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def install(runtime, root=ROOT):
     machine = platform.machine().lower()
     key = platform.system().lower() + ("-x64" if machine in {"amd64", "x86_64"} else "-" + machine)
@@ -24,7 +32,7 @@ def install(runtime, root=ROOT):
     directory = root / "internal/cache/runtimes" / runtime["id"]
     directory.mkdir(parents=True, exist_ok=True)
     executable = directory / (expected + (".exe" if key.startswith("windows-") else ""))
-    if not executable.exists() or hashlib.sha256(executable.read_bytes()).hexdigest() != expected:
+    if not executable.exists() or _sha256(executable) != expected:
         temporary = executable.with_suffix(".tmp")
         try:
             with httpx.stream(

@@ -114,21 +114,29 @@ internal data class PatcherVersion(val numbers: List<Int>, val prerelease: List<
         return prerelease.size.compareTo(other.prerelease.size)
     }
     companion object {
+        private val versionPattern = Regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$")
+
         fun parse(value: String): PatcherVersion {
-            val match = Regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$")
-                .matchEntire(value) ?: error("Invalid patcher semantic version")
+            val match = versionPattern.matchEntire(value) ?: error("Invalid patcher semantic version")
             val pre = match.groupValues[4].takeIf(String::isNotEmpty)?.split('.') ?: emptyList()
             require(pre.all { it.isNotEmpty() && !(it.all(Char::isDigit) && it.length > 1 && it[0] == '0') })
             return PatcherVersion((1..3).map { match.groupValues[it].toInt() }, pre)
         }
     }
 }
-internal fun matchesPatcherRange(range: String, version: String): Boolean {
+
+private val rangeSeparator = Regex("\\s+")
+private val rangeTerm = Regex("^(>=|<=|>|<|=)?(.+)$")
+private val heapPattern = Regex("^[1-9][0-9]*[mMgG]$")
+
+internal fun matchesPatcherRange(range: String, version: String): Boolean =
+    range == "*" || matchesPatcherRange(range, PatcherVersion.parse(version))
+
+private fun matchesPatcherRange(range: String, current: PatcherVersion): Boolean {
     if (range == "*") return true
-    val current = PatcherVersion.parse(version)
     require(range.isNotBlank())
-    return range.trim().split(Regex("\\s+")).all { term ->
-        val match = Regex("^(>=|<=|>|<|=)?(.+)$").matchEntire(term) ?: error("Invalid range")
+    return range.trim().split(rangeSeparator).all { term ->
+        val match = rangeTerm.matchEntire(term) ?: error("Invalid range")
         val compared = current.compareTo(PatcherVersion.parse(match.groupValues[2]))
         when (match.groupValues[1]) {
             ">" -> compared > 0
@@ -147,23 +155,20 @@ internal fun selectRuntimes(config: RuntimeConfiguration, family: String, declar
     require(config.worker.timeout_seconds in 1..600)
     require(config.worker.bundle_timeout_seconds in 1..600)
     require(config.worker.restart_attempts in 0..3)
-    require(Regex("^[1-9][0-9]*[mMgG]$").matches(config.worker.max_heap))
+    require(heapPattern.matches(config.worker.max_heap))
     require(config.runtimes.all { it.loader in setOf("revanced-modern", "revanced-legacy",
                                                    "morphe", "revanced-v3", "legacy-bytecode", "reseam", "reseam-jvm") })
     // Family describes the bundle format, not the patcher's Maven major version.
     // After the declared runtime, retry newest to oldest within this format only.
-    val candidates = config.runtimes.filter { it.family == family }.sortedWith(
-        compareByDescending<RuntimeDefinition> {
-            runCatching { PatcherVersion.parse(it.coordinate.substringAfterLast(':')) }.getOrNull()
-        }
-    )
+    val ranked = config.runtimes.filter { it.family == family }.map { runtime ->
+        runtime to runCatching { PatcherVersion.parse(runtime.coordinate.substringAfterLast(':')) }.getOrNull()
+    }.sortedByDescending { it.second }
+    val candidates = ranked.map { it.first }
     val declaration = declared ?: return candidates
     val version = runCatching { PatcherVersion.parse(declaration) }.getOrNull() ?: return candidates
-    val exact = candidates.firstOrNull {
-        runCatching { PatcherVersion.parse(it.coordinate.substringAfterLast(':')) }.getOrNull() == version
-    }
+    val exact = ranked.firstOrNull { it.second == version }?.first
     val preferred = exact ?: if (family == "Morphe:V1") {
-        val matches = candidates.filter { it.range?.let { range -> matchesPatcherRange(range, declaration) } == true }
+        val matches = candidates.filter { it.range?.let { range -> matchesPatcherRange(range, version) } == true }
         require(matches.size <= 1) { "Overlapping runtime compatibility ranges" }
         matches.singleOrNull()
     } else null

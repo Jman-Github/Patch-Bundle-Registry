@@ -33,6 +33,43 @@ def release(index, **extra):
     }
 
 
+@pytest.mark.parametrize("operation", ["insert", "expire"])
+def test_d1_encodes_each_fragment_once_at_byte_boundary(tmp_path, monkeypatch, operation):
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    encode = cloud.encode
+    encoded, writes = [], []
+
+    def tracked(value):
+        encoded.append(value)
+        return encode(value)
+
+    monkeypatch.setattr(cloud, "encode", tracked)
+    monkeypatch.setattr(memory, "bulk_write", lambda sql, params: writes.append(params))
+
+    def row(key):
+        return ("app", key, 4, '{"a":"🌐"}', "hash") if operation == "insert" else ("app", key)
+
+    first = row('é"\n')
+    padding = 512_000 - 2 - len(encode(first)) - len(encode(row(""))) - 2
+    exact = row("x" * padding)
+    over = row("y" * (padding + 1))
+    huge = row("z" * 512_000)
+    rows = [first, exact, first, over, huge]
+    if operation == "insert":
+        memory.insert_rows(rows, repair=True)
+        expected = [[encode(batch).decode()] for batch in ([first, exact], [first], [over])]
+        expected.append(huge)
+    else:
+        memory.expire_rows(4, rows)
+        expected = [
+            [4, encode(batch).decode()] for batch in ([first, exact], [first], [over], [huge])
+        ]
+    assert writes == expected
+    assert len(encoded) == len(rows)
+    assert encoded == rows
+
+
 def test_full_metadata_survives_deletion_edits_and_source_removal(tmp_path):
     first = archive(tmp_path, [release(index) for index in range(237)])
     assert len(first["releases"]) == 237

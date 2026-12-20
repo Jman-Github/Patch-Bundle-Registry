@@ -19,6 +19,42 @@ from scripts.cloudflare_storage import REFRESH_FILES, BlobCache, pack_refresh, u
 from scripts.release_archive import reconcile_archive
 
 
+def test_trim_stats_once_and_skips_sort_under_budget(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    cache = BlobCache(tmp_path, None, None)
+    digest = hashlib.sha256(b"123").hexdigest()
+    cache.remember(digest, b"123")
+    other = hashlib.sha256(b"456").hexdigest()
+    cache.remember(other, b"456")
+    stats, comparisons = [], []
+    stat = Path.stat
+
+    class Timestamp(float):
+        def __lt__(self, other):
+            comparisons.append(1)
+            return super().__lt__(other)
+
+    def tracked(path, **kwargs):
+        if path.suffix == ".blob":
+            stats.append(path)
+            return SimpleNamespace(
+                st_mtime=Timestamp(path == cache.path(other)), st_size=stat(path, **kwargs).st_size
+            )
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", tracked)
+    cache.trim(6)
+    assert Counter(stats) == Counter([cache.path(digest), cache.path(other)])
+    assert not comparisons
+    assert cache.metrics["cache_bytes"] == 6
+    cache.trim(3)
+    assert comparisons
+    assert not cache.path(digest).exists()
+    assert cache.path(other).exists()
+
+
 def test_cache_deduplicates_parallel_reads_and_recovers_corruption(tmp_path):
     body = b'{"immutable":true}'
     digest = hashlib.sha256(body).hexdigest()
@@ -225,11 +261,13 @@ def test_fast_restore_rebuilds_catalog_without_generated_shards(tmp_path, monkey
     del memory._transfers
     if legacy:
         document.pop("refresh_inputs")
+        monkeypatch.setattr(memory, "read_records", lambda _: pytest.fail("buffered all records"))
     memory.download_catalog(document, refresh_inputs=True)
     snapshot = fresh / "database" / document["manifest"]["snapshot"]
     assert {p.name for p in snapshot.iterdir()} == set(REFRESH_FILES)
     restored = json.loads((fresh / "internal/cache/history/archive.json").read_bytes())
     assert restored["releases"] == expected_archive["releases"]
+    assert restored["sources"] == expected_archive["sources"]
     assert json.loads((fresh / "database/ids.json").read_bytes()) == expected_ids
     if not legacy:
         assert memory.transfers().metrics["object_downloads"] == 2  # IDs and compact archive.

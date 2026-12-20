@@ -124,3 +124,53 @@ test("subscription polling waits for an in-flight evaluation of the same operati
   finally {release();await Promise.all([first,poll]);}
   assert.equal(messages.length,1);
 });
+
+test("Concurrent refresh job aliases share one read per operation",async()=>{
+  const {runGraphQL}=await import("../src/graphql.js");
+  let files=0,live=0;
+  const catalog={manifest:{files:{"refresh-jobs.json":{}}},
+    async file(){files++;return [running];},
+    async liveJobs(){live++;throw new Error("offline");}};
+  const query=`{a:refresh_jobs(limit:1){job_id} b:refresh_jobs(offset:1){job_id}}`;
+  for (const count of [1,2]) {
+    const result=await runGraphQL(catalog,{query});
+    assert.equal(result.errors,undefined);
+    assert.equal(result.data.a[0].job_id,running.job_id);
+    assert.deepEqual(result.data.b,[]);
+    assert.deepEqual([files,live],[count,count]);
+  }
+});
+
+test("Unchanged subscription results skip puts but persist progress and recovery",async t=>{
+  const values=new Map(),storage=memoryStorage(values),put=t.mock.method(storage,"put");
+  const key="connection:client",sent=[],ws={send:message=>sent.push(message)};
+  let generation="a",cursor;
+  const socket=new CatalogSubscriptions({storage},{SUBSCRIPTIONS:{idFromName:x=>x,
+    get:()=>({fetch:async()=>Response.json({data:{},extensions:{registryGeneration:generation,
+      registryStream:cursor && {empty:true,cursor}}})})}});
+  values.set(key,{watch:{token:"a",live:true,payload:{query:"test"}}});
+  async function emit(expected,changes={}) {
+    put.mock.resetCalls();
+    const {watch}=await storage.get(key);
+    await socket.emit(ws,{id:"client"},"watch",Object.assign(watch,changes));
+    assert.equal(put.mock.callCount(),expected);
+  }
+  await emit(1);
+  await emit(0);
+  generation="b";
+  await emit(1);
+  await emit(1,{volatile:true});
+  await emit(1,{generationMarker:undefined});
+  await emit(0);
+  Object.assign(values.get(key).watch,{retryAt:1,deferrals:1});
+  await emit(1);
+  assert.equal(Object.hasOwn(values.get(key).watch,"retryAt"),false);
+  assert.equal(Object.hasOwn(values.get(key).watch,"deferrals"),false);
+  cursor={items:[1]};
+  await emit(1);
+  await emit(0);
+  cursor.items=[2];
+  await emit(1);
+  assert.deepEqual(values.get(key).watch.cursor,cursor);
+  assert.equal(sent.length,1);
+});

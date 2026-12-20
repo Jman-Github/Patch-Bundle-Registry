@@ -222,6 +222,57 @@ def test_deadline_prevents_another_provider_or_regional_request(tmp_path, monkey
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("applications", [[], {"com.unrelated": None}])
+def test_malformed_bulk_cache_stops_before_save_or_backfill(tmp_path, applications):
+    prepare(tmp_path, ["com.first"])
+    path = tmp_path / "database/app-metadata.json"
+    state = {key: {"checked_at": NOW.isoformat()} for key, _, _ in metadata.REPOSITORIES}
+    state[metadata.REPOSITORIES[0][0]]["applications"] = applications
+    write(path, state)
+    original = path.read_bytes()
+
+    def unexpected(request):
+        pytest.fail("A malformed provider cache triggered a lookup")
+
+    with httpx.Client(transport=httpx.MockTransport(unexpected)) as client:
+        with pytest.raises(ValueError, match="Invalid application index"):
+            metadata.refresh(tmp_path, client, now=NOW)
+    assert path.read_bytes() == original
+
+
+def test_expired_unhashable_index_fails_before_provider_request(tmp_path):
+    prepare(tmp_path, ["org.example.free"])
+    path = tmp_path / "database/app-metadata.json"
+    write(path, {metadata.REPOSITORIES[0][0]: {"applications": [{}]}})
+    original = path.read_bytes()
+
+    def unexpected(request):
+        pytest.fail("Malformed cached keys must fail before provider requests")
+
+    with httpx.Client(transport=httpx.MockTransport(unexpected)) as client:
+        with pytest.raises(TypeError, match="unhashable"):
+            metadata.refresh(tmp_path, client, now=NOW)
+    assert path.read_bytes() == original
+
+
+def test_bulk_cache_keeps_unrelated_apps_for_later_backfill(tmp_path):
+    prepare(tmp_path, ["com.first"])
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        payload = index_v2()
+        payload["packages"]["com.first"] = {"metadata": {"name": "First"}}
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        state = metadata.refresh(tmp_path, client, now=NOW)
+        assert set(state["apps"]) == {"com.first"}
+        prepare(tmp_path, ["org.example.free"])
+        state = metadata.refresh(tmp_path, client, now=NOW + timedelta(hours=1))
+    assert calls == ["f-droid.org", "apt.izzysoft.de"]
+    assert state["apps"]["org.example.free"]["app_name"] == "Free App"
+
 def test_indexes_fill_missing_icons_without_losing_preferred_names(tmp_path):
     prepare(tmp_path, ["org.example.free"])
 

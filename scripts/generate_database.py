@@ -818,23 +818,24 @@ def build_database(root=ROOT, *, restore=True):
         if not isinstance(settings, dict) or not isinstance(settings.get("patches"), str):
             continue
         url = normalized_source(settings["patches"], root)
-        source_id = digest(url.lower().encode())[:16]
+        source_key = url.lower()
+        source_id = digest(source_key.encode())[:16]
         base = settings.get("alias") or re.sub(r"-(latest|stable|dev)$", "", key)
         channel = (
             "latest"
             if settings.get("latest")
             else ("dev" if settings.get("prerelease") else "stable")
         )
-        parsed = urlparse(url)
-        namespace, repo = parsed.path.strip("/").rsplit("/", 1)
-        source = sources.setdefault(
-            source_id,
-            {
+        source = sources.get(source_id)
+        if source is None:
+            parsed = urlparse(url)
+            namespace, repo = parsed.path.strip("/").rsplit("/", 1)
+            source = sources[source_id] = {
                 "id": source_id,
                 "url": url,
                 "host": parsed.hostname,
-                "enabled": url.lower() not in disabled,
-                "unavailable_reason": unavailable.get(url.lower()),
+                "enabled": source_key not in disabled,
+                "unavailable_reason": unavailable.get(source_key),
                 "namespace": namespace,
                 "repo": repo,
                 "aliases": [],
@@ -849,13 +850,12 @@ def build_database(root=ROOT, *, restore=True):
                     "repo_pushed_at": None,
                     "is_repo_archived": None,
                 },
-            },
-        )
-        enriched = repository_metadata.get(url.lower(), {}).get("source_metadatum")
-        if isinstance(enriched, dict):
-            source["source_metadatum"].update(
-                {key: value for key, value in enriched.items() if key in source["source_metadatum"]}
-            )
+            }
+            enriched = repository_metadata.get(source_key, {}).get("source_metadatum")
+            if isinstance(enriched, dict):
+                source["source_metadatum"].update(
+                    {k: v for k, v in enriched.items() if k in source["source_metadatum"]}
+                )
         if base not in source["aliases"]:
             source["aliases"].append(base)
         if not source["enabled"]:
@@ -1772,11 +1772,19 @@ _DEDUP_PAGE_TEXTS = 128
 def add_search_text(search, short_search, text, page_id):
     # A bigram and the trigram starting at the same position share a bucket number.
     for char in set(text):
-        add_page(short_search.setdefault(_CHAR_BUCKETS[ord(char) % 16], {}), char, page_id)
+        key = _CHAR_BUCKETS[ord(char) % 16]
+        postings = short_search.get(key)
+        if postings is None:
+            postings = short_search[key] = {}
+        add_page(postings, char, page_id)
     for position in range(len(text) - 1):
         pair = text[position : position + 2]
         bucket = (ord(pair[0]) % 16) * 16 + ord(pair[1]) % 16
-        add_page(short_search.setdefault(_BIGRAM_BUCKETS[bucket], {}), pair, page_id)
+        key = _BIGRAM_BUCKETS[bucket]
+        postings = short_search.get(key)
+        if postings is None:
+            postings = short_search[key] = {}
+        add_page(postings, pair, page_id)
         if position + 2 < len(text):
             add_page(search[_TRIGRAM_BUCKETS[bucket]], text[position : position + 3], page_id)
 
@@ -1924,14 +1932,15 @@ def public_indexes(
         if sources[value["source_id"]]["enabled"] and value.get("availability") != "unavailable"
     }
 
-    def is_public(row):
-        return row["bundle_id"] in public_bundles and not is_internal_patch(row)
-
-    public_rows = [row for row in rows if is_public(row)]
+    public_rows = []
+    visibility = bytearray()
     public_packages = set()
     package_records, app_versions = {}, {}
     for row in rows:
-        public = is_public(row)
+        public = row["bundle_id"] in public_bundles and not is_internal_patch(row)
+        visibility.append(public)
+        if public:
+            public_rows.append(row)
         if "options" in row:
             row["options"] = public_patch_options(row["options"])
         for package in row["packages"]:
@@ -2012,8 +2021,8 @@ def public_indexes(
         # text within a page, bounded to 128 entries to cap memory; longer or
         # later duplicates are still correct because add_page is idempotent.
         seen_text = set()
-        for row in page:
-            public = is_public(row)
+        for position, row in enumerate(page, start):
+            public = visibility[position]
             if public:
                 index["patch_ids"][str(row["legacy_id"])] = [page_id]
                 # SQL name = '' cannot match NULL. Keep the two apart before

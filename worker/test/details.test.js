@@ -174,6 +174,21 @@ test("Bundle windows show app metadata, search patches, and restore focus on clo
     assert.equal(focus.focused,true);
 });
 
+test("Bundle details reuse patch markup across groups and searches only within a view", async t => {
+    const patch = {name:"Shared",compatiblePackages:[{name:"one"},{name:"two"}]};
+    let renders=0;
+    const {api,dialog}=browser(t,async()=>[patch],{renderPatch(p){renders++;return `<p>${p.name}</p>`;}});
+    const bundle={version:"v1",sourceUrl:"https://github.com/o/a"};
+    await api.openBundle(bundle);
+    const body=dialog.querySelector(".details-body"), search=dialog.querySelector(".details-search");
+    assert.equal(body.innerHTML.match(/<p>Shared<\/p>/g).length,2);
+    search.value="shared";search.handlers.input();
+    assert.equal(body.innerHTML.match(/<p>Shared<\/p>/g).length,2);
+    assert.equal(renders,1);
+    await api.openBundle(bundle);
+    assert.equal(renders,2);
+});
+
 test("An old async response cannot overwrite a newer window", async t => {
     let resolve;
     const waiting=new Promise(done=>resolve=done);

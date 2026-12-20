@@ -195,7 +195,12 @@ def save(cloud, root, *, cleanup_obsolete=True):
     with tempfile.TemporaryDirectory(
         prefix="checkpoint-blocks-", dir=root / "internal"
     ) as temporary:
-        files, streams = {}, {}
+        files, streams, hashes = {}, {}, {}
+
+        def emit(group, data):
+            streams[group].write(data)
+            hashes[group].update(data)
+
         try:
             # Validate all files before uploading anything or replacing the pointer.
             for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
@@ -216,13 +221,13 @@ def save(cloud, root, *, cleanup_obsolete=True):
                     block = Path(temporary) / group
                     block.parent.mkdir(parents=True, exist_ok=True)
                     streams[group] = block.open("wb")
-                    streams[group].write(b"{")
-                stream = streams[group]
-                if stream.tell() > 1:
-                    stream.write(b",")
-                stream.write(encode(name) + b":" + encode(body.decode("utf-8")))
-            for stream in streams.values():
-                stream.write(b"}")
+                    hashes[group] = hashlib.sha256()
+                    emit(group, b"{")
+                else:
+                    emit(group, b",")
+                emit(group, encode(name) + b":" + encode(body.decode("utf-8")))
+            for group in streams:
+                emit(group, b"}")
         finally:
             for stream in streams.values():
                 stream.close()
@@ -244,10 +249,7 @@ def save(cloud, root, *, cleanup_obsolete=True):
                     raise ValueError(f"Missing checkpoint history index: {relative}")
         if history_index_revision(history_dir) != history_revision:
             raise RuntimeError("History indexes changed during checkpoint capture")
-        blocks = {}
-        for group in streams:
-            with (Path(temporary) / group).open("rb") as stream:
-                blocks[group] = hashlib.file_digest(stream, "sha256").hexdigest()
+        blocks = {group: digest.hexdigest() for group, digest in hashes.items()}
         manifest = {"format_version": 3, "files": files, "blocks": blocks}
         state = _catalog_state(cloud)
         if state is not None:
@@ -265,7 +267,11 @@ def save(cloud, root, *, cleanup_obsolete=True):
             if digest in known:
                 cache.add("uploads_avoided")
                 return
-            cache.upload((Path(temporary) / group).read_bytes(), known)
+            body = (Path(temporary) / group).read_bytes()
+            if hashlib.sha256(body).hexdigest() != digest:
+                raise ValueError("Checkpoint block changed during upload")
+            if cache._upload_hashed(body, known, digest) != digest:
+                raise ValueError("Checkpoint upload digest mismatch")
 
         cache.parallel(upload, sorted(blocks.items()))
         cloud.put(MANIFEST_KEY, encode(manifest))

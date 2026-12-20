@@ -76,7 +76,6 @@ const track = document.getElementById("v-track");
 const browseControls = document.querySelector(".browse-controls");
 let filteredBundles = [];
 let virtualizer = null;
-let rowData = [];
 let lastColumns = 1;
 const renderedRows = new Map();
 
@@ -86,21 +85,13 @@ function layoutColumns() {
     return Math.max(1, Math.floor((width + ROW_GAP) / (MIN_COLUMN_WIDTH + ROW_GAP)));
 }
 
-function buildRows(columns) {
-    const rows = [];
-    for (let i = 0; i < filteredBundles.length; i += columns) {
-        rows.push(filteredBundles.slice(i, i + columns));
-    }
-    return rows;
-}
-
 function estimateRowHeight() {
     // Guess only: measured row heights replace this as rows render.
     return results.classList.contains("grid-view") ? 320 : 280;
 }
 
 function renderVisible() {
-    if (!virtualizer || rowData.length === 0) return;
+    if (!virtualizer || !filteredBundles.length) return;
 
     const items = virtualizer.getVirtualItems();
     const visible = new Set(items.map(item => item.index));
@@ -124,7 +115,9 @@ function renderVisible() {
             row.className = "virtual-row";
             row.dataset.index = String(index);
             row.style.gridTemplateColumns = `repeat(${lastColumns}, minmax(0, 1fr))`;
-            for (const card of rowData[index]) {
+            const end = Math.min((index + 1) * lastColumns, filteredBundles.length);
+            for (let i = index * lastColumns; i < end; i++) {
+                const card = filteredBundles[i];
                 if (currentTab === "apps") renderApp(card, row);
                 else renderBundle(card, row);
             }
@@ -144,7 +137,6 @@ function renderVisible() {
 function clearVirtualizer() {
     if (virtualizer) virtualizer.cleanup();
     virtualizer = null;
-    rowData = [];
     renderedRows.clear();
     track.replaceChildren();
     track.style.height = "0px";
@@ -162,12 +154,12 @@ function currentAnchorBundleIndex() {
 
 function setupVirtualizer(anchorBundleIndex = null, columns = layoutColumns()) {
     lastColumns = columns;
-    rowData = buildRows(columns);
+    const count = Math.ceil(filteredBundles.length / columns);
     if (virtualizer) virtualizer.cleanup();
     renderedRows.clear();
     track.replaceChildren();
     virtualizer = new Virtualizer({
-        count: rowData.length,
+        count,
         getScrollElement: () => window,
         estimateSize: () => estimateRowHeight(),
         initialOffset: () => window.scrollY,
@@ -184,9 +176,9 @@ function setupVirtualizer(anchorBundleIndex = null, columns = layoutColumns()) {
     // _willUpdate is invoked; without it no viewport rows ever render.
     virtualizer._willUpdate();
     renderVisible();
-    if (anchorBundleIndex !== null && rowData.length > 0) {
+    if (anchorBundleIndex !== null && count > 0) {
         virtualizer.scrollToIndex(
-            Math.min(Math.floor(anchorBundleIndex / lastColumns), rowData.length - 1),
+            Math.min(Math.floor(anchorBundleIndex / lastColumns), count - 1),
             { align: "start" }
         );
     }
@@ -848,7 +840,7 @@ async function bundlePatches(bundle, { verifiedOnly = false } = {}) {
     const loadPromise = (async () => {
         const activeCatalog = catalog;
         const load = source => source.patchRows({ bundle_id: bundle.id, package: bundle.appPackage,
-            all: true, include_unverified: !verifiedOnly, compact: true });
+            all: true, include_unverified: !verifiedOnly, compact: true }, { website: true });
         let result;
         try { result = await load(activeCatalog); }
         catch (error) {
@@ -934,12 +926,14 @@ async function bundleChangelog(bundle) {
     }
 }
 
-function sourceOptionLabel(bundle) {
-    const parts = sourceName(bundle.sourceUrl, bundle.ownerName, bundle.repoName).split('/');
-    if (parts.length >= 2) {
-        return `${parts.slice(0, -1).join('/')} / ${parts[parts.length - 1]}`;
-    }
-    return parts[0];
+function sourceOptionLabel(bundle, source = parseSourceUrl(bundle.sourceUrl)) {
+    const name = sourceName(bundle, source);
+    const slash = name.lastIndexOf('/');
+    return slash < 0 ? name : `${name.slice(0, slash)} / ${name.slice(slash + 1)}`;
+}
+
+function parseSourceUrl(url) {
+    try { return new URL(url); } catch { return null; }
 }
 
 function populateSourceOptions() {
@@ -948,10 +942,9 @@ function populateSourceOptions() {
         const sourceUrl = summary.source?.url || "";
         if (sources.has(sourceUrl)) continue;
         const metadata = summary.source?.source_metadatum;
-        const base = sourceOptionLabel({ sourceUrl, ownerName: metadata?.owner_name, repoName: metadata?.repo_name });
-        let host = "";
-        try { host = new URL(sourceUrl).hostname; } catch { /* keep empty */ }
-        sources.set(sourceUrl, { base, host });
+        const source = parseSourceUrl(sourceUrl);
+        const base = sourceOptionLabel({ sourceUrl, ownerName: metadata?.owner_name, repoName: metadata?.repo_name }, source);
+        sources.set(sourceUrl, { base, host: source?.hostname || "" });
     }
 
     // A namespace/repo shared across hosts is ambiguous, so tag every option with that
@@ -1070,7 +1063,7 @@ function transformBundle(bundle) {
         iconUrl: images.icon_url || "", unavailableReason: bundle.source?.unavailable_reason,
         repoName: metadata.repo_name || "", repoDescription: metadata.repo_description || "",
         repoStars: metadata.repo_stars,
-        isRepoArchived: metadata.is_repo_archived, patches: [],
+        isRepoArchived: metadata.is_repo_archived,
         patchCount: bundle.patch_count,
         appCount: new Set((bundle.packages || []).filter(Boolean)).size,
         hasPatches: bundle.patch_list_available, metadataStatus: bundle.metadata_status,
@@ -1325,7 +1318,11 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
     }
     const search = currentSearchQuery, packageQuery = currentPackageFilter;
     const normalizedSearch = search.replace(/\s+/g, " ");
+    // A key means the package passed; true means that same patch also matched the text.
+    // Details load their own full inventory, so cards need no patch objects.
     const patchMatches = new Map();
+    const activeCatalog = catalog;
+    const current = () => sequence === searchSequence && catalog === activeCatalog;
     const checkHistory = currentSourceUrl && !catalog.historyBundles && catalog.checkedBundles;
     if (search || packageQuery || checkHistory) {
         status.textContent = "Searching bundles and patches...";
@@ -1339,8 +1336,8 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
             if (checkHistory && candidates.length) {
                 const ids = new Set(candidates.filter(bundle => mayHaveInternalPatches(bundle.bundleType))
                     .map(bundle => bundle.id));
-                const rows = await catalog.checkedBundles(sourceVersions.filter(row => ids.has(row.id)));
-                if (sequence !== searchSequence) return;
+                const rows = await activeCatalog.checkedBundles(sourceVersions.filter(row => ids.has(row.id)));
+                if (!current()) return;
                 const cards = new Map(rows.map(row => [row.id, transformBundle(row)]));
                 allBundles = allBundles.map(bundle => cards.get(bundle.id) ?? bundle);
             }
@@ -1356,23 +1353,30 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                 // A different matching patch must not hide an internal Reseam
                 // result whose readable name is absent from the search index.
                 if (!request.ids.length) continue;
+                const readPage = await activeCatalog.preparePatchRows({ q: request.q, bundle_ids: request.ids,
+                    include_unverified: true }, { website: true });
+                if (!current()) return;
                 let cursor = 0;
                 do {
-                    const page = await catalog.patchRows({ q: request.q, bundle_ids: request.ids,
-                        page_cursor: cursor, include_unverified: true });
-                    if (sequence !== searchSequence) return;
+                    const page = await readPage(cursor);
+                    if (!current()) return;
                     for (const patch of page.rows) {
-                        const id = patch.id ?? patch.legacy_id;
-                        const key = JSON.stringify([patch.bundle_id, id ?? patch]);
-                        if (seen.has(key)) continue;
+                        const bundleId = patch.bundle_id;
+                        if (patchMatches.get(bundleId)) continue;
                         if (matchesPackage && !patch.packages.some(pkg =>
                             matchesPackage(pkg.name, pkg.app_name, pkg.versions, !pkg.versions.length))) continue;
-                        if (request.alias && !patchDisplayName(patch).toLowerCase()
-                            .replace(/\s+/g, " ").includes(normalizedSearch)) continue;
-                        const transformed = transformPatch(patch);
-                        seen.add(key);
-                        if (!patchMatches.has(patch.bundle_id)) patchMatches.set(patch.bundle_id, []);
-                        patchMatches.get(patch.bundle_id).push(transformed);
+                        if (!search) {
+                            patchMatches.set(bundleId, true);
+                            continue;
+                        }
+                        const label = patchDisplayName(patch);
+                        if (request.alias && !label.toLowerCase().replace(/\s+/g, " ").includes(normalizedSearch)) continue;
+                        const key = JSON.stringify([bundleId, patch.id ?? patch.legacy_id ?? patch]);
+                        if (seen.has(key)) continue;
+                        const text = (patch.name || "") + " " + (patch.description || "") + " " + label;
+                        const matched = text.toLowerCase().replace(/\s+/g, " ").includes(normalizedSearch);
+                        if (!matched) seen.add(key);
+                        patchMatches.set(bundleId, matched);
                     }
                     const next = page.next_cursor, total = page.candidate_pages;
                     if (next !== null && total > 0 &&
@@ -1384,8 +1388,8 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
                 } while (cursor !== null);
             }
         } catch (error) {
-            if (sequence !== searchSequence) return;
-            if (await recoverGeneration(error) || sequence !== searchSequence) return;
+            if (!current()) return;
+            if (await recoverGeneration(error) || !current()) return;
             filteredBundles = [];
             clearVirtualizer();
             status.textContent = "Search failed: " + error.message;
@@ -1394,7 +1398,7 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
             return;
         }
     }
-    if (sequence !== searchSequence) return;
+    if (!current()) return;
     const previousBundles = filteredBundles;
     filteredBundles = allBundles.filter(bundle => {
         if (!matchesReleaseFilter(bundle, currentFilter)) return false;
@@ -1402,14 +1406,11 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         if (currentBundleVersion && bundle.version !== currentBundleVersion) return false;
         if (currentBundleType && bundle.bundleType !== currentBundleType) return false;
         if (packageQuery && !patchMatches.has(bundle.id)) return false;
-        if (!search) return true;
+        if (!search || patchMatches.get(bundle.id)) return true;
         const text = [bundle.sourceUrl, bundle.ownerName, bundle.repoName, bundle.repoDescription,
             bundle.version, bundle.description].filter(Boolean).join(" ").toLowerCase();
-        return text.includes(search) || patchMatches.get(bundle.id)?.some(patch =>
-            ((patch.name || "") + " " + (patch.description || "") + " " + patchDisplayName(patch))
-                .toLowerCase().replace(/\s+/g, " ").includes(normalizedSearch));
-    }).map(bundle => patchMatches.has(bundle.id) ?
-        { ...bundle, patches: patchMatches.get(bundle.id), filteredPatches: true } : bundle);
+        return text.includes(search);
+    });
     if (!filteredBundles.length) {
         clearVirtualizer();
         status.textContent = historyWarning.textContent ? "" : "No bundles match the selected filters.";
@@ -1422,7 +1423,6 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
         previousBundles.every((bundle, index) => bundle.id === filteredBundles[index].id)) {
         // Progress-only snapshots keep the same rows. Retain their measurements
         // so refreshing card contents does not move the reader to another row.
-        rowData = buildRows(lastColumns);
         for (const [index, row] of renderedRows) {
             if (row.contains(document.activeElement) || row.querySelector(".card-selected")) continue;
             row.remove();
@@ -1616,9 +1616,10 @@ function renderBundle(bundle, target) {
     const metadataWarning = bundle.metadataStatus !== "verified"
         ? `<div class="v3-warning">Patch metadata: ${escapeHtml(bundle.metadataStatus)}${bundle.metadataVersion ? " · " + escapeHtml(bundle.metadataVersion) : ""}. Compatibility is unverified for this artifact.</div>` : "";
     const tagUrl = safeExternalUrl(releaseTagUrl(bundle));
+    const version = escapeHtml(bundle.version);
     const versionHtml = tagUrl
-        ? `<a class="version-text" href="${escapeHtml(tagUrl)}" target="_blank" rel="noopener">${escapeHtml(bundle.version)}</a>`
-        : `<span class="version-text">${escapeHtml(bundle.version)}</span>`;
+        ? `<a class="version-text" href="${escapeHtml(tagUrl)}" target="_blank" rel="noopener">${version}</a>`
+        : `<span class="version-text">${version}</span>`;
 
     const { tracked: trackedName } = repositoryNames(bundle);
     const repoLinkText = escapeHtml(trackedName);
@@ -1629,6 +1630,7 @@ function renderBundle(bundle, target) {
     const registryUrl = new URL(bundleImportPath(bundle, pinImport), siteConfig.api).href;
     const showChangelog = Boolean(bundle.description || currentBundleVersion || bundle.pinVersion);
     const nativePath = reseamNativeImportPath(bundle, pinImport);
+    const changelogId = showChangelog ? `changelog-${escapeHtml(bundle.id)}` : "";
     const repoLinkAttrs = safeSourceUrl ? ` href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noopener"` : "";
     card.innerHTML = `
         <div class="bundle-actions" aria-label="Bundle actions">
@@ -1675,11 +1677,11 @@ function renderBundle(bundle, target) {
 
         <p class="card-hint">${bundle.hasPatches ? countLabel(bundle.patchCount ?? 0, "patch", "patches") : "Patch metadata unavailable"} · ${countLabel(bundle.appCount ?? 0, "app")}</p>
         <div class="card-toggles">
-            <button class="card-toggle card-details" type="button" aria-haspopup="dialog" aria-label="View patches for ${repoLinkText} ${escapeHtml(bundle.version)}">View patches</button>
+            <button class="card-toggle card-details" type="button" aria-haspopup="dialog" aria-label="View patches for ${repoLinkText} ${version}">View patches</button>
             ${showChangelog ? `<button class="card-toggle" type="button" data-toggle-changelog aria-expanded="false"
-                    aria-controls="changelog-${escapeHtml(bundle.id)}">Show changelog</button>` : ""}
+                    aria-controls="${changelogId}">Show changelog</button>` : ""}
         </div>
-        ${showChangelog ? `<div class="changelog-preview" id="changelog-${escapeHtml(bundle.id)}" hidden>
+        ${showChangelog ? `<div class="changelog-preview" id="${changelogId}" hidden>
                 <div class="changelog-content" data-changelog-preview tabindex="0"
                     role="region" aria-label="Changelog preview for ${repoLinkText}"></div>
                 <div class="changelog-preview-actions">
@@ -1775,13 +1777,9 @@ function renderPatch(patch) {
     return `<div class="patch-item">${options || `<div class="patch-name">${heading}</div>${overview}`}</div>`;
 }
 
-function sourceName(sourceUrl, ownerName, repoName) {
-    try {
-        const path = new URL(sourceUrl).pathname.replace(/^\/+|\/+$/g, '');
-        return path || [ownerName, repoName].filter(Boolean).join('/');
-    } catch {
-        return [ownerName, repoName].filter(Boolean).join('/') || sourceUrl;
-    }
+function sourceName({ sourceUrl, ownerName, repoName }, source) {
+    const path = source?.pathname.replace(/^\/+|\/+$/g, '');
+    return path || [ownerName, repoName].filter(Boolean).join('/') || (source ? "" : sourceUrl);
 }
 
 function releaseTagUrl(bundle) {

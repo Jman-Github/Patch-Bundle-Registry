@@ -649,7 +649,7 @@ internal fun processBundle(
             val force = previous?.force_pending == true || System.getenv("CATALOG_FORCE") == "true"
             val paused = previous?.takeIf {
                 !retireOnly && !force && pausedFailure(it, parsedBundle.version, parsedBundle.downloadUrl, family,
-                              parsedBundle.providerDigest, runtimeFingerprint())
+                              parsedBundle.providerDigest, ::runtimeFingerprint)
             }
             val binding = existingContent?.binding
             val budget = ExtractionBudget()

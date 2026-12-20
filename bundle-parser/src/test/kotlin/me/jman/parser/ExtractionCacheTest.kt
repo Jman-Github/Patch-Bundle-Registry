@@ -1301,6 +1301,38 @@ class ExtractionCacheTest {
         cache["huge"] = result.copy(patches = huge)
         assertNull(cache["huge"])
         assertEquals(result, cache["one"])
+        cache["one"] = result.copy(patches = huge)
+        assertNull(cache["one"])
+        assertEquals(result, cache["three"])
+    }
+
+    @Test fun lateCheckpointCannotReplaceAnAuditCompletedDuringWeighing() = isolated {
+        val family = "Morphe:V1"
+        val hash = "a".repeat(64)
+        val audited = RuntimeResult(patches, "verified", hash, "runtime", completenessVersion = AUDITED_EXPORT_COMPLETENESS)
+        val attempts = object : AbstractList<RuntimeAttempt>() {
+            override val size: Int get() {
+                ExtractionCache.put(family, audited)
+                return 0
+            }
+            override fun get(index: Int): RuntimeAttempt = error("Empty list")
+        }
+        ExtractionCache.put(family, audited.copy(completenessVersion = 0, attempts = attempts))
+        assertSame(audited, ExtractionCache.get(family, hash, force = false))
+    }
+
+    @Test fun memoryCacheWeighsResultsOutsideTheMonitor() {
+        val cache = RuntimeResultCache()
+        val attempts = object : AbstractList<RuntimeAttempt>() {
+            override val size: Int get() {
+                assertFalse(Thread.holdsLock(cache))
+                return 0
+            }
+            override fun get(index: Int): RuntimeAttempt = error("Empty list")
+        }
+        val result = RuntimeResult(patches, "verified", attempts = attempts)
+        cache["one"] = result
+        assertSame(result, cache["one"])
     }
 
     @Test fun identicalArtifactsShareOneConcurrentExtraction() = isolated {

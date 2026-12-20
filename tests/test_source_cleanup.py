@@ -387,12 +387,20 @@ def test_source_removal_purges_d1_r2_checkpoints_and_exclusive_apps(tmp_path, mo
         if row["kind"] == "patch" and row["data"]["bundle_id"] in removed_bundles
     }
     memory.checkpoint()
+    prefixes = []
+    assert memory.s3 is not None
+    paginator = memory.s3.get_paginator("list_objects_v2")
+    paginate = paginator.paginate
+    paginator.paginate = lambda **kw: prefixes.append(kw.get("Prefix")) or paginate(**kw)
+    monkeypatch.setattr(memory.s3, "get_paginator", lambda name: paginator)
+    memory.objects["checkpoints/latest.tgz"] = b"legacy"
     manifest = remove_demo(tmp_path)
     assert not (tmp_path / "database" / first["snapshot"]).exists()
     memory.publish()
     active = memory.active()
     document = memory.document(active)
     assert document["source_purge_pending"] is False
+    assert None in prefixes and "checkpoints/" not in prefixes
     records = memory.read_records(document)
     assert not any(row["kind"] == "source" and row["data"]["url"] == SOURCE for row in records)
     assert not any(row["key"] in removed_bundles | removed_patches for row in records)

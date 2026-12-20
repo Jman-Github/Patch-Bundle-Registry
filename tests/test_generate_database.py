@@ -445,7 +445,9 @@ def test_compact_indexes_have_deterministic_nested_key_order(tmp_path):
         assert content == expected
 
 
-def test_public_indexes_certify_visible_links_without_dropping_historical_records(tmp_path):
+def test_public_indexes_certify_visible_links_without_dropping_historical_records(
+    tmp_path, monkeypatch
+):
     fixture(tmp_path)
     path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path))
     sources = {row["id"]: row for row in db.read_json(path / "sources.json")}
@@ -467,7 +469,16 @@ def test_public_indexes_certify_visible_links_without_dropping_historical_record
             **template, **flags, "legacy_id": index, "id": f"{owner['id']}:{index}",
             "bundle_id": owner["id"], "packages": [package],
         })
+    classified = []
+    original = db.is_internal_patch
+
+    def classify(row):
+        classified.append(row["legacy_id"])
+        return original(row)
+
+    monkeypatch.setattr(db, "is_internal_patch", classify)
     files = db.public_indexes({"page_size": 1}, sources, bundles, rows, ids, {})
+    assert classified == [2, 3, 4]
     compact = files["graphql-bundles.json"]
     assert [row[compact["columns"].index("availability")] for row in compact["rows"]] == [
         None, "unavailable"
@@ -486,6 +497,26 @@ def test_public_indexes_certify_visible_links_without_dropping_historical_record
     pages = files["patch-index.json"]["pages"]
     assert [files[page][0]["legacy_id"] for page in pages] == [1, 2, 3, 4]
 
+
+def test_history_alias_preserves_first_source_and_metadata(tmp_path):
+    folder = fixture(tmp_path)
+    url = "https://github.com/Owner/Demo"
+    archived = "internal/cache/history/aaa-patch-bundles/aaa-stable-patches-bundle.json"
+    write(tmp_path / archived, db.read_json(folder / "demo-stable-patches-bundle.json"))
+    write(tmp_path / "internal/cache/history/sources.json", {"aaa-stable": {
+        "alias": "archived", "patches": url, "cache_path": archived,
+    }})
+    write(tmp_path / "database/repository-metadata.json", {url.lower(): {
+        "source_metadatum": {"repo_stars": 42, "unknown": True},
+    }})
+    path, (bundle,) = snapshot(tmp_path, db.build_database(tmp_path, restore=False))
+    sources = db.read_json(path / "sources.json")
+    source, = (row for row in sources if row["id"] == bundle["source_id"])
+    assert source["url"] == url
+    assert source["aliases"] == ["archived", "demo"]
+    assert source["source_metadatum"]["repo_stars"] == 42
+    assert source["source_metadatum"]["owner_name"] == "Owner"
+    assert "unknown" not in source["source_metadatum"]
 
 def test_search_matches_reference_for_repeated_and_unicode_text():
     search = {f"{a}-{b}": {} for a in range(16) for b in range(16)}

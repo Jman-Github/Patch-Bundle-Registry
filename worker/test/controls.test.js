@@ -87,6 +87,16 @@ test("Icon links preserve downloads and external repository navigation", () => {
     assert.match(disabled,/data-copy-text="https:\/\/api.test"/);
 });
 
+test("Action labels escape once across accessible names and tooltips", () => {
+    let labels = 0;
+    const html = iconAction("copy",'A"B',value=>{
+        if (value === 'A"B') labels++;
+        return value.replaceAll('"',"&quot;");
+    },{copy:"text"});
+    assert.equal(html.match(/A&quot;B/g).length,3);
+    assert.equal(labels,1);
+});
+
 test("Reseam import choices close on Escape while an option has keyboard focus", () => {
     const markup = importFormatAction(value => value, "https://api.test/urv", "https://api.test/reseam", true);
     assert.match(markup, /Registry URL \(URV\)/);
@@ -131,6 +141,8 @@ class FakeElement {
             tabIndex: 0, scrollTop: 0, scrollHeight: 120, offsetHeight: 30, open: false});
     }
     get isConnected() { return Boolean(this.parent?.isConnected ?? this.connected); }
+    get nextElementSibling() { return this.parent.children[this.parent.children.indexOf(this)+1]; }
+    get previousElementSibling() { return this.parent.children[this.parent.children.indexOf(this)-1]; }
     append(...nodes) { nodes.forEach(node => { node.parent = this; this.children.push(node); }); }
     replaceChildren(...nodes) { this.children.forEach(node => { node.parent = null; }); this.children = []; this.append(...nodes); }
     after(node) { node.parent = this.parent; this.parent?.children.push(node); }
@@ -209,6 +221,20 @@ test("Filter picker opens, searches, selects with a change event, and returns fo
         panel.dispatchEvent({type:"keydown",key:"ArrowDown",target:search,[modifier]:true,
             preventDefault(){assert.fail(modifier);}});
     }
+    const key = key => panel.dispatchEvent({type:"keydown",key,target:document.activeElement});
+    key("Home");
+    assert.equal(document.activeElement,search);
+    key("ArrowUp");
+    assert.equal(document.activeElement,list.children[2]);
+    key("Home");
+    assert.deepEqual(list.children.map(choice=>choice.tabIndex),[0,-1,-1]);
+    key("ArrowDown");
+    assert.equal(document.activeElement,list.children[1]);
+    key("End");
+    assert.equal(document.activeElement,list.children[2]);
+    key("Home");
+    key("ArrowUp");
+    assert.equal(document.activeElement,search);
     const music = list.children[2];
     search.value = "music";
     search.dispatchEvent({type:"input",isComposing:true});
@@ -219,6 +245,11 @@ test("Filter picker opens, searches, selects with a change event, and returns fo
     assert.deepEqual(list.children.map(choice => choice.dataset.value), ["https://git.example/o/music"]);
 
     assert.equal(list.children[0],music);
+    key("ArrowDown");
+    key("ArrowDown");
+    assert.equal(document.activeElement,music);
+    key("ArrowUp");
+    assert.equal(document.activeElement,search);
     list.dispatchEvent({type: "click", target: list.children[0]});
     assert.deepEqual(changes, ["https://git.example/o/music"]);
     assert.equal(value.textContent, "Music");
