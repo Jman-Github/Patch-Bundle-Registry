@@ -6109,5 +6109,15 @@
     "patches": "https://github.com/hexain99/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "crispytoken-morphe-patches": {
+    "patches": "https://github.com/CrispyToken/crispytoken-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "firetv-youtube-patches": {
+    "patches": "https://github.com/imursatyam/firetv-youtube-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
