@@ -5970,11 +5970,6 @@
     "integrations": false,
     "disabled": false
   },
-  "rex-2": {
-    "patches": "https://github.com/syrupderg/ReX",
-    "integrations": false,
-    "disabled": false
-  },
   "amoled-dither-patch": {
     "patches": "https://github.com/MSIITS-2/AMOLED-dither-patch",
     "integrations": false,
