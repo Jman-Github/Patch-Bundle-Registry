@@ -135,7 +135,10 @@ export class ApiCatalog extends Catalog {
   async bundlePages(source = null, ids = null) {
     let limit = 100;
     const read = async (start, size, partial = false) => {
-      const params = new URLSearchParams({limit:String(size),offset:String(start),
+      // Leave one spare slot for the complete ID batch so D1 can infer the
+      // total without COUNT. Split pages must keep their exact boundaries.
+      const windowSize = ids && start === 0 && size === ids.length ? size + 1 : size;
+      const params = new URLSearchParams({limit:String(windowSize),offset:String(start),
         generation:this.manifest.generation});
       if (source) params.set("source",source);
       if (ids) params.set("ids",ids.join(","));

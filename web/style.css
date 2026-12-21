@@ -897,12 +897,9 @@ a.version-text:hover {
         margin-bottom: 12px;
     }
 
-    .release-filters {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr);
-    }
-
     .filter-btn {
+        flex: 1 0 auto;
+        max-width: 100%;
         min-height: 42px;
         padding: 6px 2px;
         overflow-wrap: anywhere;
@@ -987,6 +984,11 @@ a.version-text:hover {
 
 @media (max-width: 420px) {
     body { padding-inline: 12px; }
+
+    .release-filters .filter-btn {
+        flex-basis: calc(50% - 3px);
+        overflow-wrap: break-word;
+    }
 
     .filter-field select,
     .filter-field input,

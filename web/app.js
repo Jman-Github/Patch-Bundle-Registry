@@ -683,24 +683,48 @@ async function loadBundles(refreshedCatalog = null) {
         const configuration = await fetch("./config.json");
         if (!configuration.ok) throw new Error("Site configuration unavailable");
         siteConfig = await configuration.json();
-        const nextCatalog = refreshedCatalog ||
-            await openCatalog();
-        const [latest, nextApplications] = await Promise.all([
-            nextCatalog.bundles(), nextCatalog.apps({ deferCompatibility: true })
-        ]);
-        const initialRoute = !navigationReady && navigation.read();
-        let nextSummaries = latest;
-        const missingHistory = new Set();
-        // Shared links load their source history in restoreNavigation.
-        if (nextCatalog.historyBundles && !initialRoute) {
-            const tabs = refreshedCatalog ? ["bundles", "apps", currentTab] : [currentTab];
-            const sources = [...new Set(tabs.map(tab => browsePreferences.read(tab).source).filter(Boolean))];
-            const histories = await Promise.allSettled(sources.map(source => nextCatalog.historyBundles(source)));
-            histories.forEach((history, index) => {
-                if (history.status === "fulfilled") nextSummaries = mergeBundles(nextSummaries, history.value);
-                else missingHistory.add(sources[index]);
-            });
+        const initial = refreshedCatalog || await openCatalog();
+        async function bootstrap(nextCatalog) {
+            const [latest, nextApplications] = await Promise.all([
+                nextCatalog.bundles(), nextCatalog.apps({ deferCompatibility: true })
+            ]);
+            let nextSummaries = latest;
+            const missingHistory = new Set();
+            let retired = false;
+            // Shared links load their source history in restoreNavigation.
+            if (nextCatalog.historyBundles && (navigationReady || !navigation.read())) {
+                const tabs = refreshedCatalog ? ["bundles", "apps", currentTab] : [currentTab];
+                const sources = [...new Set(tabs.map(tab => browsePreferences.read(tab).source).filter(Boolean))];
+                const histories = await Promise.allSettled(sources.map(source => nextCatalog.historyBundles(source)));
+                histories.forEach((history, index) => {
+                    if (history.status === "fulfilled") nextSummaries = mergeBundles(nextSummaries, history.value);
+                    else {
+                        missingHistory.add(sources[index]);
+                        if (history.reason?.generationUnavailable) retired = true;
+                    }
+                });
+            }
+            return { nextCatalog, nextApplications, nextSummaries, missingHistory, retired };
         }
+        // Share one retry across both lists and saved history. If only history
+        // failed, keep the usable lists when a replacement cannot be loaded.
+        let snapshot, failure;
+        try { snapshot = await bootstrap(initial); }
+        catch (error) {
+            if (refreshedCatalog || !error?.generationUnavailable) throw error;
+            failure = error;
+        }
+        if (!refreshedCatalog && (failure || snapshot.retired)) {
+            try {
+                const replacement = await openCatalog();
+                if (replacement.manifest.generation !== initial.manifest.generation)
+                    snapshot = await bootstrap(replacement);
+            } catch (error) {
+                if (!snapshot) throw error;
+            }
+        }
+        if (!snapshot) throw failure;
+        const { nextCatalog, nextApplications, nextSummaries, missingHistory } = snapshot;
         applications = nextApplications;
         catalog = nextCatalog;
         scheduleCatalogRefresh();

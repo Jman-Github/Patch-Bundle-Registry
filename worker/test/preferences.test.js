@@ -401,6 +401,79 @@ test("A source error awaiting generation recovery cannot overwrite a newer view"
     assert.equal(c.historyWarning.textContent, "");
 });
 
+test("Startup retries a retired catalog once without mixing generations", async () => {
+    const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+    const startup = source.slice(source.indexOf("async function loadBundles("),
+        source.indexOf("\nlet catalogRefreshTimer;"));
+    for (const mode of ["changed", "unchanged", "retiredAgain", "offline"]) {
+        const {context:c} = await frontend(createBrowsePreferences(() => storage()));
+        let opens = 0, reads = 0;
+        Object.assign(c, {
+            catalog:null, navigationReady:false, retry:node(), statsPanel:node(), console:{error(){}},
+            fetch:async () => ({ok:true, json:async () => ({catalog_backend:"d1"})}),
+            async openCatalog() {
+                const id = ++opens;
+                return {manifest:{generation:mode === "unchanged" ? "same" : String(id)},
+                    async apps() { return [id]; },
+                    async bundles() {
+                        reads++;
+                        if (id === 1 || mode === "retiredAgain")
+                            throw Object.assign(new Error(mode), {generationUnavailable:mode !== "offline"});
+                        return c.summaries;
+                    }};
+            },
+            scheduleCatalogRefresh(){}, latestReleaseIds:() => new Set(), renderStats(){},
+            renderCache:new Map(), bundlePatches(){}, populateSourceOptions(){}
+        });
+        runInNewContext(startup, c);
+        assert.equal(await c.loadBundles(), mode === "changed", mode);
+        assert.equal(opens, mode === "offline" ? 1 : 2);
+        assert.equal(reads, ["unchanged", "offline"].includes(mode) ? 1 : 2);
+        if (mode === "changed") assert.deepEqual(c.applications,[2]);
+        else { assert.equal(c.catalog,null); assert.equal(c.retry.hidden,false); }
+    }
+});
+
+test("Saved source history shares the startup retry and keeps usable lists on failure", async () => {
+    const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+    const startup = source.slice(source.indexOf("async function loadBundles("),
+        source.indexOf("\nlet catalogRefreshTimer;"));
+    for (const mode of ["changed", "offline", "busy", "twice"]) {
+        const saved = storage(), prefs = createBrowsePreferences(() => saved);
+        prefs.save("bundles", {source:"https://github.com/a/b"});
+        const {context:c} = await frontend(prefs);
+        let opens = 0, histories = 0;
+        c.navigation.read = () => null;
+        Object.assign(c, {
+            catalog:null, navigationReady:false, retry:node(), statsPanel:node(),
+            fetch:async () => ({ok:true, json:async () => ({})}),
+            async openCatalog() {
+                const id = ++opens;
+                return {manifest:{generation:String(id)}, apps:async () => [id],
+                    async bundles() {
+                        if (id === 2 && mode === "offline") throw new Error("offline");
+                        return c.summaries;
+                    },
+                    async historyBundles() {
+                        histories++;
+                        if (id === 1 || mode === "twice")
+                            throw Object.assign(new Error(mode), {generationUnavailable:mode !== "busy"});
+                        return [];
+                    }};
+            },
+            mergeBundles:rows => rows, scheduleCatalogRefresh(){}, latestReleaseIds:() => new Set(),
+            renderStats(){}, renderCache:new Map(), bundlePatches(){}, populateSourceOptions(){}
+        });
+        runInNewContext(startup, c);
+        assert.equal(await c.loadBundles(), true, mode);
+        assert.equal(histories, ["offline", "busy"].includes(mode) ? 1 : 2, mode);
+        assert.equal(opens, mode === "busy" ? 1 : 2, mode);
+        assert.deepEqual(c.applications, [histories]);
+        assert.equal(c.catalog.manifest.generation, String(histories));
+        assert.equal(c.historyWarning.textContent.includes("Older versions could not be loaded"), mode !== "changed");
+    }
+});
+
 test("Startup only requests history for the visible source and reports a failure once", async () => {
     const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
     const startup = source.slice(source.indexOf("async function loadBundles("),
@@ -891,6 +964,19 @@ async function appView(f, applications) {
         source.indexOf("\nfunction renderApp(")), c);
     return { c, requests, opened };
 }
+
+test("App history loads matching IDs without a redundant D1 count", async t => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const {c} = await appView(f, []);
+    const ids = [f.old.bundle.id, f.old.dev.id];
+    f.queryLog.length = 0;
+    const rows = await c.catalog.appHistory(ids);
+    assert.deepEqual(rows.map(row => row.id).sort(), ids);
+    assert.ok(f.queryLog.some(sql => sql.includes("catalog_records")));
+    assert.equal(f.queryLog.filter(sql => sql.startsWith("SELECT COUNT(*) AS n FROM (")).length,0);
+});
 
 test("Static app history offers historical types only in the relevant view and restores a saved choice", async () => {
     const saved = storage(), source = {url:"https://github.com/a/b"}, other = {url:"https://github.com/c/d"};
