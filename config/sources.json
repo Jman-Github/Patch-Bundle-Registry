@@ -6094,5 +6094,10 @@
     "patches": "https://github.com/tshrwbl/morphe-detox-patches",
     "integrations": false,
     "disabled": false
+  },
+  "vbook-patche": {
+    "patches": "https://github.com/HaoDH/vbook-patche",
+    "integrations": false,
+    "disabled": false
   }
 }
