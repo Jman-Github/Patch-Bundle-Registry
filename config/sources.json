@@ -6109,5 +6109,10 @@
     "patches": "https://github.com/hexain99/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "waze-gta6": {
+    "patches": "https://github.com/johanporret/waze-gta6",
+    "integrations": false,
+    "disabled": false
   }
 }
