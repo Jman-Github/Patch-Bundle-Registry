@@ -43,6 +43,34 @@ function queryPlans(f) {
   return plans;
 }
 
+test("batch hydration matches single rows with shared, missing and archived owners", async t => {
+  const f = d1Fixture();
+  t.after(()=>f.sqlite.close());
+  const catalog = await new D1Catalog(f.env).initialize();
+  const bundle = {...template(f,"bundle"),__kind:"bundle"};
+  const rows = [bundle,{...bundle,__archived:true},{...bundle,source_fk:900},
+    {...template(f,"source"),__kind:"source"}];
+  const expected = await Promise.all(rows.map(row=>catalog.restRow(row)));
+  const grouped = await catalog.restRows(rows);
+  assert.deepEqual(grouped,expected);
+  assert.ok(grouped[0].source);
+  assert.notEqual(grouped[0].source,grouped[1].source);
+  assert.equal(grouped[2].source,null);
+});
+
+test("imports check source visibility once and reject disabled owners", async t => {
+  const f = d1Fixture();
+  t.after(()=>f.sqlite.close());
+  const source=template(f,"source");
+  const catalog=await new D1Catalog(f.env).initialize();
+  const bundles=await catalog.importBundles(source.url);
+  assert.ok(bundles.length);
+  const query=f.queryLog.find(sql=>sql.includes("$.enabled"));
+  f.sqlite.exec("UPDATE catalog_records SET data=json_set(data,'$.enabled',0) WHERE kind='source'");
+  assert.deepEqual(await (await new D1Catalog(f.env).initialize()).importBundles(source.url),[]);
+  assert.equal(query.match(/\$\.enabled/g).length,1);
+});
+
 test("RegistryBundles discovery seeks latest releases and batches metadata by source key", async t => {
   const f = d1Fixture();
   t.after(() => f.sqlite.close());

@@ -87,8 +87,8 @@ export class CatalogSubscriptions {
     if (new URL(request.url).pathname === "/evaluate" && request.method === "POST") {
       try {
         const {payload,cursor} = await request.json();
-        return Response.json(await executeCatalogQuery(this.env,this.ctx,payload,
-          {subscription:true,cursor}));
+        return await executeCatalogQuery(this.env,this.ctx,payload,
+          {subscription:true,cursor,asResponse:true});
       } catch(error) {
         const failure = d1Failure(error);
         if (failure) {

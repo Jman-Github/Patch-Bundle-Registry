@@ -260,7 +260,10 @@ def save(cloud, root, *, cleanup_obsolete=True):
                 cleanup(cloud, previous)
             return
         cache = block_cache(cloud)
-        changed = {digest for digest in blocks.values() if digest not in known}
+        # A reverted block may still exist after deferred cleanup. Require a fresh
+        # byte comparison, just as for any other disposable cache hint.
+        cache.probe_digests.update(getattr(cloud, "_deferred_checkpoint_digests", ()))
+        before = cache.metrics["object_uploads"]
 
         def upload(item):
             group, digest = item
@@ -274,14 +277,18 @@ def save(cloud, root, *, cleanup_obsolete=True):
                 raise ValueError("Checkpoint upload digest mismatch")
 
         cache.parallel(upload, sorted(blocks.items()))
+        uploaded = cache.metrics["object_uploads"] - before
         cloud.put(MANIFEST_KEY, encode(manifest))
         if cleanup_obsolete:
             cleanup(cloud, manifest)
         elif previous:
             # Defer R2 cleanup without growing the runner's local cache.
-            for digest in set(previous["blocks"].values()) - set(blocks.values()):
+            cloud._deferred_checkpoint_digests = set(previous["blocks"].values()).difference(
+                blocks.values()
+            )
+            for digest in cloud._deferred_checkpoint_digests:
                 cache.path(digest).unlink(missing_ok=True)
-        print(f"Checkpoint: {len(files)} files, {len(changed)} changed blocks uploaded", flush=True)
+        print(f"Checkpoint: {len(files)} files, {uploaded} changed blocks uploaded", flush=True)
 
 
 def cleanup(cloud, current):
@@ -314,6 +321,7 @@ def cleanup(cloud, current):
     cloud.transfers().parallel(
         delete, [obsolete[start:start + 1000] for start in range(0, len(obsolete), 1000)]
     )
+    cloud._deferred_checkpoint_digests = set()
 
 
 def payloads(cloud, root, current):

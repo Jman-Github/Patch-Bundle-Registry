@@ -519,6 +519,41 @@ test("CORS preflight permits the Cache-Control browse opt-out", async t => {
   assert.ok(response.headers.get("Access-Control-Allow-Headers").toLowerCase().split(/,\s*/).includes("cache-control"));
 });
 
+test("reordered public browse parameters share a flight without reordering duplicates", async t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const f = setup(t);
+  // Only the shared flight's leader can wake its follower. The control may finish first.
+  const [shared,control] = await Promise.all([
+    finishBurst(t,[f.fetch("/apps?offset=0&limit=2&limit=1"),f.fetch("/apps?limit=2&offset=0&limit=1")]),
+    f.fetch("/apps?limit=1&limit=2&offset=0"),
+  ]);
+  const responses = [...shared,control];
+  const bodies = await Promise.all(responses.map(response=>response.json()));
+  assert.ok(responses.every(response=>response.status===200));
+  assert.deepEqual(bodies[0],bodies[1]);
+  assert.deepEqual(bodies.map(body=>body.limit),[1,1,2]);
+  assert.equal(f.probes(),2);
+});
+
+test("reordered browse parameters reuse the public edge response", async t => {
+  const f = setup(t), stored = new Map();
+  let puts = 0;
+  globalThis.caches.default = {async put(key,response){puts++; stored.set(key.url,response);},
+    async match(key){return stored.get(key.url)?.clone();}};
+  const before = await f.fetch("/bundles?offset=0&limit=1");
+  assert.equal(before.status,200);
+  const body = await before.text();
+  assert.equal(stored.size,1);
+  assert.equal(puts,1);
+  const after = await f.fetch("/bundles?limit=1&offset=0");
+  assert.equal(await after.text(),body);
+  assert.equal(stored.size,1);
+  assert.equal(puts,1);
+  await f.fetch("/bundles?limit=2&offset=0");
+  assert.equal(stored.size,2);
+  assert.equal(puts,2);
+});
+
 test("a cold browse burst does one primary read and gives every caller its own body", async t => {
   t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
   const f = setup(t);

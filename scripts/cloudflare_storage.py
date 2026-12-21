@@ -186,7 +186,7 @@ class BlobCache:
     def upload(self, body, known):
         return self._upload_hashed(body, known, hashlib.sha256(body).hexdigest())
 
-    def _upload_hashed(self, body, known, digest):
+    def _upload_hashed(self, body, known, digest, *, snapshot_family=None):
         # Only pass the exact bytes hashed by the caller, never a manifest digest.
         with self.locks[int(digest[:2], 16) % len(self.locks)]:
             if digest not in known:
@@ -211,6 +211,8 @@ class BlobCache:
                     self.add("uploads_avoided")
                 else:
                     confirmed = self.put(key, body) is True
+                    if snapshot_family is not None:
+                        self.add(f"snapshot_puts_{snapshot_family}")
                     self.add("object_uploads")
                     self.add("upload_bytes", len(body))
                 with self.guard:
@@ -257,25 +259,27 @@ class BlobCache:
             if expected is not None and name in expected and digest != expected[name]["sha256"]:
                 raise ValueError("Local catalog integrity mismatch")
             digests[name] = digest
+            group = snapshot_group(name)
             if digest not in unique:
-                unique[digest] = path
+                # Charge a shared digest once to its first file, not every candidate group.
+                unique[digest] = (path, group)
             if digest not in known:
-                missing_groups.setdefault(snapshot_group(name), set()).add(digest)
+                missing_groups.setdefault(group, set()).add(digest)
         for group, group_digests in missing_groups.items():
             # Count distinct missing candidates per group before remote probes.
             self.add(f"snapshot_missing_{group}", len(group_digests))
         self.add("duplicate_files_avoided", len(paths) - len(unique))
 
         def upload(item):
-            digest, path = item
+            digest, (path, family) = item
             body = path.read_bytes()
             if hashlib.sha256(body).hexdigest() != digest:
                 raise ValueError("Local catalog changed during upload")
-            self._upload_hashed(body, known, digest)
+            self._upload_hashed(body, known, digest, snapshot_family=family)
 
         # Every file was hashed above. Ready generations already verified known objects;
         # only new objects need a second read to guard changes during upload.
-        missing = [(digest, path) for digest, path in unique.items() if digest not in known]
+        missing = [item for item in unique.items() if item[0] not in known]
         self.add("uploads_avoided", len(unique) - len(missing))
         self.parallel(upload, missing, operation="r2_upload_snapshot")
         return digests

@@ -69,7 +69,7 @@ function classify(error) {
   return code && {code,attempts,retryAfter,overloaded};
 }
 
-function report(start, retries, meta, outcome) {
+function report(start, retries, meta, outcome, sql) {
   const latencyMs = Math.max(0,Date.now()-start);
   const providerRetries = Number.isSafeInteger(meta?.total_attempts) && meta.total_attempts > 0 ?
     meta.total_attempts - 1 : null;
@@ -77,13 +77,20 @@ function report(start, retries, meta, outcome) {
   const event = {d1_read:outcome,latencyMs,retries,providerRetries,
     primary:typeof meta?.served_by_primary === "boolean" ? meta.served_by_primary : null,
     region:regions.has(meta?.served_by_region) ? meta.served_by_region : null};
+  // Classify only sampled single-statement results. Never emit SQL or bindings.
+  if (sql && Number.isSafeInteger(meta?.rows_read) && meta.rows_read >= 0) {
+    event.rowsRead = meta.rows_read;
+    if (sql.startsWith("WITH links AS (")) event.plan = "apps";
+    else if (sql.startsWith("SELECT r.record_key,r.data") && sql.includes("r.record_key>? ORDER BY r.record_key"))
+      event.plan = sql.includes(" AS public_count") ? "counted_scan" : "scan";
+  }
   if (outcome === "ok") console.info(event);
   else console.warn(event);
 }
 
 // retry is a reservation against the caller's read budget. D1 may already
 // have retried a read, so require positive evidence of a single attempt.
-export async function guardD1Read(db, read, {retry, mode = "first"} = {}) {
+export async function guardD1Read(db, read, {retry, mode = "first", sql} = {}) {
   const start = Date.now();
   let state = breakers.get(db);
   if (!state) {
@@ -152,7 +159,7 @@ export async function guardD1Read(db, read, {retry, mode = "first"} = {}) {
     else state.failures = 0;
     // first() returns user rows, not a D1Result. Never inspect row fields for metadata.
     const meta = mode === "batch" ? result[0]?.meta : mode === "all" ? result?.meta : null;
-    report(start,retries,meta,"ok");
+    report(start,retries,meta,"ok",mode === "all" ? sql : undefined);
     return result;
   }
 }

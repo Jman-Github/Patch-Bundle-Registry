@@ -795,8 +795,10 @@ export async function executeCatalogQuery(env, context, payload, options = {}) {
   const catalog=await createCatalog({...env,LIVE_SUBSCRIPTION:true},context);
   const result = await runGraphQL(catalog,payload,options);
   if (options.subscription) result.extensions={...result.extensions,registryGeneration:catalog.manifest.generation};
-  if (new TextEncoder().encode(JSON.stringify(result)).length > MAX_RESPONSE)
+  const bytes = encoder.encode(JSON.stringify(result));
+  if (bytes.length > MAX_RESPONSE)
     throw new CatalogError("Response too large; reduce the query limit",422);
+  if (options.asResponse) return new Response(bytes,{headers:{"Content-Type":"application/json"}});
   return result;
 }
 function parseRequestJSON(text) {
@@ -895,6 +897,9 @@ export default {
       }));
       let bodyHash;
       if (browse) {
+        // REST lists read named fields. Stable sorting preserves first/last
+        // duplicate semantics and gives the flight and edge the same URL.
+        if (!graphql && url.search.includes("&")) url.searchParams.sort();
         if (post) bodyHash = await sha256Hex(encoder.encode(postBody));
         key = JSON.stringify([archive,url.href,bodyHash,allowedCorsOrigin(request,env),env.POSTGRES_LOCALE]);
         let slot = beginBrowse(state,key);

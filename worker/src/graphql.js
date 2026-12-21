@@ -282,6 +282,37 @@ function aggregate(rows, args = {}, checkSelection) {
   };
   values.count = options => checkSelection && options?.columns?.includes("patch_count") ?
     checkCounts().then(() => count(options)) : count(options);
+  // Share scalar totals only inside this selected window. Keep the original
+  // two-pass variance formula, but skip its second pass for sum and average.
+  let totals;
+  function statistic(key, op) {
+    let stats = totals?.[key];
+    if (!stats) {
+      let sum = 0, count = 0;
+      for (const row of data) {
+        const value = row[key];
+        if (value == null) continue;
+        if (typeof value !== "number") return null;
+        sum += value;
+        count++;
+      }
+      if (!count) return null;
+      stats = {sum, count, mean: sum / count};
+      // Relationship ordering can see a patch count before visibility hydration.
+      if (key !== "patch_count" || checkSelection) (totals ??= Object.create(null))[key] = stats;
+    }
+    if (op === "sum") return stats.sum;
+    if (op === "avg") return stats.mean;
+    if (stats.squares == null) {
+      let squares = 0;
+      for (const row of data) {
+        const value = row[key];
+        if (value != null) squares += (value - stats.mean) ** 2;
+      }
+      stats.squares = squares;
+    }
+    return varianceStatistic(op, stats.count, stats.squares);
+  }
   for (const op of ["min", "max", ...numericOperations]) {
     let cachedFields;
     // A count-only query must not calculate every numerical aggregate for
@@ -293,24 +324,14 @@ function aggregate(rows, args = {}, checkSelection) {
         let cached, resolved = false;
         const calculate = () => {
           if (resolved) return cached;
-          const numbers = data.map(row => row[key]).filter(v => v != null);
-          if (!numbers.length) { resolved = true; return cached = null; }
           if (op === "min" || op === "max") {
-            cached = numbers.reduce((a,b) => {
-              const timestamp = definitions[rows[0]?.__kind]?.[key] === "timestamptz";
+            const numbers = data.map(row => row[key]).filter(v => v != null);
+            const timestamp = definitions[rows[0]?.__kind]?.[key] === "timestamptz";
+            cached = !numbers.length ? null : numbers.reduce((a,b) => {
               const compared = compareValues(a,b,timestamp);
               return op === "min" ? (compared < 0 ? a : b) : (compared > 0 ? a : b);
             });
-            resolved = true;
-            return cached;
-          }
-          if (!numbers.every(v => typeof v === "number")) {
-            resolved = true;
-            return cached = null;
-          }
-          const sum = numbers.reduce((a,b) => a+b, 0), mean = sum / numbers.length;
-          const squares = numbers.reduce((a,b) => a + (b-mean)**2, 0);
-          cached = op === "sum" ? sum : op === "avg" ? mean : varianceStatistic(op, numbers.length, squares);
+          } else cached = statistic(key, op);
           resolved = true;
           return cached;
         };
@@ -1237,6 +1258,7 @@ async function executeQuery(catalog, payload, options) {
   }
   const rootValues = {};
   const bundlePages = new Map();
+  let bundleLookups;
   const streamState = { cursor: { ...(options.cursor ?? {}) }, empty: true };
   let cursorStream = false;
   for (const kind of Object.keys(definitions)) {
@@ -1253,7 +1275,13 @@ async function executeQuery(catalog, payload, options) {
       const where = kind === "patch_package" ?
         { package_fk: { _eq: args.package_fk }, patch_fk: { _eq: args.patch_fk } } :
         { id: { _eq: args.id } };
-      return (await rowsFor(kind, { where })).find(row => matches(row, where)) ?? null;
+      const rows = await rowsFor(kind, { where });
+      // The inventory is complete here. Cache the first match, including misses,
+      // without building another index over every bundle for a single lookup.
+      if (kind === "bundle" && bundleLookups?.has(args.id)) return bundleLookups.get(args.id);
+      const match = rows.find(row => matches(row, where)) ?? null;
+      if (kind === "bundle") (bundleLookups ??= new Map()).set(args.id, match);
+      return match;
     };
   }
   let pendingBundleFilters;

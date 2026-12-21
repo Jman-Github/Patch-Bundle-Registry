@@ -99,7 +99,44 @@ def test_new_release_rewrites_only_its_own_patch_blocks(tmp_path, monkeypatch):
     assert len(loaded) == len(existing) + 600
 
 
-def test_matching_upload_etag_confirms_objects_without_a_download(tmp_path):
+def test_report_counts_successful_r2_puts_by_key_not_attempts(tmp_path, monkeypatch):
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    monkeypatch.setattr(cloud.time, "sleep", lambda _: None)
+    instance = object.__new__(cloud.Cloud)
+    instance.bucket = "test"
+    calls = []
+
+    def put_object(**kwargs):
+        calls.append(kwargs["Key"])
+        if len(calls) == 1:
+            error = RuntimeError("retry")
+            error.response = {"Error": {"Code": "SlowDown"}}
+            raise error
+        if kwargs["Body"] == b"fail":
+            raise RuntimeError("failed PUT")
+        return {}
+
+    instance.s3 = SimpleNamespace(put_object=put_object)
+    keys = ["objects/a", "objects/a", "generations/a.json", "generations/a.json.purge",
+            "checkpoints/objects/a.json.gz", "checkpoints/latest.json",
+            "receipts/latest-activation.json", "unknown/key"]
+    for key in keys:
+        assert instance.put(key, b"ok") is False
+    with pytest.raises(RuntimeError, match="failed PUT"):
+        instance.put("objects/b", b"fail")
+    assert calls == [keys[0], *keys, "objects/b"]
+    instance.report("publish", cloud.time.perf_counter())
+    report = json.loads((tmp_path / "internal/cache/cloudflare-performance.json").read_bytes())[-1]
+    assert report["r2_puts"] == len(keys)
+    assert {k: v for k, v in report.items() if k.startswith("r2_puts_")} == {
+        "r2_puts_object": 2, "r2_puts_generation_manifest": 1, "r2_puts_purge_cursor": 1,
+        "r2_puts_checkpoint_block": 1, "r2_puts_checkpoint_manifest": 1,
+        "r2_puts_receipt": 1, "r2_puts_other": 1,
+    }
+
+
+def test_matching_upload_etag_confirms_objects_without_a_download(tmp_path, monkeypatch):
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
     body = b"immutable object"
     digest = hashlib.sha256(body).hexdigest()
     etag = '"' + hashlib.md5(body, usedforsecurity=False).hexdigest() + '"'

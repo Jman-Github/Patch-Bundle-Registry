@@ -892,16 +892,27 @@ class Cloud:
                 if len(rows) < D1_CLEANUP_SCAN_SIZE:
                     return True
 
+    @staticmethod
+    def put_category(key):
+        if key.startswith("objects/"):
+            return "object"
+        if key.startswith("generations/"):
+            return "purge_cursor" if key.endswith(".purge") else "generation_manifest"
+        if key.startswith("checkpoints/objects/"):
+            return "checkpoint_block"
+        if key == "checkpoints/latest.json":
+            return "checkpoint_manifest"
+        if key == "receipts/latest-activation.json":
+            return "receipt"
+        return "other"
+
     def put(self, key, body):
+        cache = self.transfers()
         expected = hashlib.md5(body, usedforsecurity=False).hexdigest()
         for attempt in range(5):
             try:
                 response = self.s3.put_object(Bucket=self.bucket, Key=key, Body=body)
-                # R2 returns the stored bytes' MD5 as a single-part ETag. A match
-                # proves the upload without a billed read of the same object; any
-                # other ETag leaves the object to the normal download verification.
-                etag = str((response or {}).get("ETag", "")).strip('"').lower()
-                return etag == expected
+                break
             except Exception as error:
                 response = getattr(error, "response", {})
                 if not isinstance(response, dict):
@@ -924,6 +935,15 @@ class Cloud:
                 if not transient or attempt == 4:
                     raise
                 time.sleep(2**attempt * 0.25)
+
+        # Count acknowledged PUTs independently of subsequent integrity checks.
+        cache.add("r2_puts")
+        cache.add("r2_puts_" + self.put_category(key))
+        # R2 returns the stored bytes' MD5 as a single-part ETag. A match
+        # proves the upload without a billed read of the same object; any
+        # other ETag leaves the object to the normal download verification.
+        etag = str((response or {}).get("ETag", "")).strip('"').lower()
+        return etag == expected
 
     def read_object(self, key):
         body = self.s3_reads.get_object(Bucket=self.bucket, Key=key)["Body"]

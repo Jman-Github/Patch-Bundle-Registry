@@ -719,6 +719,52 @@ test("REST counts only full or out-of-range D1 pages",async t=>{
   }
 });
 
+test("Source browsing reads each page once and returns complete aliases",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const [source]=JSON.parse(f.old.bodies["sources.json"]);
+  f.add("source","s2",{...source,id:2,catalog_id:"s2",repo:"z",aliases:["demo2","other"]});
+  f.add("source","s3",{...source,id:3,catalog_id:"s3"},2);
+  const page=await f.request("/sources?q=DEMO&sort=repo&order=desc&offset=1&limit=1");
+  assert.equal(page.total,2);
+  assert.deepEqual(page.data,[source]);
+  assert.equal(f.queryLog.filter(sql=>sql.includes("FROM catalog_records")).length,1);
+});
+
+test("Source browsing keeps the alias lookup and filtered scan",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const [source]=JSON.parse(f.old.bodies["sources.json"]);
+  f.add("source","s2",{...source,id:2,catalog_id:"s2",aliases:["other","second"]});
+  const page=await f.request("/sources?source=other&q=second");
+  assert.deepEqual(page.data,[{...source,id:"s2",legacy_id:2,aliases:["other","second"]}]);
+  const reads=f.queryLog.filter(sql=>sql.includes("FROM catalog_records"));
+  assert.equal(reads.filter(sql=>sql.includes("$.aliases")).length,1);
+  assert.equal(reads.length,2);
+});
+
+test("Patch windows use only the visibility lookup without bundle filters",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  const page=await f.request("/patches?bundle_id="+f.old.bundle.id+"&package=com.video");
+  assert.deepEqual(page.data.map(row=>row.name),["Hide ads"]);
+  const sql=f.queryLog.find(sql=>sql.includes("LIMIT 1001 OFFSET"));
+  assert.equal(sql.match(/\.kind='bundle'/g).length,1);
+});
+
+test("Patch windows retain bundle restrictions, validation and visibility",async t=>{
+  const f=d1Fixture();t.after(()=>f.sqlite.close());
+  assert.equal((await f.request("/patches?channel=stable&source=demo")).total,1);
+  for (const filter of ["channel=dev","source=missing","ecosystem=other","bundle_type=other"])
+    assert.equal((await f.request("/patches?"+filter)).total,0,filter);
+  for (const filter of ["channel=bad","page_cursor=-1"]) {
+    const response=await worker.fetch(new Request("https://api.test/patches?"+filter),f.env);
+    assert.equal(response.status,400,filter);
+  }
+  f.sqlite.exec(`UPDATE catalog_records SET data=json_set(data,'$.availability','unavailable') WHERE kind='bundle'`);
+  assert.equal((await f.request("/patches")).total,0);
+  f.sqlite.exec(`UPDATE catalog_records SET data=json_remove(data,'$.availability') WHERE kind='bundle';
+    UPDATE catalog_records SET data=json_set(data,'$.enabled',0) WHERE kind='source'`);
+  assert.equal((await f.request("/patches")).total,0);
+});
+
 test("Public bundle pages check enabled sources once and exclude disabled sources",async t=>{
   const f=d1Fixture();t.after(()=>f.sqlite.close());
   f.sqlite.exec(`UPDATE catalog_records SET data=json_set(data,'$.enabled',0) WHERE kind='source'`);

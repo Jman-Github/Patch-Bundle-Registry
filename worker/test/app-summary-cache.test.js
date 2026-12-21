@@ -47,6 +47,100 @@ test("public app pages share only the same generation and selectors", async () =
   } finally { f.sqlite.close(); }
 });
 
+function searchFixture(t) {
+  const f = d1Fixture();
+  t.after(() => f.sqlite.close());
+  const key = "generations/test.json";
+  f.objects.set(key, JSON.stringify({...JSON.parse(f.objects.get(key)), patch_indexes_aligned:true}));
+  for (const [id,label] of [["one","Café Kitten"],["two","Café 猫"],["three","Kitten"]]) {
+    f.add("app", "com." + id, {package_name:"com." + id, app_name:label,
+      bundles:[{bundle_id:f.old.bundle.id, patch_count:1, versions:["1"]}]});
+  }
+  const page = async (q, extra = "", status = 200) => {
+    f.queryLog.length = 0;
+    const response = await worker.fetch(new Request("https://api.test/apps?release=latest&source=demo&q=" +
+      encodeURIComponent(q) + extra), f.env, {waitUntil() {}});
+    assert.equal(response.status, status);
+    return response.json();
+  };
+  const records = () => f.queryLog.filter(sql => sql.includes("catalog_records")).length;
+  return {page, records};
+}
+
+test("complete public app list filters sibling searches before pagination without new reads", async t => {
+  const {page, records} = searchFixture(t);
+  assert.equal((await page("", "&limit=1")).total, 3);
+  assert.equal(records(), 3);
+  const result = await page(" KITTEN ", "&sort=package_name&order=desc&offset=1&limit=1");
+  assert.equal(result.total, 2);
+  assert.equal(result.data[0].package_name, "com.one");
+  assert.equal(records(), 0);
+  assert.equal((await page("猫")).data[0].package_name, "com.two");
+  assert.equal(records(), 0);
+  assert.equal((await page("猫 kitten")).total, 0);
+  assert.equal(records(), 0);
+  await page("猫", "&limit=0", 400);
+  await page("x".repeat(513), "", 400);
+  assert.equal((await page("")).total, 3);
+  assert.equal(records(), 0);
+});
+
+test("normalized app terms cover refinements but not wider searches or different selectors", async t => {
+  const {page, records} = searchFixture(t);
+  assert.equal((await page("CAFÉ com")).total, 2);
+  assert.equal(records(), 3);
+  assert.equal((await page("com  café\tCOM")).total, 2);
+  assert.equal(records(), 0);
+  assert.equal((await page("com.one café kitten")).total, 1);
+  assert.equal(records(), 0);
+  assert.equal((await page("café com 猫")).total, 1);
+  assert.equal(records(), 0);
+  assert.equal((await page("com")).total, 3);
+  assert.equal(records(), 3);
+  assert.equal((await page("com.one", "&app_version=2")).total, 0);
+  assert.equal(records(), 3);
+});
+
+test("a Unicode search cannot cache an incomplete list across an embedded NUL", async t => {
+  const f = d1Fixture();
+  t.after(() => f.sqlite.close());
+  const key = "generations/test.json";
+  f.objects.set(key, JSON.stringify({...JSON.parse(f.objects.get(key)), patch_indexes_aligned:true}));
+  const name = "Kit\0猫Key";
+  f.add("app", "com.one", {package_name:"com.one", app_name:name,
+    bundles:[{bundle_id:f.old.bundle.id, patch_count:1, versions:["1"]}]});
+  // Node 24 truncates TEXT at NUL on readback. Preserve D1's full string
+  // only for rows the real SQL selected, without changing its predicates.
+  if (f.sqlite.prepare("SELECT char(65,0,66) AS s").get().s === "A") {
+    const prepare = f.env.DB.prepare;
+    f.env.DB.prepare = sql => {
+      const statement = prepare(sql), all = statement.all;
+      statement.all = async () => {
+        const result = await all();
+        for (const row of result.results) if (row.app_name === "Kit") row.app_name = name;
+        return result;
+      };
+      return statement;
+    };
+  }
+  const page = async (q, headers = {}) => {
+    const response = await worker.fetch(new Request("https://api.test/apps?q=" + encodeURIComponent(q),
+      {headers}), f.env, {waitUntil() {}});
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const fresh = await page("猫 kit", {Cookie:"private=1"});
+  assert.equal(fresh.total, 1);
+  const first = await page("猫");
+  const reads = () => f.queryLog.filter(sql => sql.includes("WITH links AS")).length;
+  assert.equal(reads(), 2);
+  assert.deepEqual(await page("猫 kit"), fresh);
+  assert.equal(reads(), 2);
+  assert.equal(first.total, 1);
+  assert.equal((await page("key")).total, 1);
+  assert.equal((await page("missing")).total, 0);
+});
+
 test("app summaries isolate Unicode terms and bindings and cap UTF-8 bytes", async t => {
   const f = d1Fixture();
   t.after(() => f.sqlite.close());

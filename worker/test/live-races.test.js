@@ -63,6 +63,24 @@ test("subscription admission parses once without persisting or forwarding the AS
   assert.equal(lexers.size,1);
 });
 
+test("subscription evaluation sends the size-checked JSON without encoding the result twice",async t=>{
+  const {d1Fixture}=await import("./d1-fixture.js");
+  const f=d1Fixture();
+  t.after(()=>f.sqlite.close());
+  const evaluator=new CatalogSubscriptions({},f.env);
+  const request=new Request("https://subscription.internal/evaluate",{method:"POST",
+    body:JSON.stringify({payload:{query:"subscription {bundle(limit:1){id}}"}})});
+  const encode=t.mock.method(Response,"json");
+  const response=await evaluator.fetch(request);
+  assert.equal(response.status,200);
+  assert.match(response.headers.get("Content-Type"),/^application\/json/);
+  const result=await response.json();
+  assert.equal(result.errors,undefined);
+  assert.equal(result.extensions.registryGeneration,f.old.manifest.generation);
+  assert.equal(result.data.bundle.length,1);
+  assert.equal(encode.mock.callCount(),0);
+});
+
 test("subscription delivery hashes only comparable results and checks ownership once after I/O",async t=>{
   const state={id:"client",protocol:"graphql-transport-ws"}, key="connection:client";
   const values=new Map(), storage=memoryStorage(values), sent=[];

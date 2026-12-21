@@ -327,7 +327,7 @@ export class D1Catalog extends Catalog {
         const result = dispatch(() => {
           const statement = connection(freshness).prepare(sql);
           return (args.length ? statement.bind(...args) : statement)[mode]();
-        }, {mode,retry});
+        }, {mode,retry,sql});
         if (cache) this.queryCache.set(key,result);
         return result;
       };
@@ -805,6 +805,19 @@ export class D1Catalog extends Catalog {
     return page;
   }
   async browse(kind, params, args, accept) {
+    if (kind==="source") {
+      // Apply legacy ID filters in SQL before sorting by public ID. Keep the
+      // full rows for alias matching and return the page without another read.
+      const sources=await this.scan("source",args.where);
+      const candidates=[];
+      for (const row of sources) {
+        if (accept({...row,id:row.catalog_id,legacy_id:row.id}))
+          candidates.push({id:row.catalog_id,url:row.url,repo:row.repo,row});
+      }
+      const selected=selectRows(candidates,{...args,where:undefined});
+      selected.data=await this.restRows(selected.data.map(item=>item.row));
+      return selected;
+    }
     const sources=await this.scan("source");
     const byId=new Map(sources.map(row=>[row.id,row]));
     const bindings=[kind];
@@ -894,7 +907,8 @@ export class D1Catalog extends Catalog {
   }
   async importBundles(sourceUrl, selection = {}) {
     const ids = await this.sourceIds(sourceUrl);
-    const where = {source_fk:{_in:ids},source:{enabled:{_eq:true}}};
+    // rows() applies the public bundle filter, including source visibility.
+    const where = {source_fk:{_in:ids}};
     if (selection.latest) where.is_latest = {_eq:true};
     else if (selection.version) where.version = {_eq:selection.version};
     const rows = await this.rows("bundle",{where,limit:100});
@@ -963,8 +977,11 @@ export class D1Catalog extends Catalog {
       bundleFilter+=" AND EXISTS(SELECT 1 FROM json_each(b.data,'$.channels') WHERE value=?)";
       bindings.push(channel);
     }
-    filter+=" AND EXISTS(SELECT 1 FROM catalog_records b WHERE b.kind='bundle' AND "+this.visible("b")+
-      " AND "+col("b","id")+"="+col("r","bundle_fk")+" AND "+bundleFilter+")";
+    // Patch visibility already requires a visible bundle. Only look it up
+    // again when the request adds a bundle predicate.
+    if (bundleFilter!=="1")
+      filter+=" AND EXISTS(SELECT 1 FROM catalog_records b WHERE b.kind='bundle' AND "+this.visible("b")+
+        " AND "+col("b","id")+"="+col("r","bundle_fk")+" AND "+bundleFilter+")";
     const q=(params.get("q")??"").toLowerCase();
     filter += patchTextFilter(q, bindings);
     const offset=Number(params.get("page_cursor")??0);
@@ -1510,16 +1527,20 @@ export class D1Catalog extends Catalog {
   }
   async restRows(rows, sources = null) {
     sources ??= await this.sourceRecords(rows.filter(row=>row.__kind==="bundle"));
-    return Promise.all(rows.map(row=>this.restRow(row,sources)));
+    // All owners are loaded. Avoid a promise chain for each inventory row.
+    return rows.map(row=>this.#formatRow(row,row.__kind==="bundle" ? sources.get(row.source_fk) : null));
   }
   async restRow(row, sources = null) {
+    const source = row.__kind!=="bundle" ? null : sources ? sources.get(row.source_fk) :
+      (await this.rows("source", {where:{id:{_eq:row.source_fk}},limit:1}))[0];
+    return this.#formatRow(row,source);
+  }
+  #formatRow(row, source) {
     const { __kind, __archived, catalog_id, ...result } = row;
     if (catalog_id) { result.legacy_id = row.id; result.id = catalog_id; }
     if (__kind === "bundle") {
       if (!__archived) result.bundle_type = canonicalBundleType(result.bundle_type);
-      const source = sources ? sources.get(row.source_fk) :
-        (await this.rows("source", {where:{id:{_eq:row.source_fk}},limit:1}))[0];
-      result.source = source ? await this.restRow(source) : null;
+      result.source = source ? this.#formatRow(source) : null;
       Object.assign(result, bundleImages(result));
     }
     return result;

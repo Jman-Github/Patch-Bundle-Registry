@@ -1,7 +1,52 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../src/index.js";
+import {runGraphQL} from "../src/graphql.js";
 import {d1Fixture} from "./d1-fixture.js";
+
+test("Bundle primary key aliases share hits and misses only within one operation", async t => {
+  const entries = Object.entries;
+  let comparisons = 0;
+  t.mock.method(Object, "entries", value => {
+    if (value?._eq === 71 || value?._eq === 72) comparisons++;
+    return entries(value);
+  });
+  const bundles = [71, 71, 73].map((legacy_id, i) => ({legacy_id, id:`b${i}`, source_id:"s"}));
+  const catalog = {sources: () => [{id:"s"}], bundles: () => bundles};
+  const query = `{ a:bundle_by_pk(id:71){catalog_id} b:bundle_by_pk(id:72){id}
+    c:bundle_by_pk(id:71){id} d:bundle_by_pk(id:72){catalog_id} }`;
+  const first = await runGraphQL(catalog, {query});
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), {data:{a:{catalog_id:"b0"}, b:null, c:{id:71}, d:null}});
+  const firstWork = comparisons;
+  comparisons = 0;
+  bundles[0].legacy_id = 72;
+  const next = await runGraphQL(catalog, {query});
+  assert.deepEqual(JSON.parse(JSON.stringify(next)), {data:{a:{catalog_id:"b1"}, b:{id:72}, c:{id:71}, d:{catalog_id:"b0"}}});
+  assert.deepEqual([firstWork, comparisons], [4, 3]);
+});
+
+test("Bundle numeric statistics share column reads within each aggregate window", async () => {
+  let reads = 0;
+  const catalog = {graph(schema, document, fields, variables, payload, aggregate) {
+    const rows = [1, null, 3].map((value, id) => ({__kind:"bundle", id, get source_fk() { reads++; return value; }}));
+    const all = aggregate(rows).aggregate;
+    assert.equal(all.count(), 3);
+    assert.equal(reads, 0);
+    assert.equal(all.sum.source_fk, 4);
+    assert.equal(reads, 3);
+    assert.equal(all.avg.source_fk, 2);
+    assert.equal(all.var_pop.source_fk, 1);
+    assert.equal(all.stddev_samp.source_fk, Math.sqrt(2));
+    assert.equal(all.variance.source_fk, 2);
+    const one = aggregate(rows, {limit:1}).aggregate;
+    assert.equal(one.sum.source_fk, 1);
+    assert.equal(one.var_samp.source_fk, null);
+    assert.equal(one.var_pop.source_fk, 0);
+    return {data:{reads}};
+  }};
+  const result = await runGraphQL(catalog, {query:"{bundle_aggregate {aggregate {sum {source_fk}}}}"});
+  assert.deepEqual(result.data, {reads:8});
+});
 
 async function post(f, query, operationName, variables, status = 200) {
   const response = await worker.fetch(new Request("https://api.test/graphql", {

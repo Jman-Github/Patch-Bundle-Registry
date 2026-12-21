@@ -275,6 +275,23 @@ test("slow reads, batches and non-selects do not replay", async t => {
   assert.equal(calls,3);
 });
 
+test("sampled reads report bounded plan labels and provider rows only", async t => {
+  const logs=[];
+  t.mock.method(console,"info",event=>logs.push(event));
+  t.mock.method(Math,"random",()=>0);
+  let rows=123456;
+  const DB=database(async()=>({meta:{rows_read:rows},results:[]}));
+  const {db}=new D1Catalog({DB});
+  await db.prepare("WITH links AS (private) SELECT private").all();
+  await db.prepare("SELECT r.record_key,r.data,private AS public_count FROM catalog_records r WHERE r.record_key>? ORDER BY r.record_key LIMIT 100").bind("private").all();
+  await db.prepare("SELECT private").first();
+  rows="private";
+  await db.prepare("SELECT private").all();
+  assert.doesNotMatch(JSON.stringify(logs),/SELECT|private/);
+  assert.deepEqual(logs.map(event=>[event.plan,event.rowsRead]),
+    [["apps",123456],["counted_scan",123456],[undefined,undefined],[undefined,undefined]]);
+});
+
 test("metrics include routing and retry counts but not SQL, bindings or error text", async t => {
   const logs = [];
   t.mock.method(console,"info",row=>logs.push(row));

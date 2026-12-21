@@ -652,6 +652,40 @@ def test_mutable_proofs_do_not_rewrite_patch_lists_and_cleanup_bounds_storage(
     assert json.loads(proof.read_bytes()) == {"attempted_at": "4"}
 
 
+@pytest.mark.parametrize("remote", ["same", "corrupt", "missing"])
+def test_reverted_checkpoint_probes_deferred_block_before_put(
+    tmp_path, monkeypatch, capsys, remote
+):
+    memory, folder = setup(tmp_path, monkeypatch)
+    path = folder / "one.json"
+    original = path.read_bytes()
+    memory.checkpoint()
+    first = checkpoint.document(memory, tmp_path)
+    digest = first["blocks"][checkpoint.bucket("internal/cache/one.json")]
+    key = checkpoint.PREFIX + digest + ".json.gz"
+    path.write_text("{}")
+    memory.checkpoint(cleanup_obsolete=False)
+    assert not memory.transfers().path(digest).exists()
+    if remote == "corrupt":
+        memory.objects[key] = gzip.compress(b"different")
+    elif remote == "missing":
+        del memory.objects[key]
+    reads, writes = [], []
+    get, put = memory.get, memory.put
+    memory.get = lambda name: (reads.append(name), get(name))[-1]
+    memory.put = lambda name, body: (writes.append(name), put(name, body))[-1]
+    path.write_bytes(original)
+    capsys.readouterr()
+    memory.checkpoint()
+    uploaded = int(remote != "same")
+    assert f"{uploaded} changed blocks uploaded" in capsys.readouterr().out
+    assert key in reads
+    assert writes == ([key] if remote != "same" else []) + [checkpoint.MANIFEST_KEY]
+    assert checkpoint.document(memory, tmp_path) == first
+    assert set(memory.objects) == checkpoint.retained_keys(memory, tmp_path)
+    assert hashlib.sha256(gzip.decompress(memory.objects[key])).hexdigest() == digest
+
+
 def test_intermediate_checkpoint_defers_listing_but_can_restore_latest_state(tmp_path, monkeypatch):
     memory, folder = setup(tmp_path, monkeypatch)
     memory.checkpoint()

@@ -200,8 +200,36 @@ def test_snapshot_missing_metrics_collapse_duplicates_and_known_digests(tmp_path
     assert cache.metrics["snapshot_missing_other"] == 1
     assert get_keys == ["objects/" + remote_digest]
     assert len(uploads) == 8
+    assert {k: v for k, v in cache.metrics.items() if k.startswith("snapshot_puts_")} == {
+        "snapshot_puts_patches": 1, "snapshot_puts_search": 3, "snapshot_puts_bundles": 1,
+        "snapshot_puts_imports": 1, "snapshot_puts_bundle_apps": 1, "snapshot_puts_other": 1,
+    }
     assert cache.metrics["duplicate_files_avoided"] == 2
     assert cache.metrics["uploads_avoided"] == 2
+
+
+def test_snapshot_puts_count_first_group_only_after_success(tmp_path):
+    path = tmp_path / "shared.json"
+    path.write_bytes(b"shared")
+    paths = {"patches/a.json": path, "bundles/b.json": path}
+    writes = []
+
+    def put(key, body):
+        writes.append(key)
+        if len(writes) == 1:
+            raise RuntimeError("failed PUT")
+        return False  # Successful PUT, but no confirming ETag.
+
+    cache = BlobCache(tmp_path / "cache", None, put)
+    known = set()
+    with pytest.raises(RuntimeError, match="failed PUT"):
+        cache.upload_files(paths, known)
+    assert not known and not cache.metrics["snapshot_puts_patches"]
+    cache.upload_files(paths, known)
+    cache.upload_files(paths, known)
+    assert len(writes) == 2 and not cache.confirmed
+    assert cache.metrics["snapshot_puts_patches"] == 1
+    assert cache.metrics["snapshot_puts_bundles"] == 0
 
 
 def test_refresh_archive_is_deterministic_and_generation_bound():

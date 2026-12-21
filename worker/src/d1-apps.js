@@ -6,6 +6,17 @@ import {latestReleaseIds} from "../../shared/site.js";
 // between Worker invocations or retain an unbounded set of searches.
 const appLists = new WeakMap();
 
+function matchesTerms(row, terms) {
+  if (!terms.length) return true;
+  const text = (row.app_name + " " + row.package_name).toLowerCase();
+  return terms.every(term => text.includes(term));
+}
+
+// Every cached substring must be implied by at least one requested term.
+function covers(cached, terms) {
+  return cached.terms.every(old => terms.some(term => term.includes(old)));
+}
+
 // App browsing reads filtered D1 relationships, never the full R2 bundle/app indexes.
 export async function browseApps(catalog, params, args, packageName = null, bundlesOnly = false, summaryOrigin) {
   const release = params.get("release") ?? "all";
@@ -27,24 +38,28 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   const terms = [...new Set(q.toLowerCase().trim().split(/\s+/).filter(Boolean))];
   const channel = params.has("channel") ?
     {any:"latest",latest:"latest",stable:"stable",prerelease:"dev",dev:"dev"}[params.get("channel").trim().toLowerCase()] : null;
-  let listKey, legacy, sourceIds;
+  let listKey, keyLength, legacy, sourceIds;
   if (packageName === null && !bundlesOnly && !packageQuery.trim() && summaryOrigin !== undefined) {
     // Key the remaining selectors by input, before expanding latest and source
     // IDs. Only a successful, validated public query can populate this entry.
     const key = JSON.stringify([catalog.manifest.generation,catalog.seq,summaryOrigin,
-      filter,bindings,release,source !== null,channel,version,terms]);
-    if ((channel === null || typeof channel === "string") && key.length + (source?.length ?? 0) <= 8192) {
+      filter,bindings,release,source !== null,channel,version]);
+    // Keep the original key budget, including the comma before the terms.
+    keyLength = key.length + 1 + JSON.stringify(terms).length;
+    if ((channel === null || typeof channel === "string") && keyLength + (source?.length ?? 0) <= 8192) {
       listKey = key;
       const cached = appLists.get(catalog.env.DB);
-      if (cached?.key === key && cached.archive === catalog.env.ARCHIVE) {
+      if (cached?.key === key && cached.archive === catalog.env.ARCHIVE && covers(cached,terms)) {
         legacy = await catalog.legacyAppIndex();
         if (!legacy) {
-          if (source === cached.source) return selectRows(cached.rows,args);
           // Different aliases can resolve to the same exact SQL binding.
-          sourceIds = JSON.stringify(await catalog.sourceIds(source));
-          if (sourceIds === cached.sourceIds && key.length + source.length + sourceIds.length <= 8192) {
-            cached.source = source;
-            return selectRows(cached.rows,args);
+          sourceIds = source === cached.source ? cached.sourceIds : JSON.stringify(await catalog.sourceIds(source));
+          if (sourceIds === cached.sourceIds && keyLength + (source?.length ?? 0) + (sourceIds?.length ?? 0) <= 8192) {
+            const rows = terms.length === cached.terms.length && terms.every(term => cached.terms.includes(term))
+              ? cached.rows : cached.rows.filter(row => matchesTerms(row,terms));
+            const page = selectRows(rows,args);
+            if (source !== null && cached.keyLength + source.length + sourceIds.length <= 8192) cached.source = source;
+            return page;
           }
         }
       }
@@ -75,13 +90,13 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   }
   const asciiTerms = terms.filter(item => /^[\x00-\x7f]*$/.test(item)).slice(0, 16);
   const appText = "COALESCE(json_extract(a.data,'$.app_name'),'')||' '||json_extract(a.data,'$.package_name')";
-  if (asciiTerms.length) {
-    for (const term of asciiTerms) {
-      filter += " AND (instr(lower(" + appText + "),?)>0 OR " + appText + " GLOB '*[^ -~]*')";
-      bindings.push(term);
-    }
-  } else if (terms.length) {
-    filter += " AND " + appText + " GLOB '*[^ -~]*'";
+  if (terms.length) {
+    // GLOB stops at NUL. Keep those candidates for exact JS matching, even
+    // when the only non-ASCII character follows the NUL in an app name.
+    const exact = asciiTerms.map(() => "instr(lower(" + appText + "),?)>0").join(" AND ");
+    filter += " AND (" + (exact ? "(" + exact + ") OR " : "") + appText +
+      " GLOB '*[^ -~]*' OR instr(json_extract(a.data,'$.app_name'),char(0))>0)";
+    bindings.push(...asciiTerms);
   }
   // SQL lower() is ASCII-only. Version matching below uses exact JS semantics
   // through a bounded projection whenever a package/version query is supplied.
@@ -109,7 +124,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     for (const row of rows) {
       row.reference = JSON.parse(row.reference);
       if (legacy && mayHaveInternalPatches(row.bundle_type) && matches(row, row.reference) &&
-          terms.every(term => (row.app_name + " " + row.package_name).toLowerCase().includes(term))) {
+          matchesTerms(row,terms)) {
         const id = row.reference.bundle_id;
         candidates.set(id, {id, bundle_type: row.bundle_type});
       }
@@ -143,7 +158,7 @@ export async function browseApps(catalog, params, args, packageName = null, bund
     summaries=results.map(row=>({...row,versions:JSON.parse(row.versions).sort(),unrestricted:Boolean(row.unrestricted)}));
   }
   summaries=summaries.filter(row=>/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(row.package_name) &&
-    terms.every(term=>(row.app_name+" "+row.package_name).toLowerCase().includes(term)))
+    matchesTerms(row,terms))
     .sort((a,b)=>a.app_name.localeCompare(b.app_name)||a.package_name.localeCompare(b.package_name));
   const clean=row=>{const {app_key,reference,references,source_id,metadata_status,bundle_type,...rest}=row;return rest;};
   if (packageName !== null) {
@@ -173,11 +188,17 @@ export async function browseApps(catalog, params, args, packageName = null, bund
   const rows = summaries.map(clean);
   const page = selectRows(rows,args);
   if (!legacy && listKey && rows.length <= 5000 &&
-      listKey.length + (source?.length ?? 0) + (sourceIds?.length ?? 0) <= 8192) {
+      keyLength + (source?.length ?? 0) + (sourceIds?.length ?? 0) <= 8192 &&
+      // SQL coalesces null names, unlike JS string concatenation.
+      rows.every(row => typeof row.app_name === "string")) {
+    // A broader request may have completed while this query was running.
+    const current = appLists.get(catalog.env.DB);
+    if (current?.key === listKey && current.archive === catalog.env.ARCHIVE &&
+        current.sourceIds === sourceIds && covers(current,terms)) return page;
     const json = JSON.stringify(rows), maxBytes = 1024 * 1024;
     // Each UTF-16 code unit encodes to at most three UTF-8 bytes.
     if (json.length * 3 <= maxBytes || (json.length <= maxBytes && new TextEncoder().encode(json).length <= maxBytes))
-      appLists.set(catalog.env.DB,{key:listKey,source,sourceIds,archive:catalog.env.ARCHIVE,rows});
+      appLists.set(catalog.env.DB,{key:listKey,keyLength,terms,source,sourceIds,archive:catalog.env.ARCHIVE,rows});
   }
   return page;
 }
