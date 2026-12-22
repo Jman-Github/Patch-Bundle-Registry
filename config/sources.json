@@ -6129,5 +6129,305 @@
     "patches": "https://github.com/OneMoreKyra/Morphe_Shein",
     "integrations": false,
     "disabled": false
+  },
+  "morphvideoid": {
+    "patches": "https://github.com/RaShuFernando/morphvideoId",
+    "integrations": false,
+    "disabled": false
+  },
+  "vetra-instagram-patches": {
+    "patches": "https://github.com/K1at3s/vetra-instagram-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reddit-safesearch-patches": {
+    "patches": "https://github.com/h1177111/reddit-safesearch-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chatreplay-morphe": {
+    "patches": "https://github.com/jaydabnknt/chatreplay-morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "proton-vpn-patches": {
+    "patches": "https://github.com/a1cva1/proton-vpn-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "kraken-liquidglass": {
+    "patches": "https://github.com/abhi0-tech/kraken-liquidglass",
+    "integrations": false,
+    "disabled": false
+  },
+  "reseam-patches-3": {
+    "patches": "https://github.com/6zev/reseam-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "ame-morphe-patches": {
+    "patches": "https://github.com/Ama-yes/ame-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "glowing-winner": {
+    "patches": "https://github.com/Cloud69-straight/glowing-winner",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-ytm-connect": {
+    "patches": "https://github.com/EggY0lk/morphe-patches-ytm-connect",
+    "integrations": false,
+    "disabled": false
+  },
+  "roveridev-morphe-patches": {
+    "patches": "https://github.com/GabrielCR99/roveridev-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bourbon-patches": {
+    "patches": "https://github.com/emberglazee/bourbon-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "iconswap": {
+    "patches": "https://github.com/pedrostarkealexis/iconswap",
+    "integrations": false,
+    "disabled": false
+  },
+  "ytmusic-spotify-for-byd-destroyer": {
+    "patches": "https://github.com/darkfakinaway69/ytmusic-spotify-for-byd-destroyer",
+    "integrations": false,
+    "disabled": false
+  },
+  "lupus-wearos-patches": {
+    "patches": "https://github.com/LWLupus/Lupus-WearOs-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chmate-mark-width-patches": {
+    "patches": "https://github.com/rikunode/chmate-mark-width-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "revera-aa-morphe-patches": {
+    "patches": "https://github.com/hunter-pkg/revera-aa-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "rea-morphe-patches": {
+    "patches": "https://github.com/initguru/rea-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-65": {
+    "patches": "https://github.com/LinkSheet/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-66": {
+    "patches": "https://github.com/wertos97/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-67": {
+    "patches": "https://github.com/TheLord83/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "yandex-weather-patches": {
+    "patches": "https://github.com/relationblip/yandex-weather-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "meitu-morphe-patches": {
+    "patches": "https://github.com/azkiabenington/meitu-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "plex-seek-patches": {
+    "patches": "https://github.com/hartmanfrost/plex-seek-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bare-patches-2": {
+    "patches": "https://github.com/blankspace/bare-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "ytmusic-sleep-timer-patches": {
+    "patches": "https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-68": {
+    "patches": "https://github.com/OverLeo007/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "mzad-morphe-patches": {
+    "patches": "https://github.com/Fr4gzy/mzad-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "soundcloud-patches": {
+    "patches": "https://github.com/warleysr/soundcloud-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "itu-mobil-morphe-patches": {
+    "patches": "https://github.com/Makroselo/itu-mobil-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "youtube-morphe-rust": {
+    "patches": "https://github.com/BIOS007/YouTube-Morphe-Rust",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-muse-patches": {
+    "patches": "https://github.com/sanketkheni01/morphe-muse-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-custom-youtube-patches": {
+    "patches": "https://github.com/awesome-vaibhav-07/morphe-custom-youtube-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "potify-morphe-patches": {
+    "patches": "https://github.com/drizzt09/potify-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboard-ai-rewrite": {
+    "patches": "https://github.com/JayeshVegda/gboard-ai-rewrite",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-69": {
+    "patches": "https://github.com/ryan-c-official/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-live-stream-mitigator": {
+    "patches": "https://github.com/SpiderNax/Morphe-Live-Stream-Mitigator",
+    "integrations": false,
+    "disabled": false
+  },
+  "gemini-privacy-patches": {
+    "patches": "https://github.com/Shaaaafin/gemini-privacy-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bare-browser-morphe-patches-v2": {
+    "patches": "https://github.com/ziyekaixuan/bare-browser-morphe-patches-v2",
+    "integrations": false,
+    "disabled": false
+  },
+  "google-photos-patches": {
+    "patches": "https://github.com/Airstrike200/google-photos-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-70": {
+    "patches": "https://github.com/d3skdev/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "mattis-patches": {
+    "patches": "https://github.com/mattiasploesch-cpu/mattis-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "termuxpatches": {
+    "patches": "https://github.com/ivanniks-sudo/TermuxPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "chapchap": {
+    "patches": "https://github.com/AP-Dro1d/ChapChap",
+    "integrations": false,
+    "disabled": false
+  },
+  "nova-patches": {
+    "patches": "https://github.com/hkopenclaw/nova-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "hogwarts-mystery-morphe-patches": {
+    "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "whoscall-morphe-patches": {
+    "patches": "https://github.com/R0bo5tudi0/whoscall-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-71": {
+    "patches": "https://github.com/vi11ain/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "libretemp": {
+    "patches": "https://github.com/snarkbe/LibreTemp",
+    "integrations": false,
+    "disabled": false
+  },
+  "google-photonest": {
+    "patches": "https://github.com/likhsout/google-photonest",
+    "integrations": false,
+    "disabled": false
+  },
+  "eleventh-morphe-patches": {
+    "patches": "https://github.com/Office48/eleventh-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "drikpanchang-patches": {
+    "patches": "https://github.com/Ashishsri2018/drikpanchang-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "banphimmode": {
+    "patches": "https://github.com/Blaise0707/Banphimmode",
+    "integrations": false,
+    "disabled": false
+  },
+  "documentsui-for-byd-destroyer": {
+    "patches": "https://github.com/darkfakinaway69/documentsui-for-byd-destroyer",
+    "integrations": false,
+    "disabled": false
+  },
+  "geniusboard": {
+    "patches": "https://github.com/MannyMor112/geniusboard",
+    "integrations": false,
+    "disabled": false
+  },
+  "revanced-sync-profile-search": {
+    "patches": "https://github.com/Krokette/revanced-sync-profile-search",
+    "integrations": false,
+    "disabled": false
+  },
+  "revanced-sync-share-links": {
+    "patches": "https://github.com/Krokette/revanced-sync-share-links",
+    "integrations": false,
+    "disabled": false
+  },
+  "qconcursos-patches": {
+    "patches": "https://github.com/warleysr/qconcursos-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "material-capsule-patches": {
+    "patches": "https://github.com/IntelCoreI6/material-capsule-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "zboard-gboard-patches": {
+    "patches": "https://github.com/ZarakiTweaks/zboard-gboard-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
