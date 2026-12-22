@@ -2280,11 +2280,6 @@
     "integrations": false,
     "disabled": false
   },
-  "pdalife-morphe-patches": {
-    "patches": "https://github.com/steeepaaaan/pdalife-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "6jarjar6-morphe": {
     "patches": "https://github.com/6jarjar6/morphe-patches",
     "integrations": false,
