@@ -1420,11 +1420,6 @@
     "integrations": false,
     "disabled": false
   },
-  "anilili": {
-    "patches": "https://github.com/thegibbonn/morphe-patches-anilili",
-    "integrations": false,
-    "disabled": false
-  },
   "aidans": {
     "patches": "https://github.com/ihatenodejs/aidans-patches",
     "integrations": false,
