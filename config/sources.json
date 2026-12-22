@@ -6105,13 +6105,23 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-anilili": {
-    "patches": "https://github.com/thegibbonn/morphe-patches-anilili",
+  "private-sofabaton-app": {
+    "patches": "https://github.com/0xc1c4da/private-sofabaton-app",
     "integrations": false,
     "disabled": false
   },
-  "railone-patches": {
-    "patches": "https://github.com/VipinVIP/railone-patches",
+  "blockout-morphe-patches": {
+    "patches": "https://github.com/Blabbleu/blockout-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "barepatch": {
+    "patches": "https://github.com/smacur/Barepatch",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-63": {
+    "patches": "https://github.com/tdortman/morphe-patches",
     "integrations": false,
     "disabled": false
   }
