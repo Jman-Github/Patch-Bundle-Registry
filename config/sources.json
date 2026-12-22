@@ -6225,11 +6225,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-67": {
-    "patches": "https://github.com/TheLord83/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "yandex-weather-patches": {
     "patches": "https://github.com/relationblip/yandex-weather-patches",
     "integrations": false,
