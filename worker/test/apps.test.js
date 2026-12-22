@@ -149,7 +149,7 @@ test("Apps rendering includes historical matches and opens a details window", as
     const handlers = {};
     const node = {innerHTML:"",querySelector:() => ({addEventListener:(event,fn)=>{handlers[event]=fn;}}),handlers};
     nodes.push(node);return node;
-  }, scrollingElement:{}},summaries,applications:[{...info,bundles:[refs[0]]}],filterApps,
+  }, scrollingElement:{}},catalog:{},summaries,applications:[{...info,bundles:[refs[0]]}],filterApps,
     currentSourceUrl:"",currentBundleType:"",currentBundleVersion:"",currentFilter:"all",currentSearchQuery:"",
     currentPackageFilter:"",matchesReleaseFilter,countLabel,
     currentLatestIds:latest,

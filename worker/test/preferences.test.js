@@ -1114,6 +1114,195 @@ test("A shared all-source app restores historical cards and details without unre
     } finally { f.sqlite.close(); }
 });
 
+test("Apps All reads a large release index once without replacing full bundle summaries", async t => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const ids = Array.from({length:24000}, (_, i) => i.toString(16).padStart(24, "0"));
+    const apps = [{package_name:"com.video", app_name:"Video", bundles:ids.map(bundle_id =>
+        ({bundle_id, versions:["1"], patch_count:1}))}];
+    const {c, requests, opened} = await appView(f, apps);
+    const {catalog} = c, source = c.summaries[0].source;
+    const columns = ["id", "source_id", "availability", "bundle_type", "version", "is_prerelease", "download_url", "metadata_status"];
+    const rows = ids.map((id,i) => [id, source.id, null, "ReVanced:v21", String(i), i%2===0, "https://example.test/"+id, "verified"]);
+    catalog.manifest.files["graphql-bundles.json"] = {};
+    catalog.manifest.files["patch-statistics.json"] = {};
+    catalog.loaded.set("patch-statistics.json", Promise.resolve({public_index_version:1}));
+    catalog.loaded.set("sources.json", Promise.resolve([source]));
+    catalog.loaded.set("graphql-bundles.json", Promise.resolve({columns,rows}));
+    let pages = 0;
+    catalog.bundlePages = async () => { pages++; return []; };
+    await c.restoreNavigation({tab:"apps", browse:{release:"all"}, detail:{kind:"app",package:"com.video"}});
+    assert.equal(pages, 0);
+    assert.equal(c.filteredBundles[0].bundle_count, ids.length);
+    assert.deepEqual(opened, [ids]);
+    assert.equal(c.summaries.length, 2);
+    assert.equal(c.eligibleAppBundles().find(row => row.id === ids[0]).download_url, "https://example.test/"+ids[0]);
+    for (const release of ["release", "prerelease", "latest", "all"]) {
+        c.currentFilter = release;
+        await c.renderFilteredBundles();
+        assert.equal(c.filteredBundles[0]?.bundle_count ?? 0, release === "latest" ? 0 : release === "all" ? ids.length : ids.length / 2);
+    }
+    assert.equal(pages, 0);
+    assert.equal(requests.length, 1);
+
+    const attempts = [];
+    catalog.historyBundles = async url => { attempts.push(url); throw new TypeError("offline"); };
+    await c.selectSource(source.url);
+    assert.deepEqual(attempts, [source.url]);
+    assert.equal(c.historyRetry.hidden, false);
+    assert.equal(c.filteredBundles[0]?.bundle_count, ids.length);
+    assert.ok(c.bundleTypeFilter.options.some(option => option.value === "ReVanced:v21"));
+    assert.equal(c.summaries.length, 2);
+    assert.ok(c.sourceVersions.every(row => !catalog.appReleaseIndex.has(row.id)));
+    await c.restoreNavigation({tab:"apps", browse:{source:source.url, release:"all"}, detail:{kind:"app",package:"com.video"}});
+    assert.deepEqual(opened[1], ids);
+
+    const clickRelease = release => c.filterButtons.find(button => button.dataset.filter === release).click();
+    const hasHistoricalType = () => c.bundleTypeFilter.options.some(option => option.value === "ReVanced:v21");
+    await c.selectSource("");
+    clickRelease("latest");
+    await c.selectSource(source.url);
+    assert.equal(c.currentFilter, "latest");
+    assert.equal(hasHistoricalType(), false);
+    clickRelease("all");
+    assert.equal(hasHistoricalType(), true);
+    clickRelease("latest");
+    assert.equal(hasHistoricalType(), false);
+});
+
+test("Apps All rejects truncated scalar rows before accepting release metadata", async () => {
+    const catalog = new ApiCatalog("https://api.test");
+    const index = "graphql-bundles.json", stats = "patch-statistics.json";
+    catalog.manifest = {files:{[index]:{}, [stats]:{}, "sources.json":{}}};
+    catalog.loaded.set(stats, Promise.resolve({public_index_version:1}));
+    catalog.loaded.set("sources.json", Promise.resolve([{id:"source"}]));
+    catalog.loaded.set(index, Promise.resolve({columns:["id", "legacy_id", "source_id", "availability",
+        "bundle_type", "version", "is_prerelease", "download_url", "metadata_status"], rows:[["a", 1, "source"]]}));
+    await assert.rejects(catalog.appHistoryIndex(), /Invalid bundle index/);
+});
+
+test("Apps All checks public patch links when statistics stay offline after D1 fallback", async t => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const ids = Array.from({length:81}, (_, i) => i.toString(16).padStart(24, "0"));
+    const {c} = await appView(f, [{package_name:"com.video", app_name:"Video",
+        bundles:ids.map(bundle_id => ({bundle_id, versions:["1"], patch_count:1}))}]);
+    const {catalog} = c;
+    catalog.snapshotBase = new URL(catalog.base);
+    const stats = "patch-statistics.json", postings = "patch-bundle-index.json";
+    Object.assign(catalog.manifest.files, {"graphql-bundles.json":{}, [stats]:{}, [postings]:{}});
+    catalog.loaded.set(postings, Promise.resolve({[ids[0]]:["patches/0.json"]}));
+    catalog.loaded.set("patches/0.json", Promise.resolve([{bundle_id:ids[0], name:"Public",
+        packages:[{name:"com.video", versions:["2"]}]}]));
+    let failures = 0;
+    catalog.fetcher = async url => {
+        assert.ok(url.pathname.endsWith(stats));
+        failures++;
+        return new Response(null, {status:503});
+    };
+    const pages = [];
+    catalog.bundlePages = async (_, batch) => {
+        pages.push(batch.length);
+        return batch.map(id => ({...c.summaries[0], id, bundle_type:"Morphe:V1", is_latest:false}));
+    };
+    await c.restoreNavigation({tab:"apps", browse:{release:"all"}});
+    assert.ok(failures > 0);
+    assert.deepEqual(pages, [80, 1]);
+    assert.equal(c.filteredBundles.length, 1, c.status.textContent);
+    assert.equal(c.filteredBundles[0].bundle_count, 1);
+    assert.deepEqual(c.filteredBundles[0].versions, ["2"]);
+});
+
+test("Apps All rejects Worker snapshot errors and malformed indexes instead of paging D1", async () => {
+    const name = "graphql-bundles.json";
+    const malformed = JSON.stringify({columns:[], rows:null});
+    const bytes = new TextEncoder().encode(malformed);
+    const sha256 = Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+    const stats = "patch-statistics.json";
+    for (const code of ["GENERATION_MISMATCH", "CATALOG_UNAVAILABLE", "malformed", "R2_UNAVAILABLE"]) {
+        const catalog = new ApiCatalog("https://api.test");
+        catalog.snapshotBase = new URL(catalog.base);
+        catalog.manifest = {snapshot:"snapshots/test", files:{[name]:{bytes:bytes.length, sha256},
+            [stats]:{}, "sources.json":{}}};
+        catalog.loaded.set(stats, Promise.resolve({public_index_version:1}));
+        catalog.loaded.set("sources.json", Promise.resolve([]));
+        let reads = 0;
+        catalog.fetcher = async () => {
+            reads++;
+            return code === "malformed" ? new Response(malformed) : Response.json({code}, {status:503});
+        };
+        if (code === "R2_UNAVAILABLE") assert.equal(await catalog.appHistoryIndex(), null);
+        else if (code === "malformed") await assert.rejects(catalog.appHistoryIndex(), /Invalid bundle index/);
+        else await assert.rejects(catalog.appHistoryIndex(), error =>
+            error.status === 503 && error.generationUnavailable === (code === "GENERATION_MISMATCH"), code);
+        assert.equal(reads, 1);
+    }
+});
+
+test("Apps All falls back to ID pages only for unavailable index transport", async t => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const ids = Array.from({length:81}, (_, i) => i.toString(16).padStart(24, "0"));
+    const {c} = await appView(f, [{package_name:"com.video", app_name:"Video",
+        bundles:ids.map(bundle_id => ({bundle_id, versions:["1"], patch_count:1}))}]);
+    const {catalog} = c;
+    catalog.snapshotBase = new URL("https://api.test/catalog/data/");
+    catalog.manifest.files["graphql-bundles.json"] = {bytes:2, sha256:"0".repeat(64)};
+    catalog.manifest.files["patch-statistics.json"] = {};
+    catalog.loaded.set("patch-statistics.json", Promise.resolve({public_index_version:1}));
+    catalog.loaded.set("sources.json", Promise.resolve([c.summaries[0].source]));
+    const pages = [];
+    catalog.bundlePages = async (_, batch) => {
+        pages.push(batch.length);
+        return batch.map(id => ({...c.summaries[0], id, is_latest:false}));
+    };
+    let reads = 0;
+    catalog.fetcher = async url => {
+        assert.ok(url.pathname.endsWith("/graphql-bundles.json"));
+        reads++;
+        if (reads === 1) return new Response(null, {status:410});
+        if (reads === 2) return new Response("[]");
+        if (reads === 3) throw new TypeError("network failure");
+        return new Response(null, {status:503});
+    };
+    await assert.rejects(catalog.appHistoryIndex(), error => error.generationUnavailable === true);
+    await assert.rejects(catalog.appHistoryIndex(), /integrity mismatch/);
+    assert.equal(await catalog.appHistoryIndex(), null);
+    await c.restoreNavigation({tab:"apps", browse:{release:"all"}});
+    assert.equal(reads, 4);
+    assert.deepEqual(pages, [80, 1]);
+    assert.equal(c.filteredBundles[0].bundle_count, ids.length);
+});
+
+test("Apps All ignores abandoned indexes and only pages releases absent from the snapshot", async t => {
+    const { d1Fixture } = await import("./d1-fixture.js");
+    const f = d1Fixture();
+    t.after(() => f.sqlite.close());
+    const ids = Array.from({length:81}, (_, i) => i.toString(16).padStart(24, "0"));
+    const {c} = await appView(f, [{package_name:"com.video", app_name:"Video",
+        bundles:ids.map(bundle_id => ({bundle_id, versions:["1"], patch_count:1}))}]);
+    const {catalog} = c;
+    catalog.manifest.files["graphql-bundles.json"] = {};
+    let resume;
+    const pending = new Promise(resolve => { resume = resolve; });
+    catalog.appHistoryIndex = () => pending;
+    const pages = [];
+    const row = id => ({...c.summaries[0], id, is_latest:false});
+    catalog.bundlePages = async (_, batch) => { pages.push([...batch]); return batch.map(row); };
+    const first = c.restoreNavigation({tab:"apps", browse:{release:"all"}});
+    await c.restoreNavigation({tab:"apps", browse:{release:"latest"}});
+    resume(new Map(ids.slice(1).map(id => [id, row(id)])));
+    await first;
+    assert.equal(catalog.appReleaseIndex, undefined);
+    assert.deepEqual(pages, []);
+    await c.restoreNavigation({tab:"apps", browse:{release:"all"}});
+    assert.deepEqual(pages, [[ids[0]]]);
+    assert.equal(c.filteredBundles[0].bundle_count, ids.length);
+});
+
 test("Leaving all-source app history stops further pages and ignores the pending results", async () => {
     const { d1Fixture } = await import("./d1-fixture.js");
     const f = d1Fixture();

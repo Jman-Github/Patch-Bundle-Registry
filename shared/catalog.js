@@ -338,6 +338,25 @@ export function patchPackages(patch) {
   return patch.packages.flatMap(p => (p.versions.length ? p.versions : [null]).map(version =>
     ({ package: { name: p.name, version, app_name: p.app_name ?? p.name, icon_url: p.icon_url ?? null }, patch_id: patch.id })));
 }
+// Only transport failures can fall back to an alternate index. Keep decoding
+// and integrity checks outside this boundary, even when they throw TypeError.
+async function snapshotBytes(fetcher, url) {
+  try {
+    const response = await fetcher(url);
+    if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    const {status} = response;
+    const detail = status >= 500 && response.json ? await response.json().catch(() => null) : null;
+    const error = new CatalogError("Catalog generation unavailable; retry shortly", 503);
+    error.generationUnavailable = [404, 409, 410].includes(status) || detail?.code === "GENERATION_MISMATCH";
+    error.transportFailure = !error.generationUnavailable && (status === 408 || status === 429 ||
+      (status >= 500 && (!detail?.code || ["R2_UNAVAILABLE", "UPSTREAM_UNAVAILABLE"].includes(detail.code))));
+    throw error;
+  } catch (error) {
+    if (error instanceof TypeError || error?.name === "TimeoutError") error.transportFailure = true;
+    throw error;
+  }
+}
+
 export class Catalog {
   constructor(base, fetcher = fetch, enforceBudget = true) {
     this.enforceBudget = enforceBudget;
@@ -380,13 +399,7 @@ export class Catalog {
       if (this.enforceBudget && (this.requests > 36 || this.remainingBytes < 0))
         throw new CatalogError("Query exceeds catalog budget; narrow the source or package filter", 422);
       this.loaded.set(name, (async () => {
-        const response = await this.fetcher(new URL(this.manifest.snapshot + "/" + name, this.snapshotBase));
-        if (!response.ok) {
-          const error = new CatalogError("Catalog generation unavailable; retry shortly", 503);
-          error.generationUnavailable = response.status === 404 || response.status === 410;
-          throw error;
-        }
-        const bytes = new Uint8Array(await response.arrayBuffer());
+        const bytes = await snapshotBytes(this.fetcher, new URL(this.manifest.snapshot + "/" + name, this.snapshotBase));
         if (bytes.length !== metadata.bytes) throw new CatalogError("Catalog size mismatch", 503);
         const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
           .map(n => n.toString(16).padStart(2, "0")).join("");

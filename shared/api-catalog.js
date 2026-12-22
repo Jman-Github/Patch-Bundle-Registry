@@ -302,6 +302,39 @@ export class ApiCatalog extends Catalog {
     for (const source of new Set(sources)) await this.historyBundles(source);
     return this.bundleRows;
   }
+  async legacyAppIndex() {
+    try { return await super.legacyAppIndex(); }
+    catch (error) {
+      // Without the statistics certificate, verify compatibility against the
+      // public patch inventory just as we do for pre-certificate snapshots.
+      if (error?.transportFailure && this.hasPatchInventory()) return true;
+      throw error;
+    }
+  }
+  async appHistoryIndex() {
+    // A broad Apps search can span hundreds of ID pages. The snapshot's
+    // scalar index includes download links, unlike app-bundles.json.
+    const files = this.manifest.files;
+    if (!files?.["graphql-bundles.json"] || !files["sources.json"] || !files["patch-statistics.json"]) return null;
+    this.appIndexLoad ??= (async () => {
+      if (!await this.certifiedIndexes()) return null;
+      // Validate the cached scalar table before decoding can turn a missing
+      // availability or prerelease value into an apparently usable release.
+      const {columns, rows} = await this.file("graphql-bundles.json");
+      if (!Array.isArray(columns) || !Array.isArray(rows) || !columns.every(key => typeof key === "string") ||
+          new Set(columns).size !== columns.length || rows.some(row => !Array.isArray(row) || row.length !== columns.length))
+        throw new CatalogError("Invalid bundle index", 503);
+      const required = ["id", "source_id", "availability", "bundle_type", "version", "is_prerelease", "download_url", "metadata_status"];
+      if (!required.every(key => columns.includes(key))) return null;
+      const bundles = await super.bundles({graphql:true});
+      return new Map(bundles.map(bundle => [bundle.id, bundle]));
+    })().catch(error => {
+      this.appIndexLoad = null;
+      if (error?.transportFailure) return null;
+      throw error;
+    });
+    return this.appIndexLoad;
+  }
   async appHistory(ids, current = () => true) {
     const rows = [];
     // D1 membership filters accept at most 80 values. Stop between batches

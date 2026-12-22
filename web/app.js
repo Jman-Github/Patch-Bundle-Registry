@@ -209,7 +209,7 @@ let catalog, siteConfig, summaries = [], searchSequence = 0;
 let refreshingCatalog = false;
 const detailsBrowser = createDetailsBrowser({
     getApplications: () => applications,
-    getSummaries: () => summaries, transformBundle, bundlePatches, bundleChangelog, renderMarkdown, renderPatch,
+    getSummaries: () => appSummaries(), transformBundle, bundlePatches, bundleChangelog, renderMarkdown, renderPatch,
     comparisonReleases, comparisonPatches,
     escapeHtml, installAvatarFallback, formatDate,
     getApi: () => siteConfig.api,
@@ -293,14 +293,24 @@ async function loadAppHistory(current, linkedApp = null) {
         (!linkedApp || currentTab !== "apps" || currentSearchQuery)) {
         const missing = new Set(candidates());
         for (const bundle of summaries) missing.delete(bundle.id);
+        if (active.appReleaseIndex) for (const id of active.appReleaseIndex.keys()) missing.delete(id);
         if (missing.size) {
             if (!linkedApp) {
                 clearVirtualizer();
                 status.textContent = "Loading app versions...";
             }
-            const rows = await active.appHistory([...missing], valid);
+            // Keep compact app rows out of bundle details, which need full metadata.
+            // One ID page is cheaper for narrow searches and individual links.
+            let index = active.appReleaseIndex;
+            if (!index && missing.size > 80 && active.appHistoryIndex && active.manifest.files?.["graphql-bundles.json"]) {
+                index = await active.appHistoryIndex();
+                if (!valid()) return [];
+                if (index) for (const id of index.keys()) missing.delete(id);
+            }
+            const rows = missing.size ? await active.appHistory([...missing], valid) : [];
             if (!valid()) return [];
-            summaries = mergeBundles(summaries, rows);
+            if (index) active.appReleaseIndex = index;
+            if (rows.length) summaries = mergeBundles(summaries, rows);
             if (currentTab === "apps") populateBundleTypeOptions();
         }
     }
@@ -597,7 +607,7 @@ filterButtons.forEach(btn => {
     btn.addEventListener("click", () => {
         currentFilter = btn.dataset.filter;
         updateReleaseControls();
-        if (currentTab === "apps" && !currentSourceUrl) populateBundleTypeOptions();
+        if (currentTab === "apps") populateBundleTypeOptions();
         resetBundleSelection();
         populateVersionOptions();
         renderFilteredBundles({ userAction: true });
@@ -1005,8 +1015,9 @@ function reconcileSourceSelection() {
 function populateBundleTypeOptions(preserveSelection = false) {
     const selectedType = currentBundleType;
     const types = new Set(latestBundles.map(bundle => bundle.bundleType).filter(Boolean));
-    const versions = currentTab === "apps" && !currentSourceUrl && currentFilter !== "latest" ? summaries : sourceVersions;
+    const versions = currentTab === "apps" && currentFilter !== "latest" ? appSummaries() : sourceVersions;
     versions.forEach(bundle => {
+        if (currentSourceUrl && bundle.source.url !== currentSourceUrl) return;
         if (bundle.bundle_type) types.add(bundle.bundle_type);
     });
 
@@ -1458,11 +1469,18 @@ async function renderFilteredBundles({ resetScroll = true, updateUrl = true, use
 }
 
 function eligibleAppBundles() {
-    return summaries.filter(bundle =>
+    return appSummaries().filter(bundle =>
         (!currentSourceUrl || bundle.source.url === currentSourceUrl) &&
         (!currentBundleVersion || bundle.version === currentBundleVersion) &&
         (!currentBundleType || bundle.bundle_type === currentBundleType) &&
         matchesReleaseFilter({ isLatest: currentLatestIds.has(bundle.id), isPrerelease: bundle.is_prerelease }, currentFilter));
+}
+
+function appSummaries() {
+    if (currentFilter === "latest" || !catalog?.appReleaseIndex) return summaries;
+    const combined = new Map(catalog.appReleaseIndex);
+    for (const bundle of summaries) combined.set(bundle.id, bundle);
+    return [...combined.values()];
 }
 
 function renderFilteredApps(resetScroll, apps = applications) {
