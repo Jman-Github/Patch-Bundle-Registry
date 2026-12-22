@@ -1776,7 +1776,7 @@
     "disabled": false
   },
   "madkarma-reseam": {
-    "patches": "https://github.com/madkarmaa/reseam-patches",
+    "patches": "https://git.reseam.app/reseam-community/madkarma-patches",
     "integrations": false,
     "disabled": false
   },
