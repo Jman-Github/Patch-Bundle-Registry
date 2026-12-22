@@ -6429,10 +6429,5 @@
     "patches": "https://github.com/ZarakiTweaks/zboard-gboard-patches",
     "integrations": false,
     "disabled": false
-  },
-  "pdalife-morphe-patches": {
-    "patches": "https://github.com/steeepaaaan/pdalife-morphe-patches",
-    "integrations": false,
-    "disabled": false
   }
 }
