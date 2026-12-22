@@ -6104,5 +6104,15 @@
     "patches": "https://github.com/imursatyam/firetv-youtube-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-anilili": {
+    "patches": "https://github.com/thegibbonn/morphe-patches-anilili",
+    "integrations": false,
+    "disabled": false
+  },
+  "railone-patches": {
+    "patches": "https://github.com/VipinVIP/railone-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
