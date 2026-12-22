@@ -2725,11 +2725,6 @@
     "integrations": false,
     "disabled": false
   },
-  "agrokenga-morphe-patches": {
-    "patches": "https://github.com/agrokenga/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "gtasa-de-morphe-patches": {
     "patches": "https://github.com/RAZORRZR0/gtasa-de-morphe-patches",
     "integrations": false,
