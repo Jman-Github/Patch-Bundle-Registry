@@ -1670,11 +1670,6 @@
     "integrations": false,
     "disabled": false
   },
-  "railone": {
-    "patches": "https://github.com/VipinVIP/railone-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "freethekitties": {
     "patches": "https://github.com/freethekitties/freethekitties",
     "integrations": false,
