@@ -15,7 +15,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from scripts.git_hosts import ROOT, endpoint, normalize_source
+from scripts.git_hosts import ROOT, endpoint, normalize_source, retry_deadline
 from scripts.release_assets import BUNDLE_TYPES, asset_extension, auxiliary_bundle, release_assets
 from scripts.source_policy import source_channels
 from scripts.update_patch_sources import public_repository_request, repository_key, unique_object
@@ -24,6 +24,8 @@ HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
 CURSOR = re.compile(r"(?:github|gitlab):[1-9][0-9]*")
 PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 MISSING_RETRY_SECONDS = 24 * 60 * 60
+GITHUB_RETRY_SECONDS = 30 * 60
+GITHUB_LIMIT = "retry:github"
 # The feed allows at most 5,000 approvals; their hash/expiry pairs fit well below 1 MiB.
 MAX_MISSING_CACHE_BYTES = 1024 * 1024
 
@@ -104,7 +106,15 @@ def verify_release(client, approval, root, token):
         headers.update({"Authorization": "Bearer " + token, "X-GitHub-Api-Version": "2026-03-10"})
     api = endpoint(repository, releases=False, root=root)
     result = client.get(api, headers=headers, follow_redirects=False)
-    if result.status_code == 404:
+    moved = forge == "github" and result.status_code == 301
+    if moved:
+        # Never forward credentials to a server-selected URL. GitHub redirects
+        # renamed projects to the immutable ID recorded in the approval.
+        target = f"https://api.github.com/repositories/{project_id}"
+        if result.headers.get("location") != target:
+            raise ValueError("Unexpected repository redirect. Scan it again.")
+        result = client.get(target, headers=headers, follow_redirects=False)
+    elif result.status_code == 404:
         with public_repository_request(client, repository) as public:
             if public.status_code == 404:
                 raise MissingRepository("Repository API and public URL both returned HTTP 404.")
@@ -112,10 +122,20 @@ def verify_release(client, approval, root, token):
                 public.raise_for_status()
     result.raise_for_status()
     project = result.json()
-    if not isinstance(project, dict) or project.get("id") != project_id:
+    actual_id = project.get("id") if isinstance(project, dict) else None
+    if type(actual_id) is not int or actual_id != project_id:
         raise ValueError("Repository identity changed. Scan it again.")
     if forge == "github":
         public = project.get("private") is False and project.get("visibility", "public") == "public"
+        if moved:
+            name = project.get("full_name")
+            if (not isinstance(name, str) or not PATH.fullmatch(name) or name.count("/") != 1
+                    or any(part in {".", ".."} for part in name.split("/"))):
+                raise ValueError("Invalid renamed repository path.")
+            repository = "https://github.com/" + name
+            if normalize_source(repository, root) != repository:
+                raise ValueError("Ambiguous renamed repository path.")
+            api = endpoint(repository, releases=False, root=root)
         release_url = api + "/releases/tags/"
     else:
         public = project.get("visibility") == "public"
@@ -123,7 +143,9 @@ def verify_release(client, approval, root, token):
     if not public:
         raise ValueError("Repository is no longer public.")
 
-    result = client.get(release_url + quote(tag, safe=""), headers=headers)
+    result = client.get(release_url + quote(tag, safe=""), headers=headers, follow_redirects=False)
+    if result.status_code == 404:
+        raise ValueError("Approved release tag not found. Recheck the approval.")
     result.raise_for_status()
     release = result.json()
     if not isinstance(release, dict) or release.get("tag_name") != tag:
@@ -140,6 +162,7 @@ def verify_release(client, approval, root, token):
         for asset in release_assets(release)
     ):
         raise ValueError("The approved release no longer lists a qualifying bundle asset.")
+    return repository
 
 
 class ImportIssue(NamedTuple):
@@ -147,6 +170,48 @@ class ImportIssue(NamedTuple):
     message: str
     deferred: bool
     missing: bool = False
+    retry_key: str = ""
+
+
+def verification_failed(issues):
+    # Allow one retry window for isolated denials, but surface broad failures.
+    return any(issue.deferred and not issue.retry_key for issue in issues) or len({
+        issue.retry_key for issue in issues if issue.retry_key
+    }) > 2
+
+
+def github_backoff(response, identity, now):
+    headers = response.headers
+    retry = retry_deadline(headers.get("Retry-After", ""), datetime.fromtimestamp(now, UTC))
+    remaining = headers.get("X-RateLimit-Remaining", "")
+    reset = headers.get("X-RateLimit-Reset", "")
+    exhausted = remaining == "0"
+    limited = response.status_code == 429 or exhausted or retry is not None
+    if not limited:
+        # Distinguish explicit permission failures from an unexplained 403.
+        message = response.content[:2048].lower()
+        limited = b"rate limit" in message
+        if not limited and (b"not accessible" in message or b"permission" in message):
+            return None
+    deadline = max(now + GITHUB_RETRY_SECONDS, retry or 0)
+    if exhausted and re.fullmatch(r"[0-9]{1,12}", reset):
+        deadline = max(deadline, int(reset))
+    deadline = min(deadline, now + MISSING_RETRY_SECONDS)
+    reason = "rate limit" if limited else "access denied"
+    detail = f"GitHub HTTP {response.status_code} ({reason})"
+    if re.fullmatch(r"[0-9]{1,12}", remaining):
+        detail += f", remaining={remaining}"
+    key = GITHUB_LIMIT if limited else "retry:" + identity
+    return key, deadline, detail
+
+
+def github_pause(identity, previous, current, now):
+    for key in (GITHUB_LIMIT, "retry:" + identity):
+        deadline = current.get(key, previous.get(key, 0))
+        if now < deadline <= now + MISSING_RETRY_SECONDS:
+            current[key] = deadline
+            return key, deadline
+    return None
 
 
 def transient_status(status):
@@ -196,10 +261,39 @@ def add_approved_sources(root, client, feed, *, token=None, dry_run=False, missi
                     ))
                 still_missing[identity] = retry_at
                 continue
-            verify_release(client, approval, root, token)
+            if approval[1] == "github" and (
+                pause := github_pause(identity, backoff, still_missing, now)
+            ):
+                retry_key, deadline = pause
+                issues.append(ImportIssue(
+                    repository, f"Retry after {deadline} (Unix time).", True, retry_key=retry_key,
+                ))
+                continue
+            repository = verify_release(client, approval, root, token)
+            key = repository_key(repository)
+            if key in existing:
+                continue
         except MissingRepository as error:
             still_missing[identity] = int(time()) + MISSING_RETRY_SECONDS
             issues.append(ImportIssue(repository, str(error), deferred=False, missing=True))
+            continue
+        except httpx.HTTPStatusError as error:
+            response = error.response
+            if response.request.url.host == "api.github.com" and response.status_code in {403, 429}:
+                delay = github_backoff(response, identity, int(time()))
+                if delay:
+                    retry_key, deadline, detail = delay
+                    repeated = retry_key in backoff
+                    still_missing[retry_key] = deadline
+                    issues.append(ImportIssue(
+                        repository, f"{detail}; retry after {deadline} (Unix time).",
+                        True, retry_key="" if repeated else retry_key,
+                    ))
+                    continue
+            issues.append(ImportIssue(
+                repository, f"HTTP {response.status_code} during verification.",
+                verification_deferred(error),
+            ))
             continue
         except (httpx.HTTPError, ValueError, TypeError) as error:
             issues.append(ImportIssue(repository, str(error), verification_deferred(error)))
@@ -303,7 +397,9 @@ def main():
                 cache_changed = True
         if output_path := os.environ.get("GITHUB_OUTPUT"):
             with open(output_path, "a", encoding="utf-8") as output:
-                deferred = any(issue.deferred for issue in issues)
+                deferred = verification_failed(issues) or (
+                    not cache_available and any(issue.deferred for issue in issues)
+                )
                 output.write(f"verification_deferred={str(deferred).lower()}\n")
                 output.write(f"missing_cache_changed={str(cache_changed).lower()}\n")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, httpx.HTTPError) as error:
@@ -313,12 +409,15 @@ def main():
         print(f"{action} {issue.repository}: {issue.message}")
     action = "Would add" if args.dry_run else "Added"
     print(f"{action} {len(added)} source(s): {', '.join(added) or 'none'}")
-    if cache_available and missing_approvals:
-        print(f"{len(missing_approvals)} confirmed missing approval(s) on a 24-hour retry delay.")
+    missing_count = sum(not key.startswith("retry:") for key in missing_approvals)
+    if cache_available and missing_count:
+        print(f"{missing_count} confirmed missing approval(s) on a 24-hour retry delay.")
+    if any(issue.retry_key for issue in issues):
+        print("::warning::GitHub approval checks paused. See retry deadlines above.")
     if other_issues := sum(not issue.missing for issue in issues):
         print(
             f"{other_issues} other approval(s) could not be verified. "
-            "They will be checked again on the next run."
+            "They will be checked again when eligible."
         )
 
 

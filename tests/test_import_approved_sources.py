@@ -80,6 +80,74 @@ def test_missing_asset_and_reused_repository_name_cannot_be_imported(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_verified_github_move_uses_current_path_and_deduplicates(tmp_path):
+    path = inventory(tmp_path)
+
+    def respond(request):
+        assert request.url.host == "api.github.com"
+        if request.url.path == "/repos/owner/demo":
+            return httpx.Response(301, headers={"Location": "https://api.github.com/repositories/42"})
+        if request.url.path == "/repositories/42":
+            project = {"id": 42, "private": False, "full_name": "owner/moved"}
+            return httpx.Response(200, json=project)
+        assert request.url.path == "/repos/owner/moved/releases/tags/v2"
+        return httpx.Response(200, json={"tag_name": "v2", "assets": [{
+            "name": "demo.mpp", "browser_download_url": "https://github.com/owner/moved/releases/download/v2/demo.mpp",
+        }]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert add_approved_sources(tmp_path, client, [APPROVAL]) == (["moved"], [])
+        assert add_approved_sources(tmp_path, client, [APPROVAL]) == ([], [])
+    assert json.loads(path.read_bytes())["moved"]["patches"] == "https://github.com/owner/moved"
+
+
+@pytest.mark.parametrize("location", ["https://example.org/repositories/42", "https://api.github.com/repositories/43"])
+def test_unapproved_redirect_never_receives_a_request(tmp_path, location):
+    inventory(tmp_path)
+
+    def respond(request):
+        assert str(request.url) == "https://api.github.com/repos/owner/demo"
+        return httpx.Response(301, headers={"Location": location})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        added, issues = add_approved_sources(tmp_path, client, [APPROVAL])
+    assert not added and len(issues) == 1
+
+
+def test_github_limit_pauses_github_only_and_resumes_after_reset(tmp_path, monkeypatch):
+    inventory(tmp_path)
+    now = 2_000_000_000
+    monkeypatch.setattr(importer, "time", lambda: now)
+    calls = []
+    cache = {}
+    feed = [APPROVAL, dict(APPROVAL, repository="https://github.com/a/b"),
+            dict(APPROVAL, forge="gitlab", repository="https://gitlab.com/a/b")]
+
+    def respond(request):
+        calls.append(request.url.host)
+        if request.url.host == "gitlab.com":
+            return httpx.Response(200, json={"id": 42, "visibility": "private"})
+        if now >= 2_000_002_000:
+            return respond_to_release(request)
+        return httpx.Response(403, headers={
+            "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2000002000", "Retry-After": "60",
+        }, json={"message": "sensitive text"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        added, issues = add_approved_sources(tmp_path, client, feed, missing_approvals=cache)
+        assert calls == ["api.github.com", "gitlab.com"]
+        assert not added and not importer.verification_failed(issues)
+        assert "sensitive text" not in str(issues)
+        assert "2000002000" in issues[0].message
+        now += 1900
+        add_approved_sources(tmp_path, client, feed, missing_approvals=cache)
+        assert calls == ["api.github.com", "gitlab.com", "gitlab.com"]
+        now += 100
+        result = add_approved_sources(tmp_path, client, [APPROVAL], missing_approvals=cache)
+        assert result == (["demo-2"], [])
+        assert not cache
+
+
 def test_feed_auth_is_sent_to_each_page_and_wrong_version_fails():
     def respond(request):
         assert request.url.host == "scraper.example.com"
@@ -95,6 +163,83 @@ def test_feed_auth_is_sent_to_each_page_and_wrong_version_fails():
         pytest.raises(ValueError, match="Unexpected approved feed"),
     ):
         approved_sources(client, FEED, {"CF-Access-Client-Id": "test-id"})
+
+
+@pytest.mark.parametrize("status", [403, 429, 401, 503])
+def test_workflow_github_retry_and_escalation(tmp_path, monkeypatch, capsys, status):
+    path = inventory(tmp_path)
+    before = path.read_bytes()
+    output = tmp_path / "github-output"
+    cache = tmp_path / "cache"
+    now = 2_000_000_000
+    monkeypatch.setattr(importer, "time", lambda: now)
+    calls = []
+
+    def respond(request):
+        if str(request.url) == FEED:
+            feed = [APPROVAL, dict(APPROVAL, repository="https://github.com/b/c")]
+            return httpx.Response(200, json={"version": 1, "sources": feed})
+        calls.append(request.url.path)
+        return httpx.Response(status)
+
+    factory = httpx.Client
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(importer.httpx, "Client", lambda **kw: factory(transport=transport))
+    monkeypatch.setattr(importer, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["import_approved_sources"])
+    monkeypatch.setenv("APPROVED_SOURCES_URL", FEED)
+    monkeypatch.setenv("IMPORT_ACCESS_CLIENT_ID", "fake-id")
+    monkeypatch.setenv("IMPORT_ACCESS_CLIENT_SECRET", "fake-secret")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("MISSING_APPROVALS_CACHE", str(cache))
+    importer.main()
+    assert path.read_bytes() == before
+    if status in {401, 503}:
+        assert "verification_deferred=true" in output.read_text()
+        return
+    assert "verification_deferred=false" in output.read_text()
+    assert "::warning::" in capsys.readouterr().out
+    assert len(calls) == (1 if status == 429 else 2)
+    calls.clear()
+    now += 60
+    importer.main()
+    assert not calls
+    now += 3600
+    importer.main()
+    assert calls and output.read_text().splitlines()[-2] == "verification_deferred=true"
+
+
+@pytest.mark.parametrize("reason,count", [("Resource not accessible by integration", 1), ("", 3)])
+def test_permission_and_widespread_denials_still_fail(tmp_path, reason, count):
+    inventory(tmp_path)
+    feed = [dict(APPROVAL, repository=f"https://github.com/a/repo{i}") for i in range(count)]
+
+    def respond(request):
+        return httpx.Response(403, json={"message": reason})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        added, issues = add_approved_sources(tmp_path, client, feed)
+    assert not added and importer.verification_failed(issues)
+
+
+def test_isolated_release_denial_keeps_healthy_github_sources(tmp_path):
+    inventory(tmp_path)
+    cache = {}
+    denied = dict(APPROVAL, repository="https://github.com/owner/denied")
+
+    def respond(request):
+        if request.url.path == "/repos/owner/denied":
+            return httpx.Response(200, json={"id": 42, "private": False})
+        if request.url.path == "/repos/owner/denied/releases/tags/v2":
+            return httpx.Response(403)
+        return respond_to_release(request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        added, issues = add_approved_sources(
+            tmp_path, client, [denied, APPROVAL], missing_approvals=cache,
+        )
+    assert added == ["demo-2"] and not importer.verification_failed(issues)
+    assert importer.GITHUB_LIMIT not in cache
 
 
 def test_workflow_reports_deferred_verification_after_import(tmp_path, monkeypatch):
@@ -258,8 +403,14 @@ def test_unconfirmed_repository_absence_is_not_cached(tmp_path, failure, deferre
             assert len(issues) == 1
             assert not issues[0].missing
             assert issues[0].deferred is deferred
-    assert requests.count("/repos/owner/demo") == 2
-    assert cache == {}
+    if failure == "rate-limit":
+        assert requests.count("/repos/owner/demo") == 1
+        assert set(cache) == {importer.GITHUB_LIMIT}
+    else:
+        assert requests.count("/repos/owner/demo") == 2
+        assert cache == {}
+    if failure == "release-404":
+        assert "release tag not found" in issues[0].message
     assert path.read_bytes() == before
 
 
