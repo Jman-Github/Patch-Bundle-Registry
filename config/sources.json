@@ -6419,5 +6419,15 @@
     "patches": "https://gitlab.com/ginDoki19/gin-patches",
     "integrations": false,
     "disabled": false
+  },
+  "salmonpatches": {
+    "patches": "https://github.com/Arlangue/SalmonPatches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-67": {
+    "patches": "https://github.com/Diegiwg/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
