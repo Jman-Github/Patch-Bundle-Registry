@@ -5080,11 +5080,6 @@
     "integrations": false,
     "disabled": false
   },
-  "ginarena-patch-2": {
-    "patches": "https://github.com/ginDoki19/GinArena-patch",
-    "integrations": false,
-    "disabled": false
-  },
   "sofascore-morphe-patches": {
     "patches": "https://github.com/johannes000/sofascore-morphe-patches",
     "integrations": false,
