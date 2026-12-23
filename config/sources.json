@@ -6325,11 +6325,6 @@
     "integrations": false,
     "disabled": false
   },
-  "hogwarts-mystery-morphe-patches": {
-    "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "whoscall-morphe-patches": {
     "patches": "https://github.com/R0bo5tudi0/whoscall-morphe-patches",
     "integrations": false,
