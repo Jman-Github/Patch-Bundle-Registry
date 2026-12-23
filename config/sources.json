@@ -4550,18 +4550,8 @@
     "integrations": false,
     "disabled": false
   },
-  "dutch-app-patches": {
-    "patches": "https://github.com/Jonas8274/Dutch-App-Patches",
-    "integrations": false,
-    "disabled": false
-  },
   "bettercord-patches": {
     "patches": "https://github.com/Kevz-ozz/Bettercord-Patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "lurk-morphe-patches": {
-    "patches": "https://github.com/Jonas8274/lurk-morphe-patches",
     "integrations": false,
     "disabled": false
   },
