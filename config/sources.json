@@ -6429,5 +6429,10 @@
     "patches": "https://github.com/Diegiwg/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "bino-morphe-patch": {
+    "patches": "https://github.com/binolus/bino-morphe-patch",
+    "integrations": false,
+    "disabled": false
   }
 }
