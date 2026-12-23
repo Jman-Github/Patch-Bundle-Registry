@@ -6414,5 +6414,10 @@
     "patches": "https://github.com/darkfakinaway69/files-by-google-for-byd-destroyer",
     "integrations": false,
     "disabled": false
+  },
+  "gin-patches": {
+    "patches": "https://gitlab.com/ginDoki19/gin-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
