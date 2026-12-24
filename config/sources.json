@@ -6434,5 +6434,35 @@
     "patches": "https://github.com/rahmanjimmy504-code/Vector-Morphe-Patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-73": {
+    "patches": "https://codeberg.org/aaron-revanced/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "k-nection-patches": {
+    "patches": "https://github.com/KNection/k-nection-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "dimen": {
+    "patches": "https://github.com/koonplo/dimen",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-jumpjump-patches": {
+    "patches": "https://github.com/NaxonM/morphe-jumpjump-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "vk-zen-10": {
+    "patches": "https://github.com/Sevoni/vk-zen-10",
+    "integrations": false,
+    "disabled": false
+  },
+  "braveink-patches": {
+    "patches": "https://github.com/Skyler-xiao/braveink-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
