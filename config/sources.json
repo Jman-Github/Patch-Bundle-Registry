@@ -6460,8 +6460,33 @@
     "integrations": false,
     "disabled": false
   },
-  "hogwarts-mystery-morphe-patches": {
-    "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
+  "duyd3v-patches": {
+    "patches": "https://github.com/Duy-D3v/DuyD3v-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "fishyau-morphe-patches": {
+    "patches": "https://github.com/FISHYau/fishyau-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "samsung-music-custom-patches": {
+    "patches": "https://github.com/happymanv-1/samsung-music-custom-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-me-patches-2": {
+    "patches": "https://github.com/HTTPS1121/morphe-me-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "bitlife-morphe-patches": {
+    "patches": "https://github.com/rahmanjimmy504-code/BitLife-Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "pure-patches": {
+    "patches": "https://github.com/victorshx/pure-patches",
     "integrations": false,
     "disabled": false
   }
