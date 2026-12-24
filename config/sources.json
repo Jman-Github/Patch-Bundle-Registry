@@ -6429,5 +6429,10 @@
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "vector-morphe-patches": {
+    "patches": "https://github.com/rahmanjimmy504-code/Vector-Morphe-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
