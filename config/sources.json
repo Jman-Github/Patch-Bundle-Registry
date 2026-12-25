@@ -6499,5 +6499,15 @@
     "patches": "https://github.com/thekiefs/android-tv-patches",
     "integrations": false,
     "disabled": false
+  },
+  "patchcore-patches": {
+    "patches": "https://github.com/ItsArhamRiaz/PatchCore-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "voidpanther-patches": {
+    "patches": "https://github.com/VoidPanther0/voidpanther-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
