@@ -6415,11 +6415,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-72": {
-    "patches": "https://github.com/VoidPanther0/Morphe-Patches",
-    "integrations": false,
-    "disabled": false
-  },
   "vector-morphe-patches": {
     "patches": "https://github.com/rahmanjimmy504-code/Vector-Morphe-Patches",
     "integrations": false,
@@ -6487,6 +6482,26 @@
   },
   "hogwarts-mystery-morphe-patches": {
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "itvx-morphe-patch": {
+    "patches": "https://github.com/Cookiemonster75/itvx-morphe-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "antigravity-microg-patches": {
+    "patches": "https://github.com/ryuya0124/antigravity-microg-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "showshin-patches": {
+    "patches": "https://github.com/Showshin/Showshin-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "android-tv-patches": {
+    "patches": "https://github.com/thekiefs/android-tv-patches",
     "integrations": false,
     "disabled": false
   }
