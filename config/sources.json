@@ -6345,11 +6345,6 @@
     "integrations": false,
     "disabled": false
   },
-  "eleventh-morphe-patches": {
-    "patches": "https://github.com/Office48/eleventh-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "drikpanchang-patches": {
     "patches": "https://github.com/Ashishsri2018/drikpanchang-patches",
     "integrations": false,
