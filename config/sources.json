@@ -6504,10 +6504,5 @@
     "patches": "https://github.com/thekiefs/android-tv-patches",
     "integrations": false,
     "disabled": false
-  },
-  "morphe-patches-72": {
-    "patches": "https://github.com/VoidPanther0/Morphe-Patches",
-    "integrations": false,
-    "disabled": false
   }
 }
