@@ -6489,5 +6489,10 @@
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "eleventh-morphe-patches": {
+    "patches": "https://github.com/Office48/eleventh-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
