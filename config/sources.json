@@ -6425,11 +6425,6 @@
     "integrations": false,
     "disabled": false
   },
-  "k-nection-patches": {
-    "patches": "https://github.com/KNection/k-nection-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "dimen": {
     "patches": "https://github.com/koonplo/dimen",
     "integrations": false,
@@ -6507,11 +6502,6 @@
   },
   "hogwarts-mystery-morphe-patches": {
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "itvx-morphe-patch": {
-    "patches": "https://github.com/Cookiemonster75/itvx-morphe-patch",
     "integrations": false,
     "disabled": false
   }
