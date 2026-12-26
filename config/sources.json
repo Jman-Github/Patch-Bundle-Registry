@@ -6185,11 +6185,6 @@
     "integrations": false,
     "disabled": false
   },
-  "rea-morphe-patches": {
-    "patches": "https://github.com/initguru/rea-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-patches-65": {
     "patches": "https://github.com/LinkSheet/morphe-patches",
     "integrations": false,
@@ -6497,11 +6492,6 @@
   },
   "hogwarts-mystery-morphe-patches": {
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "k-nection-patches": {
-    "patches": "https://github.com/KNection/k-nection-patches",
     "integrations": false,
     "disabled": false
   }
