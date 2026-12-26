@@ -570,11 +570,6 @@
     "integrations": false,
     "disabled": false
   },
-  "nai64": {
-    "patches": "https://gitlab.com/kmru/nai64patches",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-google": {
     "patches": "https://github.com/Ripthulhu/morphe-google-patches",
     "integrations": false,
@@ -1392,11 +1387,6 @@
   },
   "jam": {
     "patches": "https://github.com/JamQueueSharing/Jam-Patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "nai64-extra": {
-    "patches": "https://gitlab.com/kmru/nai64extrapatches",
     "integrations": false,
     "disabled": false
   },
