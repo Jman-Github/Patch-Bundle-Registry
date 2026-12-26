@@ -6519,10 +6519,5 @@
     "patches": "https://github.com/wckdg/CarOBDplay",
     "integrations": false,
     "disabled": false
-  },
-  "whatsapp-patches": {
-    "patches": "https://github.com/wizdom13/WhatsApp-Patches",
-    "integrations": false,
-    "disabled": false
   }
 }
