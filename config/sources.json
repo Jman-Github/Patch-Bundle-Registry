@@ -6494,5 +6494,45 @@
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "snapchat": {
+    "patches": "https://github.com/caltcoder/snapchat",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-androidtv-patches-cookie": {
+    "patches": "https://github.com/Cookiemonster75/morphe-androidtv-patches-cookie",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-google-photos-2": {
+    "patches": "https://github.com/mahfujarr/morphe-google-photos",
+    "integrations": false,
+    "disabled": false
+  },
+  "beeper-patches": {
+    "patches": "https://github.com/markgyoni/beeper-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "worldbox-morphe-patches": {
+    "patches": "https://github.com/rahmanjimmy504-code/WorldBox-Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphi-patches": {
+    "patches": "https://github.com/theshoqanebi/morphi-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "carobdplay": {
+    "patches": "https://github.com/wckdg/CarOBDplay",
+    "integrations": false,
+    "disabled": false
+  },
+  "whatsapp-patches": {
+    "patches": "https://github.com/wizdom13/WhatsApp-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
