@@ -6519,5 +6519,10 @@
     "patches": "https://github.com/wckdg/CarOBDplay",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-72": {
+    "patches": "https://github.com/Adebiisi/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
