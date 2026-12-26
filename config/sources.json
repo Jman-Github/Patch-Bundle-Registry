@@ -6499,5 +6499,10 @@
     "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "k-nection-patches": {
+    "patches": "https://github.com/KNection/k-nection-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
