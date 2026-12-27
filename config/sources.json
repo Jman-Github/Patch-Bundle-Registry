@@ -6549,5 +6549,10 @@
     "patches": "https://github.com/taee0/ForgePatches",
     "integrations": false,
     "disabled": false
+  },
+  "arcgon-morphe": {
+    "patches": "https://github.com/Daaarlis/Arcgon-Morphe",
+    "integrations": false,
+    "disabled": false
   }
 }
