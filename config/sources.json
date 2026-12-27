@@ -6554,5 +6554,10 @@
     "patches": "https://github.com/Daaarlis/Arcgon-Morphe",
     "integrations": false,
     "disabled": false
+  },
+  "duxxed-patches": {
+    "patches": "https://github.com/yelloduxx/duxxed-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
