@@ -710,11 +710,6 @@
     "integrations": false,
     "disabled": false
   },
-  "yandex-vot": {
-    "patches": "https://github.com/MarcaDian/morphe-patches-yavot",
-    "integrations": false,
-    "disabled": false
-  },
   "watch-later": {
     "patches": "https://github.com/ciraolone/morphe-watch-later",
     "integrations": false,
