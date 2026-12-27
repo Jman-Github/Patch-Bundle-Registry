@@ -6480,11 +6480,6 @@
     "integrations": false,
     "disabled": false
   },
-  "snapchat": {
-    "patches": "https://github.com/caltcoder/snapchat",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-androidtv-patches-cookie": {
     "patches": "https://github.com/Cookiemonster75/morphe-androidtv-patches-cookie",
     "integrations": false,
