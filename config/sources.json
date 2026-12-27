@@ -6519,5 +6519,35 @@
     "patches": "https://github.com/ElectroUndead/gboard-voice-patches",
     "integrations": false,
     "disabled": false
+  },
+  "my-morphe-patches": {
+    "patches": "https://github.com/betterclient/my-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "stremio-skip-intro-2": {
+    "patches": "https://github.com/lazargugleta/stremio-skip-intro",
+    "integrations": false,
+    "disabled": false
+  },
+  "yoosee-morphe-patches": {
+    "patches": "https://github.com/longhangoc/yoosee-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "schweizerle-studio": {
+    "patches": "https://github.com/Schweitzerle/schweizerle-studio",
+    "integrations": false,
+    "disabled": false
+  },
+  "stressfreex": {
+    "patches": "https://github.com/SirKimochi/StressFreeX",
+    "integrations": false,
+    "disabled": false
+  },
+  "forgepatches": {
+    "patches": "https://github.com/taee0/ForgePatches",
+    "integrations": false,
+    "disabled": false
   }
 }
