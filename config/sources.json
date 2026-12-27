@@ -6030,11 +6030,6 @@
     "integrations": false,
     "disabled": false
   },
-  "vbook-patche": {
-    "patches": "https://github.com/HaoDH/vbook-patche",
-    "integrations": false,
-    "disabled": false
-  },
   "crunchyroll-evolved": {
     "patches": "https://github.com/awesome-vaibhav-07/Crunchyroll-Evolved",
     "integrations": false,
