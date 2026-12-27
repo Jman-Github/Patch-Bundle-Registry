@@ -6524,5 +6524,10 @@
     "patches": "https://github.com/ElectroUndead/gboard-voice-patches",
     "integrations": false,
     "disabled": false
+  },
+  "snapchat": {
+    "patches": "https://github.com/caltcoder/snapchat",
+    "integrations": false,
+    "disabled": false
   }
 }
