@@ -3255,11 +3255,6 @@
     "integrations": false,
     "disabled": false
   },
-  "hoitruyenchu-patches": {
-    "patches": "https://github.com/CozyCode890/HoiTruyenChu-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "db-navigator-patches": {
     "patches": "https://github.com/henr1klmb/db-navigator-patches",
     "integrations": false,
