@@ -6569,5 +6569,35 @@
     "patches": "https://github.com/yair-654/Yairs-Morphe-Patches",
     "integrations": false,
     "disabled": false
+  },
+  "vibegram-patches": {
+    "patches": "https://github.com/AlexRahvalov/VibeGram-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "aw3090-patches": {
+    "patches": "https://github.com/AW3090/AW3090-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-russian-music-archive": {
+    "patches": "https://github.com/ReduxHubDev/morphe-russian-music-archive",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphy": {
+    "patches": "https://github.com/rukh-debug/morphy",
+    "integrations": false,
+    "disabled": false
+  },
+  "pdalife-banner-remover": {
+    "patches": "https://github.com/steeepaaaan/pdalife-banner-remover",
+    "integrations": false,
+    "disabled": false
+  },
+  "waze-patches": {
+    "patches": "https://github.com/ursus-lv/waze-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
