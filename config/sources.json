@@ -6569,10 +6569,5 @@
     "patches": "https://github.com/yair-654/Yairs-Morphe-Patches",
     "integrations": false,
     "disabled": false
-  },
-  "hoitruyenchu-patches": {
-    "patches": "https://github.com/CozyCode890/HoiTruyenChu-patches",
-    "integrations": false,
-    "disabled": false
   }
 }
