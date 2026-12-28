@@ -1064,7 +1064,12 @@ class Cloud:
         for name in REFRESH_ROOT_FILES:
             if (ROOT / name).is_file():
                 entries[name] = (ROOT / name).read_bytes()
-        return pack_refresh(entries, document["manifest"]["generation"])
+        supplemental = []
+        body = pack_refresh(entries, document["manifest"]["generation"], supplemental=supplemental)
+        if supplemental:
+            document["refresh_supplemental"] = supplemental
+            print("Restoring oversized refresh inputs from snapshot: " + ", ".join(supplemental))
+        return body
 
     def refresh_entries(self, document):
         files = document_files(document)
@@ -1089,6 +1094,13 @@ class Cloud:
         supplemental = {
             prefix + name for name in ("bundles.json", "packages.json") if name in files
         }
+        external = document.get("refresh_supplemental", [])
+        if not isinstance(external, list) or any(
+            name not in REFRESH_FILES or name not in files or prefix + name in entries
+            for name in external
+        ):
+            raise ValueError("Invalid supplemental refresh inputs")
+        supplemental.update(prefix + name for name in external)
         if (
             not (required - supplemental) <= entries.keys()
             or json.loads(entries["database/manifest.json"]) != manifest
@@ -1098,6 +1110,7 @@ class Cloud:
         # Fetch only those missing indexes and verify them against the generation.
         for name in supplemental - entries.keys():
             entries[name] = self.verified_blob(files[name[len(prefix) :]])
+            json.loads(entries[name])
         for name, body in entries.items():
             if (
                 name.startswith(prefix)
@@ -1902,6 +1915,12 @@ class Cloud:
                 self.refresh_archive(document, snapshot_root, history_records), known
             )
             del history_records
+        # Verify immutable objects before staging any records. A rejected archive
+        # must not cause another full round of D1 inserts and cleanup on retry.
+        with self.phase("verify_new_objects"):
+            confirmed = trusted | self.transfers().confirmed if active_document else set()
+            self.verify_document(document, skip_digests=confirmed)
+        with self.phase("stage_generation"):
             manifest_key = "generations/" + generation + ".json"
             manifest_body = encode(document)
             if not resume or staged_manifest != (manifest_key, manifest_body):
@@ -1949,17 +1968,8 @@ class Cloud:
                     raise ValueError("D1 staged row count mismatch")
             count = counts["n"]
             del pending_rows, expired
-        with self.phase("verify_new_objects"):
-            # Objects whose upload ETag or remote comparison already proved their
-            # bytes need no second download. A first publication has no verified
-            # predecessor, so it keeps the full record count and identity checks.
-            confirmed = (
-                trusted | self.transfers().confirmed
-                if active_document
-                else set()
-            )
-            self.verify_document(document, skip_digests=confirmed)
-            if repairing or resume or previous is not active_document:
+        if repairing or resume or previous is not active_document:
+            with self.phase("verify_staged_records"):
                 # After rollback, unchanged records come from the physical tip, not
                 # the active snapshot. Verify those inherited versions before activation.
                 self.verify_database(seq, document)

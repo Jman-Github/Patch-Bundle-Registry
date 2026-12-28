@@ -211,6 +211,21 @@ def timed(monkeypatch, responses, durations):
     return obj, waits, now
 
 
+def test_recurring_overload_slows_cleanup_and_inserts_then_expires(monkeypatch):
+    responses = [overload(), ok(), ok(), ok()] * 2 + [ok(), ok(), ok()]
+    obj, waits, now = timed(monkeypatch, responses, [0] * len(responses))
+    for _ in range(3):
+        obj.cleanup_query("SELECT 1", [])
+    obj.insert_rows([[1], [2], [3]])
+    obj.cleanup_query("SELECT 1", [])
+    assert waits[-3:] == [2, 2, 2]
+    now[0] += 61
+    assert obj.pressure().retry_floor == .25
+    obj.insert_rows([[4], [5]])
+    assert waits[-1] == .25
+    assert obj.http.calls == len(responses)
+
+
 def verification_reads(duration=0):
     def response(row):
         return httpx.Response(200, json={"success": True, "result": [

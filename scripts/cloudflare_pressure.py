@@ -67,6 +67,8 @@ class WritePressure:
     def __init__(self, database=None):
         self.interval = 0.25
         self.overload_interval = 0.25
+        self.last_overloaded_batch = None
+        self.burst_until = 0.0
         self.last_finish = None
         self.slow = self.clean = self.congested = 0
         self.open_until = None
@@ -185,15 +187,22 @@ class WritePressure:
         return True
 
     def overloaded(self):
+        # Count distinct requests, not multiple retries of one batch. Two quick
+        # successes otherwise undo pacing during repeated staging and cleanup.
+        now = time.monotonic()
+        if not self.transient:
+            if self.last_overloaded_batch is not None and now - self.last_overloaded_batch < 60:
+                self.burst_until = now + 60
+            self.last_overloaded_batch = now
         self.transient = True
         self.overload_interval = min(4.0, max(1.0, self.overload_interval * 2))
-        self.last_finish = time.monotonic()
+        self.last_finish = now
         return self.last_finish
 
     def retry_delay(self, attempt, requested, retryable, *, overloaded=False):
         previous = self.overload_interval
-        self.transient = True
         received = self.overloaded() if overloaded else time.monotonic()
+        self.transient = True
         self.terminal_transient = not retryable or requested > 60
         if self.terminal_transient:
             delay = max(60, requested)
@@ -279,7 +288,10 @@ class WritePressure:
         self.check(metrics)
         if minimum > 0 and self.last_finish is not None:
             interval = max(minimum, self.retry_floor)
-            delay = self.last_finish + interval - time.monotonic()
+            now = time.monotonic()
+            if now < self.burst_until:
+                interval = max(interval, 2.0)
+            delay = self.last_finish + interval - now
             if delay > 0:
                 time.sleep(delay)
                 if metrics is not None:

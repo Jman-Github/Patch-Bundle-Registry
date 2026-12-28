@@ -14,6 +14,7 @@ from test_generate_database import db, fixture
 from test_refresh_source_metadata import metadata
 
 from scripts import cloudflare_catalog as cloud
+from scripts import cloudflare_storage as storage
 from scripts import refresh_app_metadata as apps
 from scripts.cloudflare_storage import REFRESH_FILES, BlobCache, pack_refresh, unpack_refresh
 from scripts.release_archive import reconcile_archive
@@ -230,6 +231,73 @@ def test_snapshot_puts_count_first_group_only_after_success(tmp_path):
     assert len(writes) == 2 and not cache.confirmed
     assert cache.metrics["snapshot_puts_patches"] == 1
     assert cache.metrics["snapshot_puts_bundles"] == 0
+
+
+def test_refresh_archive_budget_includes_metadata(monkeypatch):
+    entries = {"database/ids.json": b"{}"}
+    generation = "a" * 24
+    body = pack_refresh(entries, generation)
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        size = sum(member.size for member in archive)
+    monkeypatch.setattr(storage, "MAX_REFRESH_BYTES", size, raising=False)
+    assert pack_refresh(entries, generation) == body
+    assert unpack_refresh(body, generation, set(entries)) == entries
+    monkeypatch.setattr(storage, "MAX_REFRESH_BYTES", size - 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        pack_refresh(entries, generation)
+    with pytest.raises(ValueError, match="byte limit"):
+        unpack_refresh(body, generation, set(entries))
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_large_refresh_restores_verified_snapshot_files(tmp_path, monkeypatch, compact):
+    monkeypatch.setenv("CATALOG_COMPACT_GENERATIONS", str(compact).lower())
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    original = memory.refresh_archive
+
+    def limited(document, base, records):
+        full = original(document, base, records)
+        with tarfile.open(fileobj=io.BytesIO(full), mode="r:gz") as archive:
+            # Force even history out of the archive, without allocating gigabytes.
+            budget = sum(m.size for m in archive if not m.name.startswith("database/snapshots/"))
+        monkeypatch.setattr(storage, "MAX_REFRESH_BYTES", budget, raising=False)
+        return original(document, base, records)
+
+    monkeypatch.setattr(memory, "refresh_archive", limited)
+    memory.publish()
+    document = memory.document(memory.active())
+    prefix = "database/" + document["manifest"]["snapshot"] + "/"
+    body = memory.verified_blob(document["refresh_inputs"])
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        assert sum(m.size for m in archive) <= storage.MAX_REFRESH_BYTES
+    fresh = tmp_path / "restore"
+    monkeypatch.setattr(cloud, "ROOT", fresh)
+    del memory._transfers
+    memory.download_catalog(document, refresh_inputs=True)
+    files = cloud.document_files(document)
+    for name in REFRESH_FILES:
+        assert (fresh / prefix / name).read_bytes() == memory.objects["objects/" + files[name]]
+    digest = files["history.json"]
+    memory.objects["objects/" + digest] = b"corrupt"
+    del memory._transfers
+    monkeypatch.setattr(cloud, "ROOT", tmp_path / "broken")
+    with pytest.raises(ValueError, match="integrity"):
+        memory.download_catalog(document, refresh_inputs=True)
+    assert not (cloud.ROOT / "database/manifest.json").exists()
+
+
+def test_refresh_verification_precedes_d1_staging(tmp_path, monkeypatch):
+    memory = MemoryCloud(tmp_path)
+    monkeypatch.setattr(cloud, "ROOT", tmp_path)
+    catalog(tmp_path)
+    monkeypatch.setattr(cloud, "pack_refresh", lambda *args, **kwargs: pack_refresh({}, "f" * 24))
+    with pytest.raises(ValueError, match="integrity"):
+        memory.publish()
+    assert not memory.inserts
+    assert not memory.sql("SELECT * FROM catalog_generations")
+    assert not memory.active()
 
 
 def test_refresh_archive_is_deterministic_and_generation_bound():

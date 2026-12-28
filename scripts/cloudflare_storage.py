@@ -19,6 +19,8 @@ from threading import BoundedSemaphore, Lock
 from scripts.catalog_records import encode
 from scripts.cloudflare_progress import Progress
 
+MAX_REFRESH_BYTES = 2_000_000_000
+MAX_REFRESH_MEMBERS = 16
 REFRESH_FILES = (
     "history.json",
     "sources.json",
@@ -302,16 +304,35 @@ class BlobCache:
         self.add("cache_bytes", size)
 
 
-def pack_refresh(entries, generation):
+def pack_refresh(entries, generation, *, supplemental=None):
+    entries = dict(entries)
+    if "refresh-meta.json" in entries or len(entries) >= MAX_REFRESH_MEMBERS:
+        raise ValueError("Unsafe refresh archive entry")
     metadata = {
         "version": 1,
         "generation": generation,
         "files": {name: hashlib.sha256(body).hexdigest() for name, body in entries.items()},
     }
+    total = sum(map(len, entries.values()))
+    prefix = f"database/snapshots/{generation}/"
+    # Snapshot objects already exist under their generation-bound digests. Omit
+    # only those duplicates, preferring the smallest single sufficient object.
+    meta = encode(metadata)
+    while (excess := total + len(meta) - MAX_REFRESH_BYTES) > 0:
+        candidates = [prefix + name for name in REFRESH_FILES if prefix + name in entries]
+        if supplemental is None or not candidates:
+            raise ValueError(f"Refresh archive exceeds byte limit by {excess} bytes")
+        sizes = {name: len(entries[name]) for name in candidates}
+        enough = [name for name in candidates if sizes[name] >= excess]
+        name = min(enough, key=sizes.__getitem__) if enough else max(sizes, key=sizes.__getitem__)
+        total -= len(entries.pop(name))
+        del metadata["files"][name]
+        supplemental.append(name.removeprefix(prefix))
+        meta = encode(metadata)
     output = io.BytesIO()
     with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as archive:
-            for name, body in sorted({**entries, "refresh-meta.json": encode(metadata)}.items()):
+            for name, body in sorted({**entries, "refresh-meta.json": meta}.items()):
                 json.loads(body)
                 info = tarfile.TarInfo(name)
                 info.size = len(body)
@@ -329,10 +350,12 @@ def unpack_refresh(body, generation, allowed):
                 not member.isfile()
                 or member.name not in allowed | {"refresh-meta.json"}
                 or member.name in entries
-                or len(entries) >= 16
-                or total > 2_000_000_000
+                or len(entries) >= MAX_REFRESH_MEMBERS
+                or member.size < 0
             ):
                 raise ValueError("Unsafe refresh archive entry")
+            if total > MAX_REFRESH_BYTES:
+                raise ValueError(f"Refresh archive exceeds byte limit at {total} bytes")
             content = archive.extractfile(member).read()
             json.loads(content)
             entries[member.name] = content
