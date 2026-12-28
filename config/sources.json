@@ -6569,5 +6569,10 @@
     "patches": "https://github.com/yair-654/Yairs-Morphe-Patches",
     "integrations": false,
     "disabled": false
+  },
+  "rainbow-condo-patches": {
+    "patches": "https://github.com/SharkyA7/Rainbow-Condo-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
