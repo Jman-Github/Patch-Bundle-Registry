@@ -6554,5 +6554,30 @@
     "patches": "https://github.com/yelloduxx/duxxed-patches",
     "integrations": false,
     "disabled": false
+  },
+  "larry": {
+    "patches": "https://github.com/dunkedtoast/larry",
+    "integrations": false,
+    "disabled": false
+  },
+  "facebook-lite-morphe-3": {
+    "patches": "https://github.com/israfilbd/facebook-lite-morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "gautam-patches": {
+    "patches": "https://github.com/siddharthagautam/gautam-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "agc-clean": {
+    "patches": "https://github.com/tyanochkuby/agc-clean",
+    "integrations": false,
+    "disabled": false
+  },
+  "yairs-morphe-patches": {
+    "patches": "https://github.com/yair-654/Yairs-Morphe-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
