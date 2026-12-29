@@ -6210,11 +6210,6 @@
     "integrations": false,
     "disabled": false
   },
-  "youtube-morphe-rust": {
-    "patches": "https://github.com/BIOS007/YouTube-Morphe-Rust",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-muse-patches": {
     "patches": "https://github.com/sanketkheni01/morphe-muse-patches",
     "integrations": false,
