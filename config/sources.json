@@ -6624,5 +6624,25 @@
     "patches": "https://github.com/W0nderh0y/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "quetta-official-patches": {
+    "patches": "https://github.com/Sevoni/quetta-official-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "shiftboard-morphe-patches": {
+    "patches": "https://github.com/Terry-Blossom/shiftboard-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "9gag-morphe-patches": {
+    "patches": "https://gitlab.com/resurface-group/9gag-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "tvp-morphe-patches": {
+    "patches": "https://gitlab.com/resurface-group/tvp-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
