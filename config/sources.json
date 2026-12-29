@@ -6644,5 +6644,10 @@
     "patches": "https://gitlab.com/resurface-group/tvp-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "cdiscount-amoled": {
+    "patches": "https://github.com/nicoleger17-lab/Cdiscount-AMOLED",
+    "integrations": false,
+    "disabled": false
   }
 }
