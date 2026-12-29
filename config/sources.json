@@ -6594,10 +6594,5 @@
     "patches": "https://github.com/ursus-lv/waze-patches",
     "integrations": false,
     "disabled": false
-  },
-  "hogwarts-mystery-morphe-patches": {
-    "patches": "https://github.com/Asphali0n/hogwarts-mystery-morphe-patches",
-    "integrations": false,
-    "disabled": false
   }
 }
