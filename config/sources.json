@@ -6594,5 +6594,40 @@
     "patches": "https://github.com/ursus-lv/waze-patches",
     "integrations": false,
     "disabled": false
+  },
+  "playztv-patches": {
+    "patches": "https://github.com/Anonimos7528/PlayZTV-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "timey-bus-train-timetables": {
+    "patches": "https://github.com/CtrlasAltas/Timey-Bus-Train-Timetables",
+    "integrations": false,
+    "disabled": false
+  },
+  "firefox-enhanced": {
+    "patches": "https://github.com/Eziscar/Firefox-Enhanced",
+    "integrations": false,
+    "disabled": false
+  },
+  "gngpatch": {
+    "patches": "https://github.com/garnajee/gngpatch",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-74": {
+    "patches": "https://github.com/l-Nuril-l/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "revanced-patches-2": {
+    "patches": "https://github.com/mikhail5555/revanced-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-75": {
+    "patches": "https://github.com/W0nderh0y/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
