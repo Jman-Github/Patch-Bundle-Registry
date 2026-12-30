@@ -6679,5 +6679,10 @@
     "patches": "https://github.com/xvoid-nullptr/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "gtasa-documents-provider-patch": {
+    "patches": "https://github.com/cxlmkidzz/gtasa-documents-provider-patch",
+    "integrations": false,
+    "disabled": false
   }
 }
