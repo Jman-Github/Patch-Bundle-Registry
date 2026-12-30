@@ -6679,5 +6679,10 @@
     "patches": "https://github.com/xvoid-nullptr/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-69": {
+    "patches": "https://github.com/ryan-c-official/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
