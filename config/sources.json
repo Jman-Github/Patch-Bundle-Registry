@@ -6649,5 +6649,40 @@
     "patches": "https://github.com/nicoleger17-lab/Cdiscount-AMOLED",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-browser-patches": {
+    "patches": "https://github.com/GPLCodeHub/Morphe-Browser-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "hma-premium-patches": {
+    "patches": "https://github.com/ilker-binzet/hma-premium-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "premium-patches": {
+    "patches": "https://github.com/IntelCoreI6/premium-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "truequeue": {
+    "patches": "https://github.com/JibrilFr/truequeue",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-76": {
+    "patches": "https://github.com/KoenHHH/Morphe-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "waze-patches-lufop": {
+    "patches": "https://github.com/Poissonmauve/waze-patches-lufop",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-77": {
+    "patches": "https://github.com/xvoid-nullptr/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
