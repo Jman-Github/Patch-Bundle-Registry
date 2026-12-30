@@ -6230,11 +6230,6 @@
     "integrations": false,
     "disabled": false
   },
-  "morphe-patches-69": {
-    "patches": "https://github.com/ryan-c-official/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "morphe-live-stream-mitigator": {
     "patches": "https://github.com/SpiderNax/Morphe-Live-Stream-Mitigator",
     "integrations": false,
