@@ -524,12 +524,24 @@
       "fallback": true
     },
     {
-      "id": "morphe-latest",
+      "id": "morphe-2-9-1",
       "family": "Morphe:V1",
       "loader": "morphe",
       "coordinate": "io.github.morpheapp:morphe-patcher:2.9.1",
       "dependencies": [
         "io.github.morpheapp:morphe-patcher:2.9.1",
+        "com.google.code.gson:gson:2.14.0"
+      ],
+      "range": null,
+      "fallback": true
+    },
+    {
+      "id": "morphe-latest",
+      "family": "Morphe:V1",
+      "loader": "morphe",
+      "coordinate": "io.github.morpheapp:morphe-patcher:2.9.2",
+      "dependencies": [
+        "io.github.morpheapp:morphe-patcher:2.9.2",
         "com.google.code.gson:gson:2.14.0"
       ],
       "range": ">1.2.0",
@@ -576,6 +588,120 @@
       "dependencies": [],
       "range": "*",
       "fallback": true
+    },
+    {
+      "id": "reseam-v1-8-2",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.8.2",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.2/reseam-windows-x64.exe",
+          "sha256": "fa64233f8cce953e65ff6bc104c3d922bdbd73a6f84a166bc68eed3f2526da57"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.2/reseam-linux-x64",
+          "sha256": "f11230ec49f3e4d55738fde17dcd6e4ecff513649755c52bec2ebb360b21e5f5"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-8-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.8.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.1/reseam-windows-x64.exe",
+          "sha256": "5bb4bf050579f857cf04c94cb108bf9dec8fc50fcb89e2914caf65752b8e0e7f"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.1/reseam-linux-x64",
+          "sha256": "cac2acc61b2f31a15f37f1d29209e75b8694ff0845bc70e862a87d0324d4f4c0"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-8-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.8.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.0/reseam-windows-x64.exe",
+          "sha256": "893da2fe9717b457406a8e251fb043c499312b6522c550ed0f32e001aea16c00"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.8.0/reseam-linux-x64",
+          "sha256": "4bb169bc362574e5ad5fb4719851392a4024a0fc939f52563c35bb60014be7a6"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-7-1",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.7.1",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.7.1/reseam-windows-x64.exe",
+          "sha256": "cb2bbb1f4ee7c71c91904231bb43e1d70062aaa544fd71fc9d2d8f84229ae9b5"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.7.1/reseam-linux-x64",
+          "sha256": "a90a326ffbda242ebe8dbb3be6262c113641a70bf14a64072158850bb61fe62c"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-7-0",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.7.0",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.7.0/reseam-windows-x64.exe",
+          "sha256": "a239638b1da429049705c9e85ec67923c4992ab32d0cbe88c169d27f2bd6994a"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.7.0/reseam-linux-x64",
+          "sha256": "b109d62044c0353e147fc077bd82301ee71b24cd2f1d444cdf511940db627995"
+        }
+      }
+    },
+    {
+      "id": "reseam-v1-6-2",
+      "family": "Reseam",
+      "loader": "reseam",
+      "coordinate": "app.reseam:reseam:1.6.2",
+      "dependencies": [],
+      "range": "*",
+      "fallback": true,
+      "executables": {
+        "windows-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.6.2/reseam-windows-x64.exe",
+          "sha256": "58b2f828e09dc5807e3d1a35fb51c9dee30837bb2ee519273fc116419339153f"
+        },
+        "linux-x64": {
+          "url": "https://github.com/Reseam/reseam/releases/download/v1.6.2/reseam-linux-x64",
+          "sha256": "e6ae43044d3f2796b6fb883629168fc951bf371d93b26ce4c700a66068406f2c"
+        }
+      }
     },
     {
       "id": "reseam-v1-6-1",
