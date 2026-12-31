@@ -6719,5 +6719,40 @@
     "patches": "https://github.com/vaas1k/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "ultron-patches": {
+    "patches": "https://github.com/AAK1767/ultron-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gtavc-documents-provider-patch": {
+    "patches": "https://github.com/cxlmkidzz/gtavc-documents-provider-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "farm911tech-patches": {
+    "patches": "https://github.com/farm911-tech/farm911tech-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gdiscover-lawnchair-morphe": {
+    "patches": "https://github.com/kartikbillimoria/gdiscover-lawnchair-morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-79": {
+    "patches": "https://github.com/MCPEngu/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "reddit-feed-patches": {
+    "patches": "https://github.com/mmukhil/reddit-feed-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboard-patches-4": {
+    "patches": "https://github.com/mrdarksidetm/Gboard-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
