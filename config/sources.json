@@ -6699,5 +6699,35 @@
     "patches": "https://github.com/Taunzzz/Cdiscount-AMOLED",
     "integrations": false,
     "disabled": false
+  },
+  "prism-morphe-patches": {
+    "patches": "https://github.com/annalhq/prism-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-69": {
+    "patches": "https://github.com/dhananjaipai/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "plex-subtitle-fix": {
+    "patches": "https://github.com/KillaKev/plex-subtitle-fix",
+    "integrations": false,
+    "disabled": false
+  },
+  "netflix-dual-subs-patches": {
+    "patches": "https://github.com/NeKoOuO/netflix-dual-subs-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "gboard-clink": {
+    "patches": "https://github.com/om-mapari/Gboard-Clink",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-78": {
+    "patches": "https://github.com/vaas1k/morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
