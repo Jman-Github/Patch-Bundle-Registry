@@ -3630,11 +3630,6 @@
     "integrations": false,
     "disabled": false
   },
-  "comoestaisamigos-morphe-patches": {
-    "patches": "https://github.com/ComoEstaisAmigos/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
   "ak800i-morphe-patches": {
     "patches": "https://github.com/ak800i/morphe-patches",
     "integrations": false,
@@ -6722,11 +6717,6 @@
   },
   "morphe-patches-78": {
     "patches": "https://github.com/vaas1k/morphe-patches",
-    "integrations": false,
-    "disabled": false
-  },
-  "drikpanchang-patches": {
-    "patches": "https://github.com/Ashishsri2018/drikpanchang-patches",
     "integrations": false,
     "disabled": false
   }
