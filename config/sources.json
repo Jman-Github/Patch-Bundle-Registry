@@ -6679,5 +6679,25 @@
     "patches": "https://github.com/xvoid-nullptr/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "gtasa-documents-provider-patch": {
+    "patches": "https://github.com/cxlmkidzz/gtasa-documents-provider-patch",
+    "integrations": false,
+    "disabled": false
+  },
+  "delens": {
+    "patches": "https://github.com/jxjoel/delens",
+    "integrations": false,
+    "disabled": false
+  },
+  "silent-morphe-patches": {
+    "patches": "https://github.com/SilentCoderHere/silent-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "cdiscount-amoled-2": {
+    "patches": "https://github.com/Taunzzz/Cdiscount-AMOLED",
+    "integrations": false,
+    "disabled": false
   }
 }
