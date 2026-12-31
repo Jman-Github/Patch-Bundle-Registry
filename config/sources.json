@@ -6724,5 +6724,10 @@
     "patches": "https://github.com/vaas1k/morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "drikpanchang-patches": {
+    "patches": "https://github.com/Ashishsri2018/drikpanchang-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
