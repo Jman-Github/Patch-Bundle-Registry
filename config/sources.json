@@ -6754,5 +6754,15 @@
     "patches": "https://gitlab.com/DomCogan/T3-t3code-morphe-patches",
     "integrations": false,
     "disabled": false
+  },
+  "tidal-artist-fix": {
+    "patches": "https://github.com/Kelsios/tidal-artist-fix",
+    "integrations": false,
+    "disabled": false
+  },
+  "roas-patches": {
+    "patches": "https://github.com/Roaham/Roas-Patches",
+    "integrations": false,
+    "disabled": false
   }
 }
