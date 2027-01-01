@@ -6749,5 +6749,15 @@
     "patches": "https://github.com/mrdarksidetm/Gboard-patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patchess": {
+    "patches": "https://github.com/bensmithgb53/Morphe-patchess",
+    "integrations": false,
+    "disabled": false
+  },
+  "t3-t3code-morphe-patches": {
+    "patches": "https://gitlab.com/DomCogan/T3-t3code-morphe-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
