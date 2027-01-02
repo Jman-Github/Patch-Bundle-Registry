@@ -6764,5 +6764,35 @@
     "patches": "https://github.com/Roaham/Roas-Patches",
     "integrations": false,
     "disabled": false
+  },
+  "morphe-patches-80": {
+    "patches": "https://github.com/akastem23-cmyk/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "frgram": {
+    "patches": "https://github.com/farizmohd70/FRgram",
+    "integrations": false,
+    "disabled": false
+  },
+  "jwigankow-patches": {
+    "patches": "https://github.com/jwigankow/jwigankow-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "tariq-morphe-patches": {
+    "patches": "https://github.com/mohammeddtariq/tariq-morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "morphe-patches-81": {
+    "patches": "https://github.com/nulldistrict/morphe-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "twitter-legacy-patches": {
+    "patches": "https://github.com/piko-org/twitter-legacy-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
