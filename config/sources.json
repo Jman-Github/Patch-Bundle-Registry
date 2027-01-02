@@ -6794,5 +6794,30 @@
     "patches": "https://github.com/piko-org/twitter-legacy-patches",
     "integrations": false,
     "disabled": false
+  },
+  "northstar": {
+    "patches": "https://github.com/Angad06/northstar",
+    "integrations": false,
+    "disabled": false
+  },
+  "apple-patches": {
+    "patches": "https://github.com/apple-bonkers/apple-patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "kh-patches-for-morphe": {
+    "patches": "https://github.com/KoenHHH/KH-Patches-for-Morphe",
+    "integrations": false,
+    "disabled": false
+  },
+  "quwis-patches-2": {
+    "patches": "https://github.com/Quinically/Quwis-Patches",
+    "integrations": false,
+    "disabled": false
+  },
+  "swipywimpy-patches": {
+    "patches": "https://github.com/swipywimpy/swipywimpy-patches",
+    "integrations": false,
+    "disabled": false
   }
 }
